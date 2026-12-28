@@ -56,6 +56,19 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
             context.coordinator.attach(to: picker, canvas: canvas, showToolPicker: showToolPicker)
         }
 
+        let twoFingerUndo = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTwoFingerUndo(_:))
+        )
+        twoFingerUndo.numberOfTouchesRequired = 2
+        twoFingerUndo.numberOfTapsRequired = 1
+        twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerUndo.cancelsTouchesInView = false
+        if let pinch = canvas.pinchGestureRecognizer {
+            twoFingerUndo.require(toFail: pinch)
+        }
+        canvas.addGestureRecognizer(twoFingerUndo)
+
         context.coordinator.currentKey = loadKey
         context.coordinator.isLoading = true
         canvas.drawing = loadDrawing()
@@ -97,16 +110,25 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
 
     private static func applyCrispRendering(to canvas: PKCanvasView) {
         let scale = canvas.window?.screen.scale ?? max(2.0, canvas.traitCollection.displayScale)
-        func apply(_ view: UIView) {
-            if abs(view.contentScaleFactor - scale) > 0.05 {
-                view.contentScaleFactor = scale
-            }
-            let layer = view.layer
+        func applyLayer(_ layer: CALayer) {
             layer.shouldRasterize = false
             layer.drawsAsynchronously = false
-            if abs(layer.contentsScale - scale) > 0.05 {
+            if abs(layer.contentsScale - scale) > 0.02 {
                 layer.contentsScale = scale
+                layer.setNeedsDisplay()
             }
+            if let sublayers = layer.sublayers {
+                for sublayer in sublayers {
+                    applyLayer(sublayer)
+                }
+            }
+        }
+        func apply(_ view: UIView) {
+            if abs(view.contentScaleFactor - scale) > 0.02 {
+                view.contentScaleFactor = scale
+                view.setNeedsDisplay()
+            }
+            applyLayer(view.layer)
             for subview in view.subviews {
                 apply(subview)
             }
@@ -183,18 +205,28 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
             }
         }
 
+        @objc func handleTwoFingerUndo(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            attachedCanvas?.undoManager?.undo()
+        }
+
+        private var lastImmediateSaveAt: TimeInterval = 0
+
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isLoading else { return }
             hasPendingSave = true
             pendingSaveWorkItem?.cancel()
+            let now = Date().timeIntervalSince1970
+            let delay: TimeInterval = (now - lastImmediateSaveAt >= 1.2) ? 0.12 : 0.35
             let workItem = DispatchWorkItem { [weak self, weak canvasView] in
                 guard let self, let canvasView, self.hasPendingSave, !self.isLoading else { return }
                 self.hasPendingSave = false
                 self.pendingSaveWorkItem = nil
+                self.lastImmediateSaveAt = Date().timeIntervalSince1970
                 self.saveDrawing(canvasView.drawing)
             }
             pendingSaveWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
         }
     }
 }

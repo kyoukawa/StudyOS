@@ -97,6 +97,7 @@ final class DrawingStore {
     private var bookmarksByKey: [String: [GeminiNotesIndex.BookmarkSummary]] = [:]
     private var docInfoByKey: [String: (relativePath: String, subject: String)] = [:]
 
+    private let saveQueue = DispatchQueue(label: "com.studyos.app.ink-save", qos: .userInitiated)
     private let exportQueue = DispatchQueue(label: "com.studyos.app.notes-export", qos: .utility)
     private var pendingExports: [String: DispatchWorkItem] = [:]
 
@@ -216,7 +217,12 @@ final class DrawingStore {
             return
         }
 
-        Self.coordinatedAtomicWrite(data: drawing.dataRepresentation(), to: url)
+        let strokeCount = drawing.strokes.count
+        let drawingSnapshot = drawing
+        saveQueue.async {
+            let data = drawingSnapshot.dataRepresentation()
+            Self.coordinatedAtomicWrite(data: data, to: url)
+        }
         let normalizedAnchor = Self.normalizeAnchorText(anchorText)
         metadataCache[metaKey] = PageAnnotationMeta(
             documentKey: documentKey,
@@ -224,7 +230,7 @@ final class DrawingStore {
             normalizedAnchorText: normalizedAnchor.isEmpty ? (metadataCache[metaKey]?.normalizedAnchorText ?? "") : normalizedAnchor,
             contentFingerprint: contentFingerprint,
             updatedAt: Date(),
-            strokeCount: drawing.strokes.count
+            strokeCount: strokeCount
         )
         if !contentFingerprint.isEmpty {
             docFingerprints[documentKey] = contentFingerprint

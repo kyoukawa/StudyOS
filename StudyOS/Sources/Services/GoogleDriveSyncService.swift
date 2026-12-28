@@ -1,5 +1,88 @@
+import CryptoKit
 import Foundation
 import SwiftUI
+
+/// Persistent queue of documents & page indices that failed or timed out while uploading.
+/// Stored in Application Support so offline strokes survive app restarts and auto-drain on recovery.
+@MainActor
+final class OfflineUploadQueue: ObservableObject {
+    static let shared = OfflineUploadQueue()
+
+    struct Entry: Codable, Equatable {
+        let relativePath: String
+        var pageIndices: [Int]
+        var notebookIndices: [Int]
+        var updatedAt: TimeInterval
+    }
+
+    private let fileURL: URL
+    @Published private(set) var entriesByPath: [String: Entry] = [:]
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent(".studyos-ink", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        fileURL = dir.appendingPathComponent("offline_upload_queue.json")
+        load()
+    }
+
+    var isEmpty: Bool { entriesByPath.isEmpty }
+
+    func enqueue(relativePath: String, pageIndices: Set<Int>?, notebookIndices: Set<Int>?) {
+        let key = relativePath.precomposedStringWithCanonicalMapping
+        guard !key.isEmpty else { return }
+        var existing = entriesByPath[key] ?? Entry(relativePath: key, pageIndices: [], notebookIndices: [], updatedAt: Date().timeIntervalSince1970)
+        if let pageIndices {
+            existing.pageIndices = Array(Set(existing.pageIndices).union(pageIndices)).sorted()
+        }
+        if let notebookIndices {
+            existing.notebookIndices = Array(Set(existing.notebookIndices).union(notebookIndices)).sorted()
+        }
+        existing.updatedAt = Date().timeIntervalSince1970
+        entriesByPath[key] = existing
+        save()
+    }
+
+    func markUploaded(relativePath: String, pageIndices: Set<Int>?, notebookIndices: Set<Int>?) {
+        let key = relativePath.precomposedStringWithCanonicalMapping
+        guard var existing = entriesByPath[key] else { return }
+        if let pageIndices {
+            existing.pageIndices = Array(Set(existing.pageIndices).subtracting(pageIndices)).sorted()
+        } else {
+            existing.pageIndices.removeAll()
+        }
+        if let notebookIndices {
+            existing.notebookIndices = Array(Set(existing.notebookIndices).subtracting(notebookIndices)).sorted()
+        } else if pageIndices == nil {
+            existing.notebookIndices.removeAll()
+        }
+        if existing.pageIndices.isEmpty && existing.notebookIndices.isEmpty {
+            entriesByPath.removeValue(forKey: key)
+        } else {
+            existing.updatedAt = Date().timeIntervalSince1970
+            entriesByPath[key] = existing
+        }
+        save()
+    }
+
+    func pendingEntries() -> [Entry] {
+        entriesByPath.values.sorted { $0.updatedAt < $1.updatedAt }
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+            return
+        }
+        entriesByPath = decoded
+    }
+
+    private func save() {
+        guard let data = try? JSONEncoder().encode(entriesByPath) else { return }
+        try? data.write(to: fileURL, options: [.atomic])
+    }
+}
 
 enum StudySyncBackend: String, CaseIterable, Identifiable {
     case googleDrive = "googleDrive"
@@ -25,9 +108,11 @@ private enum GoogleDriveSyncError: LocalizedError {
     case unauthorized
     case forbidden(String)
     case notFound(String)
+    case conflict(String)
     case httpStatus(Int, String)
     case unsafeRelativePath(String)
     case folderCreationFailed(String)
+    case partialUploadFailure(String, [String])
 
     var errorDescription: String? {
         switch self {
@@ -45,12 +130,18 @@ private enum GoogleDriveSyncError: LocalizedError {
             return "Google Drive 拒绝访问（HTTP 403）：\(context)"
         case .notFound(let context):
             return "Google Drive 未找到目标资源（HTTP 404）：\(context)"
+        case .conflict(let context):
+            return "Google Drive 检测到版本冲突（HTTP 409/412），已保留副本：\(context)"
         case .httpStatus(let code, let context):
             return "Google Drive API 错误（HTTP \(code)）：\(context)"
         case .unsafeRelativePath(let path):
             return "检测到不安全的文件路径：\(path)"
         case .folderCreationFailed(let name):
             return "无法在 Google Drive 中创建「\(name)」文件夹。"
+        case .partialUploadFailure(let docName, let failedFiles):
+            let preview = failedFiles.prefix(6).joined(separator: "、")
+            let suffix = failedFiles.count > 6 ? " 等 \(failedFiles.count) 个文件" : ""
+            return "「\(docName)」部分文件回传失败（已跳过更新 meta.json）：\(preview)\(suffix)"
         }
     }
 }
@@ -107,6 +198,7 @@ final class GoogleDriveSyncService: ObservableObject {
     private static let maxRecursionDepth = 6
     private static let maxConcurrentDownloads = 6
     private static let maxConcurrentUploads = 4
+    private static let maxRetryAttempts = 2
     private static let filesAPIBase = "https://www.googleapis.com/drive/v3/files"
     private static let uploadAPIBase = "https://www.googleapis.com/upload/drive/v3/files"
 
@@ -120,6 +212,7 @@ final class GoogleDriveSyncService: ObservableObject {
     }()
 
     @Published var isSyncing: Bool = false
+    @Published var uploadingDocumentPaths: Set<String> = []
     @Published var isManualSyncActive: Bool = false
     @Published var statusMessage: String?
     @Published var errorMessage: String?
@@ -309,7 +402,7 @@ final class GoogleDriveSyncService: ObservableObject {
                         let accessTokenSnapshot = activeAccessToken
                         group.addTask {
                             do {
-                                let fileData = try await self.downloadFileDataForBatch(
+                                let fileData = try await self.downloadFileDataWithRetry(
                                     fileID: taskItem.item.metadata.id,
                                     expectedSize: taskItem.item.metadata.size.flatMap { Int($0) },
                                     accessToken: accessTokenSnapshot,
@@ -414,6 +507,7 @@ final class GoogleDriveSyncService: ObservableObject {
             var uploadedCount = 0
             var uploadedFileCount = 0
             var uploadFailedCount = 0
+            var uploadFailureDetails: [String] = []
             var usedRootUploadFallback = false
             var hasCreatedAppOwnedRootUploadFolder = false
             var uploadFolderID: String?
@@ -499,6 +593,7 @@ final class GoogleDriveSyncService: ObservableObject {
                 } catch {
                     print("[GoogleDriveSync] Failed to upload ink package for \(package.docBaseName): \(error.localizedDescription)")
                     uploadFailedCount += 1
+                    uploadFailureDetails.append(error.localizedDescription)
                     continue
                 }
             }
@@ -516,7 +611,15 @@ final class GoogleDriveSyncService: ObservableObject {
             lastSyncDurationSeconds = elapsed
             let elapsedNote = String(format: "（耗时 %.1fs）", elapsed)
             let failedNote = failedFileCount > 0 ? "，下载失败 \(failedFileCount) 份" : ""
-            let uploadFailedNote = uploadFailedCount > 0 ? "，回传失败 \(uploadFailedCount) 份" : ""
+            let uploadFailedNote: String
+            if uploadFailedCount > 0 {
+                let detailPreview = uploadFailureDetails.prefix(2).joined(separator: "；")
+                uploadFailedNote = detailPreview.isEmpty
+                    ? "，回传失败 \(uploadFailedCount) 份"
+                    : "，回传失败 \(uploadFailedCount) 份（\(detailPreview)）"
+            } else {
+                uploadFailedNote = ""
+            }
             statusMessage = "Google Drive 同步完成：新增 \(addedCount) / 更新 \(updatedCount) / 移动 \(movedCount) / 跳过 \(skippedCount) / 清理 \(removedCount)，回传批注 \(uploadedCount) 份（\(uploadedFileCount) 个文件）\(failedNote)\(uploadFailedNote)\(fallbackNote)\(elapsedNote)"
         } catch {
             let message = "Google Drive 同步失败：\(error.localizedDescription)"
@@ -527,6 +630,13 @@ final class GoogleDriveSyncService: ObservableObject {
 
     // MARK: - Drive API Queries & Operations
 
+    enum SingleDocUploadOutcome: Sendable {
+        case uploaded
+        case skipped
+        case failed
+        case timedOut
+    }
+
     @discardableResult
     func uploadSingleDocumentInk(
         for node: DocumentNode,
@@ -534,7 +644,58 @@ final class GoogleDriveSyncService: ObservableObject {
         targetPageIndices: Set<Int>? = nil,
         targetNotebookIndices: Set<Int>? = nil
     ) async -> Bool {
-        guard authService.isSignedIn, node.kind == .pdf else { return false }
+        let outcome = await uploadSingleDocumentInkDetailed(
+            for: node,
+            authService: authService,
+            targetPageIndices: targetPageIndices,
+            targetNotebookIndices: targetNotebookIndices
+        )
+        return outcome == .uploaded
+    }
+
+    func uploadSingleDocumentInkWithTimeout(
+        for node: DocumentNode,
+        authService: GoogleDriveAuthService,
+        targetPageIndices: Set<Int>? = nil,
+        targetNotebookIndices: Set<Int>? = nil,
+        timeoutSeconds: Double = 5.0
+    ) async -> SingleDocUploadOutcome {
+        guard authService.isSignedIn, node.kind == .pdf else { return .skipped }
+        let clampedTimeout = max(1.0, timeoutSeconds)
+        final class ResumeGate {
+            var hasResumed = false
+        }
+        let gate = ResumeGate()
+        return await withCheckedContinuation { continuation in
+            let uploadTask = Task { @MainActor in
+                let result = await self.uploadSingleDocumentInkDetailed(
+                    for: node,
+                    authService: authService,
+                    targetPageIndices: targetPageIndices,
+                    targetNotebookIndices: targetNotebookIndices
+                )
+                guard !gate.hasResumed else { return }
+                gate.hasResumed = true
+                continuation.resume(returning: result)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+                guard !gate.hasResumed else { return }
+                gate.hasResumed = true
+                // Keep uploadTask running in background so pending page artifacts + meta.json still finish cleanly.
+                _ = uploadTask
+                continuation.resume(returning: .timedOut)
+            }
+        }
+    }
+
+    private func uploadSingleDocumentInkDetailed(
+        for node: DocumentNode,
+        authService: GoogleDriveAuthService,
+        targetPageIndices: Set<Int>? = nil,
+        targetNotebookIndices: Set<Int>? = nil
+    ) async -> SingleDocUploadOutcome {
+        guard authService.isSignedIn, node.kind == .pdf else { return .skipped }
         let normalizedRelativePath = node.relativePath.precomposedStringWithCanonicalMapping
         let normalizedDocBaseName = node.name.precomposedStringWithCanonicalMapping
         guard let package = DrawingStore.shared.exportLayeredInkPackageIfPresent(
@@ -546,7 +707,7 @@ final class GoogleDriveSyncService: ObservableObject {
             targetPageIndices: targetPageIndices,
             targetNotebookIndices: targetNotebookIndices
         ) else {
-            return false
+            return .skipped
         }
 
         let fm = FileManager.default
@@ -554,7 +715,11 @@ final class GoogleDriveSyncService: ObservableObject {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 120
         let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        uploadingDocumentPaths.insert(normalizedRelativePath)
+        defer {
+            uploadingDocumentPaths.remove(normalizedRelativePath)
+            session.finishTasksAndInvalidate()
+        }
 
         do {
             activeAccessToken = try await authService.validAccessToken()
@@ -596,10 +761,58 @@ final class GoogleDriveSyncService: ObservableObject {
                     session: session
                 )
             }
-            return true
+            OfflineUploadQueue.shared.markUploaded(
+                relativePath: normalizedRelativePath,
+                pageIndices: targetPageIndices,
+                notebookIndices: targetNotebookIndices
+            )
+            return .uploaded
         } catch {
+            OfflineUploadQueue.shared.enqueue(
+                relativePath: normalizedRelativePath,
+                pageIndices: targetPageIndices,
+                notebookIndices: targetNotebookIndices
+            )
             print("[GoogleDriveSync] Single-doc ink upload failed for \(normalizedDocBaseName): \(error.localizedDescription)")
-            return false
+            return .failed
+        }
+    }
+
+    func drainOfflineQueue(authService: GoogleDriveAuthService, workspaceStore: WorkspaceStore) async {
+        guard authService.isSignedIn, !isSyncing, !OfflineUploadQueue.shared.isEmpty else { return }
+        func findNode(relativePath: String, in nodes: [DocumentNode]) -> DocumentNode? {
+            for node in nodes {
+                if !node.isDirectory && node.relativePath.precomposedStringWithCanonicalMapping == relativePath {
+                    return node
+                }
+                if let children = node.children, let found = findNode(relativePath: relativePath, in: children) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let entries = OfflineUploadQueue.shared.pendingEntries()
+        for entry in entries {
+            guard let node = findNode(relativePath: entry.relativePath, in: workspaceStore.rootNodes),
+                  node.kind == .pdf else {
+                continue
+            }
+            let pages: Set<Int>? = entry.pageIndices.isEmpty ? nil : Set(entry.pageIndices)
+            let notebooks: Set<Int>? = entry.notebookIndices.isEmpty ? nil : Set(entry.notebookIndices)
+            let outcome = await uploadSingleDocumentInkDetailed(
+                for: node,
+                authService: authService,
+                targetPageIndices: pages,
+                targetNotebookIndices: notebooks
+            )
+            if outcome == .skipped {
+                OfflineUploadQueue.shared.markUploaded(
+                    relativePath: entry.relativePath,
+                    pageIndices: pages,
+                    notebookIndices: notebooks
+                )
+            }
         }
     }
 
@@ -627,29 +840,67 @@ final class GoogleDriveSyncService: ObservableObject {
             session: session
         )
         var existingFileIDByName: [String: String] = [:]
+        var existingMetadataByName: [String: DriveFileMetadata] = [:]
         for child in existingChildren where child.trashed != true {
-            existingFileIDByName[child.name.precomposedStringWithCanonicalMapping] = child.id
+            let norm = child.name.precomposedStringWithCanonicalMapping
+            existingFileIDByName[norm] = child.id
+            existingMetadataByName[norm] = child
+        }
+
+        let conflictFormatter = DateFormatter()
+        conflictFormatter.locale = Locale(identifier: "en_US_POSIX")
+        conflictFormatter.dateFormat = "yyyyMMdd-HHmmss"
+        let conflictStamp = conflictFormatter.string(from: Date())
+        var conflictCopyNames: [String] = []
+
+        func makeConflictName(for fileName: String) -> String {
+            let ns = fileName as NSString
+            let base = ns.deletingPathExtension
+            let ext = ns.pathExtension
+            return ext.isEmpty
+                ? "\(base)_conflict_\(conflictStamp)"
+                : "\(base)_conflict_\(conflictStamp).\(ext)"
         }
 
         let metaFileName = "\(package.docId).meta.json".precomposedStringWithCanonicalMapping
-        var toUpload: [(name: String, data: Data, mimeType: String, hash: String, existingID: String?)] = []
+        var artifactUploads: [(name: String, uploadName: String, data: Data, mimeType: String, hash: String, existingID: String?)] = []
+        var metaUpload: (name: String, data: Data, mimeType: String, hash: String, existingID: String?)?
 
         for file in package.files {
             let normalizedFileName = file.fileName.precomposedStringWithCanonicalMapping
             let fileHash = DrawingStore.sha256Hex(of: file.data)
             let byteCount = file.data.count
 
-            // Skip unchanged binary artifacts (e.g. .drawing / _ink.png) when already uploaded
-            if normalizedFileName != metaFileName,
-               DrawingStore.shared.hasUploadedInkMatch(
-                   documentKey: node.logicalKey,
-                   fileName: normalizedFileName,
-                   sha256: fileHash,
-                   byteCount: byteCount
-               ) {
+            if normalizedFileName == metaFileName {
+                metaUpload = (normalizedFileName, file.data, file.mimeType, fileHash, existingFileIDByName[normalizedFileName])
                 continue
             }
-            toUpload.append((normalizedFileName, file.data, file.mimeType, fileHash, existingFileIDByName[normalizedFileName]))
+
+            // Skip unchanged binary artifacts (e.g. .drawing / _ink.png) when already uploaded
+            if DrawingStore.shared.hasUploadedInkMatch(
+                documentKey: node.logicalKey,
+                fileName: normalizedFileName,
+                sha256: fileHash,
+                byteCount: byteCount
+            ) {
+                continue
+            }
+
+            // Conflict protection: never silently overwrite a remote .drawing whose MD5 changed unexpectedly
+            var uploadName = normalizedFileName
+            var targetExistingID = existingFileIDByName[normalizedFileName]
+            if normalizedFileName.hasSuffix(".drawing"),
+               let remoteMeta = existingMetadataByName[normalizedFileName],
+               let remoteMD5 = remoteMeta.md5Checksum?.lowercased(),
+               !remoteMD5.isEmpty {
+                let localMD5 = Insecure.MD5.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
+                if localMD5 != remoteMD5 {
+                    uploadName = makeConflictName(for: normalizedFileName)
+                    targetExistingID = nil
+                    conflictCopyNames.append(uploadName)
+                }
+            }
+            artifactUploads.append((normalizedFileName, uploadName, file.data, file.mimeType, fileHash, targetExistingID))
         }
 
         var tempPreviewURL: URL? = nil
@@ -668,7 +919,7 @@ final class GoogleDriveSyncService: ObservableObject {
                 sha256: pdfHash,
                 byteCount: pdfData.count
             ) {
-                toUpload.append((previewName, pdfData, "application/pdf", pdfHash, existingFileIDByName[previewName]))
+                artifactUploads.append((previewName, previewName, pdfData, "application/pdf", pdfHash, existingFileIDByName[previewName]))
             }
         }
         defer {
@@ -678,24 +929,25 @@ final class GoogleDriveSyncService: ObservableObject {
         }
 
         var uploadedFiles = 0
-        let totalToUpload = toUpload.count
-        var cursor = 0
-        while cursor < totalToUpload {
-            let end = min(cursor + Self.maxConcurrentUploads, totalToUpload)
-            let batch = Array(toUpload[cursor..<end])
-            cursor = end
-            statusMessage = "正在回传（\(uploadedFiles + 1)–\(end)/\(totalToUpload)）：\(normalizedDocFolderName)"
+        let totalToUpload = artifactUploads.count + (metaUpload != nil ? 1 : 0)
+        let accessTokenSnapshot = activeAccessToken
 
-            let accessTokenSnapshot = activeAccessToken
-            let results = await withTaskGroup(
-                of: (String, String, Int, Error?).self,
-                returning: [(String, String, Int, Error?)].self
-            ) { group in
-                for entry in batch {
+        // Phase 1: Upload all .drawing / _ink.png / _preview.pdf artifacts with sliding-window concurrency (max 4).
+        // Each file retries up to 2 times with exponential backoff on 429 / 5xx / transient network errors.
+        // HTTP 409/412 conflicts are saved as conflict copies instead of overwriting remote ink.
+        var failedArtifacts: [(name: String, error: Error)] = []
+        if !artifactUploads.isEmpty {
+            await withTaskGroup(of: (String, String, Int, Error?).self) { group in
+                var nextIndex = 0
+
+                func enqueueNext() {
+                    guard nextIndex < artifactUploads.count else { return }
+                    let entry = artifactUploads[nextIndex]
+                    nextIndex += 1
                     group.addTask {
                         do {
-                            try await self.upsertFileFastForBatch(
-                                name: entry.name,
+                            try await self.upsertFileWithRetry(
+                                name: entry.uploadName,
                                 parentID: docFolderID,
                                 existingFileID: entry.existingID,
                                 data: entry.data,
@@ -704,38 +956,94 @@ final class GoogleDriveSyncService: ObservableObject {
                                 session: session
                             )
                             return (entry.name, entry.hash, entry.data.count, nil)
+                        } catch GoogleDriveSyncError.conflict {
+                            let fallbackName = makeConflictName(for: entry.name)
+                            do {
+                                try await self.upsertFileWithRetry(
+                                    name: fallbackName,
+                                    parentID: docFolderID,
+                                    existingFileID: nil,
+                                    data: entry.data,
+                                    mimeType: entry.mimeType,
+                                    accessToken: accessTokenSnapshot,
+                                    session: session
+                                )
+                                return (fallbackName, entry.hash, entry.data.count, nil)
+                            } catch {
+                                return (entry.name, entry.hash, entry.data.count, error)
+                            }
                         } catch {
                             return (entry.name, entry.hash, entry.data.count, error)
                         }
                     }
                 }
-                var collected: [(String, String, Int, Error?)] = []
-                for await r in group {
-                    collected.append(r)
-                }
-                return collected
-            }
 
-            for (name, hash, byteCount, err) in results {
-                if let err {
-                    throw err
+                let initialCount = min(Self.maxConcurrentUploads, artifactUploads.count)
+                for _ in 0..<initialCount {
+                    enqueueNext()
                 }
+
+                var completed = 0
+                while let (name, hash, byteCount, err) = await group.next() {
+                    completed += 1
+                    statusMessage = "正在并发回传（\(completed)/\(totalToUpload)）：\(normalizedDocFolderName)"
+                    if let err {
+                        failedArtifacts.append((name, err))
+                    } else {
+                        DrawingStore.shared.markInkFileUploaded(
+                            documentKey: node.logicalKey,
+                            fileName: name,
+                            sha256: hash,
+                            byteCount: byteCount
+                        )
+                        uploadedFiles += 1
+                    }
+                    enqueueNext()
+                }
+            }
+        }
+
+        // Phase 2 (strict barrier): NEVER upload .meta.json if any artifact failed.
+        if !failedArtifacts.isEmpty {
+            for (_, err) in failedArtifacts {
+                if case GoogleDriveSyncError.unauthorized = err {
+                    throw GoogleDriveSyncError.unauthorized
+                }
+                if err is CancellationError {
+                    throw CancellationError()
+                }
+            }
+            let failedNames = failedArtifacts.map { $0.name }.sorted()
+            print("[GoogleDriveSync] Partial upload failure for \(normalizedDocFolderName), skipped meta.json: \(failedNames.joined(separator: ", "))")
+            throw GoogleDriveSyncError.partialUploadFailure(normalizedDocFolderName, failedNames)
+        }
+
+        if let meta = metaUpload {
+            statusMessage = "正在提交索引（\(totalToUpload)/\(totalToUpload)）：\(normalizedDocFolderName)"
+            try await upsertFileWithRetry(
+                name: meta.name,
+                parentID: docFolderID,
+                existingFileID: meta.existingID,
+                data: meta.data,
+                mimeType: meta.mimeType,
+                accessToken: accessTokenSnapshot,
+                session: session
+            )
+            DrawingStore.shared.markInkFileUploaded(
+                documentKey: node.logicalKey,
+                fileName: meta.name,
+                sha256: meta.hash,
+                byteCount: meta.data.count
+            )
+            if !package.metaSignatureHash.isEmpty {
                 DrawingStore.shared.markInkFileUploaded(
                     documentKey: node.logicalKey,
-                    fileName: name,
-                    sha256: hash,
-                    byteCount: byteCount
+                    fileName: "\(metaFileName).sig",
+                    sha256: package.metaSignatureHash,
+                    byteCount: package.metaSignatureByteCount
                 )
-                if name == metaFileName, !package.metaSignatureHash.isEmpty {
-                    DrawingStore.shared.markInkFileUploaded(
-                        documentKey: node.logicalKey,
-                        fileName: "\(metaFileName).sig",
-                        sha256: package.metaSignatureHash,
-                        byteCount: package.metaSignatureByteCount
-                    )
-                }
-                uploadedFiles += 1
             }
+            uploadedFiles += 1
         }
 
         return uploadedFiles
@@ -899,6 +1207,89 @@ final class GoogleDriveSyncService: ObservableObject {
         return results
     }
 
+    nonisolated private static func isRetryableError(_ error: Error) -> Bool {
+        if let driveError = error as? GoogleDriveSyncError {
+            switch driveError {
+            case .httpStatus(let code, _):
+                return code == 429 || (500...599).contains(code)
+            case .invalidResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    nonisolated private func upsertFileWithRetry(
+        name: String,
+        parentID: String,
+        existingFileID: String?,
+        data: Data,
+        mimeType: String,
+        accessToken: String,
+        session: URLSession
+    ) async throws {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                try await upsertFileFastForBatch(
+                    name: name,
+                    parentID: parentID,
+                    existingFileID: existingFileID,
+                    data: data,
+                    mimeType: mimeType,
+                    accessToken: accessToken,
+                    session: session
+                )
+                return
+            } catch {
+                guard attempt < Self.maxRetryAttempts, Self.isRetryableError(error) else {
+                    throw error
+                }
+                let backoffNs: UInt64 = attempt == 0 ? 500_000_000 : 1_200_000_000
+                attempt += 1
+                try await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+    }
+
+    nonisolated private func downloadFileDataWithRetry(
+        fileID: String,
+        expectedSize: Int?,
+        accessToken: String,
+        session: URLSession
+    ) async throws -> Data {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await downloadFileDataForBatch(
+                    fileID: fileID,
+                    expectedSize: expectedSize,
+                    accessToken: accessToken,
+                    session: session
+                )
+            } catch {
+                guard attempt < Self.maxRetryAttempts, Self.isRetryableError(error) else {
+                    throw error
+                }
+                let backoffNs: UInt64 = attempt == 0 ? 500_000_000 : 1_200_000_000
+                attempt += 1
+                try await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+    }
+
     nonisolated private func upsertFileFastForBatch(
         name: String,
         parentID: String,
@@ -955,6 +1346,8 @@ final class GoogleDriveSyncService: ObservableObject {
             throw GoogleDriveSyncError.forbidden(name)
         case 404:
             throw GoogleDriveSyncError.notFound(name)
+        case 409, 412:
+            throw GoogleDriveSyncError.conflict(name)
         default:
             throw GoogleDriveSyncError.httpStatus(http.statusCode, name)
         }

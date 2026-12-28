@@ -15,6 +15,7 @@ struct MainSplitView: View {
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
     @AppStorage("studyos.syncBackend") private var syncBackendRaw: String = StudySyncBackend.googleDrive.rawValue
 
     @StateObject private var pdfController = PDFReaderController()
@@ -182,6 +183,20 @@ struct MainSplitView: View {
                                         geminiMenuButton(for: doc)
                                             .font(.callout.weight(.medium))
                                             .frame(width: 32, height: 32)
+                                    }
+
+                                    if workspaceStore.selectedDocument?.kind == .pdf {
+                                        Button {
+                                            showOutlineSheet = true
+                                        } label: {
+                                            Image(systemName: "list.bullet")
+                                                .font(.callout.weight(.medium))
+                                                .frame(width: 32, height: 32)
+                                        }
+                                        .accessibilityLabel("打开目录")
+
+                                        Divider().frame(height: 16)
+                                        fixedInkColorPresetsBar
                                     }
                                 }
                                 .padding(.horizontal, 6)
@@ -402,9 +417,53 @@ struct MainSplitView: View {
                 }
             )
         }
+        .onAppear {
+            if workspaceStore.selectedDocument == nil, let recent = workspaceStore.recents.first {
+                workspaceStore.openRecent(recent)
+            }
+            pdfController.onInkDirtyForSync = { dirtyPages in
+                guard googleDriveAuth.isSignedIn,
+                      !googleDriveSync.isSyncing,
+                      let doc = workspaceStore.selectedDocument,
+                      doc.kind == .pdf,
+                      !dirtyPages.isEmpty else {
+                    return
+                }
+                Task { @MainActor in
+                    await googleDriveSync.uploadSingleDocumentInk(
+                        for: doc,
+                        authService: googleDriveAuth,
+                        targetPageIndices: dirtyPages
+                    )
+                }
+            }
+        }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            switch newPhase {
+            case .active:
                 workspaceStore.rescanWorkspace()
+                if googleDriveAuth.isSignedIn && !OfflineUploadQueue.shared.isEmpty && !googleDriveSync.isSyncing {
+                    Task { @MainActor in
+                        await googleDriveSync.drainOfflineQueue(authService: googleDriveAuth, workspaceStore: workspaceStore)
+                    }
+                }
+            case .inactive, .background:
+                pdfController.flushPendingSaves()
+                if googleDriveAuth.isSignedIn,
+                   let doc = workspaceStore.selectedDocument,
+                   doc.kind == .pdf {
+                    let currentPage = max(0, workspaceStore.activeContext.pageIndex)
+                    OfflineUploadQueue.shared.enqueue(relativePath: doc.relativePath, pageIndices: [currentPage], notebookIndices: nil)
+                    Task { @MainActor in
+                        await googleDriveSync.uploadSingleDocumentInk(
+                            for: doc,
+                            authService: googleDriveAuth,
+                            targetPageIndices: [currentPage]
+                        )
+                    }
+                }
+            @unknown default:
+                break
             }
         }
         .onChange(of: googleDriveSync.isSyncing) { wasSyncing, isNowSyncing in
@@ -526,7 +585,21 @@ struct MainSplitView: View {
                 Label("粘贴并渲染交互卡片", systemImage: "rectangle.on.rectangle.angled")
             }
         } label: {
-            Image(systemName: "sparkles")
+            let normPath = doc.relativePath.precomposedStringWithCanonicalMapping
+            let isUploading = googleDriveSync.uploadingDocumentPaths.contains(normPath)
+            let isPending = offlineQueue.entriesByPath[normPath] != nil
+            let dotColor: Color = isUploading
+                ? Color(red: 0x4E / 255.0, green: 0x67 / 255.0, blue: 0x7D / 255.0)
+                : (isPending ? Color.orange.opacity(0.85) : Color.green.opacity(0.75))
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "sparkles")
+                    .padding(4)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                    .offset(x: 2, y: 1)
+                    .accessibilityLabel(isUploading ? "上传中" : (isPending ? "待补传" : "已同步"))
+            }
         } primaryAction: {
             copyCurrentPageReference()
         }
@@ -942,6 +1015,18 @@ struct MainSplitView: View {
                                 Label(node.name, systemImage: node.kind.iconName)
                                     .lineLimit(1)
                                 Spacer()
+                                let normPath = node.relativePath.precomposedStringWithCanonicalMapping
+                                if googleDriveSync.uploadingDocumentPaths.contains(normPath) {
+                                    Circle()
+                                        .fill(Color(red: 0x4E / 255.0, green: 0x67 / 255.0, blue: 0x7D / 255.0))
+                                        .frame(width: 6, height: 6)
+                                        .accessibilityLabel("上传中")
+                                } else if offlineQueue.entriesByPath[normPath] != nil {
+                                    Circle()
+                                        .fill(Color.orange.opacity(0.85))
+                                        .frame(width: 6, height: 6)
+                                        .accessibilityLabel("待补传")
+                                }
                                 if node.isRecentlyUpdated {
                                     Circle()
                                         .fill(Color.green)
@@ -1110,7 +1195,7 @@ struct MainSplitView: View {
         if doc.kind == .pdf {
             pdfController.flushPendingSaves()
             if googleDriveAuth.isSignedIn {
-                showToast("已复制位置，正在后台同步笔迹…")
+                showToast("已复制位置，正在快速同步笔迹…")
                 Task { @MainActor in
                     let targetPages: Set<Int> = (includePreviousPage && ctx.pageIndex > 0)
                         ? [ctx.pageIndex - 1, ctx.pageIndex]
@@ -1118,14 +1203,22 @@ struct MainSplitView: View {
                     let targetNotebook: Set<Int>? = pdfController.isScratchpadOpen
                         ? [max(0, pdfController.scratchPageIndex)]
                         : nil
-                    let uploaded = await googleDriveSync.uploadSingleDocumentInk(
+                    let outcome = await googleDriveSync.uploadSingleDocumentInkWithTimeout(
                         for: doc,
                         authService: googleDriveAuth,
                         targetPageIndices: targetPages,
-                        targetNotebookIndices: targetNotebook
+                        targetNotebookIndices: targetNotebook,
+                        timeoutSeconds: 5.0
                     )
-                    if uploaded {
+                    switch outcome {
+                    case .uploaded:
                         showToast("已复制位置并同步笔迹：\(ref)")
+                    case .skipped:
+                        showToast("已复制（笔迹已是最新）：\(ref)")
+                    case .timedOut:
+                        showToast("已复制位置，同步超时转为后台继续")
+                    case .failed:
+                        showToast("已复制位置，笔迹同步失败，稍后重试")
                     }
                 }
                 return
@@ -1259,6 +1352,62 @@ struct MainSplitView: View {
             && !showPairedTeXSource
             && workspaceStore.activeContext.totalPages > 0
     }
+
+    private var fixedInkColorPresetsBar: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.fixedInkPresets, id: \.name) { preset in
+                Button {
+                    pdfController.selectPresetTool(color: preset.uiColor, isHighlighter: preset.isHighlighter)
+                    showToast("已切换：\(preset.name)")
+                } label: {
+                    Circle()
+                        .fill(Color(uiColor: preset.uiColor))
+                        .frame(width: 14, height: 14)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75)
+                        )
+                        .frame(width: 24, height: 24)
+                }
+                .accessibilityLabel(preset.name)
+            }
+
+            Divider().frame(height: 14)
+
+            ForEach([(0, "细"), (1, "中")], id: \.0) { tier, label in
+                let isSelected = pdfController.selectedWidthTier == tier && !pdfController.isEraserActive
+                Button {
+                    pdfController.setPenWidthTier(tier)
+                } label: {
+                    Text(label)
+                        .font(.caption2.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .frame(width: 22, height: 22)
+                        .background(isSelected ? Color.primary.opacity(0.10) : Color.clear, in: Circle())
+                }
+                .accessibilityLabel("笔宽\(label)")
+            }
+
+            Button {
+                pdfController.toggleEraser()
+            } label: {
+                Image(systemName: "eraser")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(pdfController.isEraserActive ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
+                    .background(pdfController.isEraserActive ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
+            }
+            .accessibilityLabel(pdfController.isEraserActive ? "切回画笔" : "切换橡皮")
+        }
+    }
+
+    private static let fixedInkPresets: [(name: String, uiColor: UIColor, isHighlighter: Bool)] = [
+        ("黑笔", .label, false),
+        ("红笔", .systemRed, false),
+        ("蓝笔", .systemBlue, false),
+        ("灰笔", .systemGray, false),
+        ("荧光黄", UIColor.systemYellow.withAlphaComponent(0.55), true)
+    ]
 
     private var sidebarSyncFooter: some View {
         HStack(spacing: 6) {

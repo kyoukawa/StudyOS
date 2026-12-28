@@ -12,6 +12,10 @@ final class PDFReaderController: ObservableObject {
     @Published var scratchPageTotal: Int = 1
     @Published var outlineNodes: [PDFOutlineNode] = []
     @Published var documentToken: UUID = UUID()
+    @Published var selectedWidthTier: Int = UserDefaults.standard.integer(forKey: "studyos.inkWidthTier")
+    @Published var isEraserActive: Bool = false
+
+    private var lastInkingTool: PKInkingTool?
 
     weak var pdfView: PDFView?
     weak var activeCanvasView: PKCanvasView?
@@ -31,6 +35,7 @@ final class PDFReaderController: ObservableObject {
     var onRenderSnapshot: (() -> UIImage?)?
     var onReloadDocument: (() -> Void)?
     var onFlushPendingSaves: (() -> Void)?
+    var onInkDirtyForSync: ((Set<Int>) -> Void)?
     var onOpenScratchPage: (() -> Void)?
 
     func undo() {
@@ -83,6 +88,66 @@ final class PDFReaderController: ObservableObject {
 
     func openOrCreateScratchPage() {
         onOpenScratchPage?()
+    }
+
+    private func penWidth(for tier: Int) -> CGFloat {
+        tier == 1 ? 3.2 : 1.8
+    }
+
+    func setPenWidthTier(_ tier: Int) {
+        let clamped = (tier == 1) ? 1 : 0
+        selectedWidthTier = clamped
+        UserDefaults.standard.set(clamped, forKey: "studyos.inkWidthTier")
+        if let currentInk = sharedToolPicker.selectedTool as? PKInkingTool, currentInk.inkType != .marker {
+            let updated = PKInkingTool(currentInk.inkType, color: currentInk.color, width: penWidth(for: clamped))
+            sharedToolPicker.selectedTool = updated
+            lastInkingTool = updated
+            activeCanvasView?.tool = updated
+            scratchCanvasView?.tool = updated
+            isEraserActive = false
+        }
+    }
+
+    func toggleEraser() {
+        if sharedToolPicker.selectedTool is PKEraserTool {
+            let restore = lastInkingTool ?? PKInkingTool(.pen, color: .label, width: penWidth(for: selectedWidthTier))
+            sharedToolPicker.selectedTool = restore
+            activeCanvasView?.tool = restore
+            scratchCanvasView?.tool = restore
+            isEraserActive = false
+        } else {
+            if let currentInk = sharedToolPicker.selectedTool as? PKInkingTool {
+                lastInkingTool = currentInk
+            }
+            let eraser = PKEraserTool(.vector)
+            sharedToolPicker.selectedTool = eraser
+            activeCanvasView?.tool = eraser
+            scratchCanvasView?.tool = eraser
+            isEraserActive = true
+        }
+    }
+
+    func selectPresetTool(color: UIColor, isHighlighter: Bool = false) {
+        let width: CGFloat
+        let inkType: PKInkingTool.InkType
+        if isHighlighter {
+            inkType = .marker
+            width = 16.0
+        } else if let currentInk = sharedToolPicker.selectedTool as? PKInkingTool, currentInk.inkType != .marker {
+            inkType = currentInk.inkType
+            width = penWidth(for: selectedWidthTier)
+        } else {
+            inkType = .pen
+            width = penWidth(for: selectedWidthTier)
+        }
+        let tool = PKInkingTool(inkType, color: color, width: width)
+        sharedToolPicker.selectedTool = tool
+        if !isHighlighter {
+            lastInkingTool = tool
+        }
+        activeCanvasView?.tool = tool
+        scratchCanvasView?.tool = tool
+        isEraserActive = false
     }
 }
 
@@ -202,6 +267,8 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         let isContinuous = controller.isContinuousScroll
         pdfView.displayMode = isContinuous ? .singlePageContinuous : .singlePage
         pdfView.displayDirection = isContinuous ? .vertical : .horizontal
+        pdfView.displaysAsBook = false
+        pdfView.displayBox = .cropBox
         pdfView.usePageViewController(false)
         pdfView.autoScales = true
         pdfView.backgroundColor = UIColor.secondarySystemBackground
@@ -219,8 +286,25 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         doubleTap.cancelsTouchesInView = false
         pdfView.addGestureRecognizer(doubleTap)
 
+        let twoFingerUndo = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTwoFingerUndo(_:))
+        )
+        twoFingerUndo.numberOfTouchesRequired = 2
+        twoFingerUndo.numberOfTapsRequired = 1
+        twoFingerUndo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerUndo.cancelsTouchesInView = false
+        pdfView.addGestureRecognizer(twoFingerUndo)
+
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = context.coordinator
+        pdfView.addInteraction(pencilInteraction)
+
         if let scrollView = Self.findPDFScrollView(in: pdfView) {
             Self.configureScrollView(scrollView, pencilOnly: pencilOnly)
+            if let pinch = scrollView.pinchGestureRecognizer {
+                twoFingerUndo.require(toFail: pinch)
+            }
         }
 
         context.coordinator.pdfView = pdfView
@@ -343,10 +427,11 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         pdfView.pageOverlayViewProvider = nil
     }
 
-    final class Coordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIPencilInteractionDelegate {
         var parent: PDFPencilRepresentable
         weak var pdfView: PDFView?
         var toolPicker: PKToolPicker { parent.controller.sharedToolPicker }
+        private var lastInkingTool: PKInkingTool?
 
         private(set) var currentDocumentKey: String = ""
         private(set) var currentFingerprint: String = ""
@@ -364,6 +449,8 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         private var loadingPages: Set<Int> = []
         private var dirtyPages: Set<Int> = []
         private var pendingSaveWorkItems: [Int: DispatchWorkItem] = [:]
+        private var pendingSyncPages: Set<Int> = []
+        private var pendingSyncWorkItem: DispatchWorkItem?
         private var pendingScaleUpdateWorkItem: DispatchWorkItem?
         private var lastAppliedBackingScale: CGFloat = 0
 
@@ -408,6 +495,9 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         func teardownObservers() {
             pendingScaleUpdateWorkItem?.cancel()
             pendingScaleUpdateWorkItem = nil
+            pendingSyncWorkItem?.cancel()
+            pendingSyncWorkItem = nil
+            pendingSyncPages.removeAll()
             let center = NotificationCenter.default
             observers.forEach { center.removeObserver($0) }
             observers.removeAll()
@@ -417,6 +507,9 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
 
         func loadDocument(node: DocumentNode, initialPage: Int) {
             flushAllPendingSaves()
+            pendingSyncWorkItem?.cancel()
+            pendingSyncWorkItem = nil
+            pendingSyncPages.removeAll()
             detachAllToolPickers()
 
             canvasByPageIndex.removeAll()
@@ -567,7 +660,7 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
                 updateCanvasBackingScale(targetScale)
                 return
             }
-            if abs(targetScale - lastAppliedBackingScale) < 0.08 {
+            if abs(targetScale - lastAppliedBackingScale) < 0.02 {
                 return
             }
             let workItem = DispatchWorkItem { [weak self, weak pdfView] in
@@ -575,7 +668,7 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
                 self.updateCanvasBackingScale(self.desiredBackingScale(for: pdfView))
             }
             pendingScaleUpdateWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: workItem)
         }
 
         private func updateCanvasBackingScale(_ scale: CGFloat) {
@@ -586,17 +679,83 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         }
 
         private static func applyCrispRendering(to view: UIView, scale: CGFloat) {
-            if abs(view.contentScaleFactor - scale) > 0.05 {
+            func applyLayer(_ layer: CALayer) {
+                layer.shouldRasterize = false
+                layer.drawsAsynchronously = false
+                if abs(layer.contentsScale - scale) > 0.02 {
+                    layer.contentsScale = scale
+                    layer.setNeedsDisplay()
+                }
+                if let sublayers = layer.sublayers {
+                    for sublayer in sublayers {
+                        applyLayer(sublayer)
+                    }
+                }
+            }
+            if abs(view.contentScaleFactor - scale) > 0.02 {
                 view.contentScaleFactor = scale
+                view.setNeedsDisplay()
             }
-            let layer = view.layer
-            layer.shouldRasterize = false
-            layer.drawsAsynchronously = false
-            if abs(layer.contentsScale - scale) > 0.05 {
-                layer.contentsScale = scale
-            }
+            applyLayer(view.layer)
             for subview in view.subviews {
                 applyCrispRendering(to: subview, scale: scale)
+            }
+        }
+
+        @objc func handleTwoFingerUndo(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            parent.controller.activeCanvasView?.undoManager?.undo()
+        }
+
+        private func togglePenEraser() {
+            if toolPicker.selectedTool is PKEraserTool {
+                let restore = lastInkingTool ?? PKInkingTool(.pen, color: .label, width: 2.2)
+                toolPicker.selectedTool = restore
+                parent.controller.activeCanvasView?.tool = restore
+                parent.controller.scratchCanvasView?.tool = restore
+            } else {
+                if let currentInk = toolPicker.selectedTool as? PKInkingTool {
+                    lastInkingTool = currentInk
+                }
+                let eraser = PKEraserTool(.vector)
+                toolPicker.selectedTool = eraser
+                parent.controller.activeCanvasView?.tool = eraser
+                parent.controller.scratchCanvasView?.tool = eraser
+            }
+        }
+
+        func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+            switch UIPencilInteraction.preferredTapAction {
+            case .switchEraser, .switchPrevious, .ignore:
+                if UIPencilInteraction.preferredTapAction != .ignore {
+                    togglePenEraser()
+                }
+            case .showColorPalette:
+                if let activeCanvas = parent.controller.activeCanvasView {
+                    updateToolPickerVisibility(true, for: activeCanvas)
+                }
+            default:
+                togglePenEraser()
+            }
+        }
+
+        @available(iOS 17.5, *)
+        func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+            pencilInteractionDidTap(interaction)
+        }
+
+        @available(iOS 17.5, *)
+        func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+            guard squeeze.phase == .ended else { return }
+            switch UIPencilInteraction.preferredSqueezeAction {
+            case .switchEraser, .switchPrevious:
+                togglePenEraser()
+            case .showContextualPalette, .showInkAttributes:
+                if let activeCanvas = parent.controller.activeCanvasView {
+                    updateToolPickerVisibility(true, for: activeCanvas)
+                }
+            default:
+                break
             }
         }
 
@@ -634,6 +793,9 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
                     let clampedY = min(max(minY, scrollView.contentOffset.y + dy), maxY)
                     scrollView.setContentOffset(CGPoint(x: clampedX, y: clampedY), animated: false)
                 }
+            } completion: { [weak self, weak pdfView] _ in
+                guard let self, let pdfView else { return }
+                self.scheduleBackingScaleUpdate(for: pdfView, immediate: true)
             }
         }
 
@@ -781,13 +943,18 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
             }
         }
 
+        private var lastImmediateSaveAt: TimeInterval = 0
+
         private func scheduleDebouncedSave(forPageIndex pageIndex: Int) {
             pendingSaveWorkItems[pageIndex]?.cancel()
+            let now = Date().timeIntervalSince1970
+            let delay: TimeInterval = (now - lastImmediateSaveAt >= 1.2) ? 0.12 : 0.35
             let workItem = DispatchWorkItem { [weak self] in
+                self?.lastImmediateSaveAt = Date().timeIntervalSince1970
                 self?.flushSave(forPageIndex: pageIndex)
             }
             pendingSaveWorkItems[pageIndex] = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
         }
 
         func flushSave(forPageIndex pageIndex: Int) {
@@ -831,6 +998,26 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
                     )
                 }
             }
+            scheduleDebouncedSync(forPageIndex: pageIndex)
+        }
+
+        private func scheduleDebouncedSync(forPageIndex pageIndex: Int) {
+            pendingSyncPages.insert(pageIndex)
+            pendingSyncWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.flushDirtySyncQueue()
+            }
+            pendingSyncWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: workItem)
+        }
+
+        private func flushDirtySyncQueue() {
+            pendingSyncWorkItem?.cancel()
+            pendingSyncWorkItem = nil
+            guard !pendingSyncPages.isEmpty else { return }
+            let pages = pendingSyncPages
+            pendingSyncPages.removeAll()
+            parent.controller.onInkDirtyForSync?(pages)
         }
 
         func flushAllPendingSaves() {
@@ -854,6 +1041,7 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
             guard newIndex != NSNotFound else { return }
 
             if newIndex != currentPageIndex {
+                flushDirtySyncQueue()
                 currentPageIndex = newIndex
                 parent.controller.currentPageIndex = newIndex
                 if let activeCanvas = canvasByPageIndex[newIndex] {

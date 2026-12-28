@@ -3,7 +3,13 @@ package com.studyos.reader.data
 import android.content.Context
 import com.studyos.reader.model.DriveSyncConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.FileOutputStream
@@ -11,6 +17,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DriveSyncResult(
     val success: Boolean,
@@ -40,7 +47,7 @@ private data class RemotePdfItem(
  * Google Drive API v3 只读同步骨架（零第三方 HTTP/JSON 依赖）。
  *
  * 与 iOS 端 `GoogleDriveSyncService` 对齐：
- * - 默认根目录 ID：`YOUR_GOOGLE_DRIVE_ROOT_FOLDER_ID`（`StudyOS_Library`）
+ * - 默认根目录 ID：`YOUR_ROOT_FOLDER_ID`（`StudyOS_Library`）
  * - 自动忽略目录：`99_待清理旧版`、`GoodNotes`、`00_StudyOS笔迹回传`、`tex源码`
  * - 仅拉取 PDF 文件进行离线缓存，按 `md5Checksum` + `modifiedTime` 做增量跳过
  * - OAuth 登录流程占位：回到电脑后可在 Google Cloud Console 配置 Android OAuth Client ID
@@ -58,6 +65,8 @@ class GoogleDriveSyncRepository(
         const val PDF_MIME = "application/pdf"
         const val CONNECT_TIMEOUT_MS = 20_000
         const val READ_TIMEOUT_MS = 60_000
+        const val MAX_CONCURRENT_DOWNLOADS = 3
+        const val MAX_DOWNLOAD_RETRIES = 2
     }
 
     suspend fun syncReadOnly(onProgress: (String) -> Unit = {}): DriveSyncResult =
@@ -86,12 +95,19 @@ class GoogleDriveSyncRepository(
                 var updated = 0
                 var skipped = 0
                 var failed = 0
+                data class DownloadTask(
+                    val item: RemotePdfItem,
+                    val targetFile: java.io.File,
+                    val cachedEntry: JSONObject?,
+                    val existed: Boolean
+                )
+                val pendingDownloads = mutableListOf<DownloadTask>()
 
-                remoteItems.forEachIndexed { index, item ->
+                for (item in remoteItems) {
                     val targetFile = libraryStore.resolveSafeDriveCacheFile(item.relativePath)
                     if (targetFile == null) {
                         failed++
-                        return@forEachIndexed
+                        continue
                     }
 
                     val cachedEntry = manifestJson.optJSONObject(item.relativePath)
@@ -104,27 +120,51 @@ class GoogleDriveSyncRepository(
                     if (isUnchanged) {
                         nextManifest.put(item.relativePath, cachedEntry)
                         skipped++
-                        return@forEachIndexed
+                        continue
                     }
 
-                    onProgress("正在缓存 (${index + 1}/${remoteItems.size})：${item.meta.name}")
-                    val existed = targetFile.exists()
-                    val ok = downloadFile(item.meta.id, token, targetFile)
-                    if (ok) {
-                        nextManifest.put(
-                            item.relativePath,
-                            JSONObject().apply {
-                                put("fileId", item.meta.id)
-                                put("md5", item.meta.md5Checksum ?: "")
-                                put("modifiedTime", item.meta.modifiedTime ?: "")
-                                put("size", item.meta.size)
+                    pendingDownloads += DownloadTask(
+                        item = item,
+                        targetFile = targetFile,
+                        cachedEntry = cachedEntry,
+                        existed = targetFile.exists()
+                    )
+                }
+
+                if (pendingDownloads.isNotEmpty()) {
+                    val semaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+                    val completedCount = AtomicInteger(0)
+                    val totalPending = pendingDownloads.size
+                    val results = coroutineScope {
+                        pendingDownloads.map { task ->
+                            async(Dispatchers.IO) {
+                                semaphore.withPermit {
+                                    val ok = downloadFileWithRetry(task.item.meta.id, token, task.targetFile)
+                                    val done = completedCount.incrementAndGet()
+                                    onProgress("正在并发缓存 ($done/$totalPending)：${task.item.meta.name}")
+                                    Pair(task, ok)
+                                }
                             }
-                        )
-                        if (existed) updated++ else added++
-                    } else {
-                        failed++
-                        if (cachedEntry != null) {
-                            nextManifest.put(item.relativePath, cachedEntry)
+                        }.awaitAll()
+                    }
+
+                    for ((task, ok) in results) {
+                        if (ok) {
+                            nextManifest.put(
+                                task.item.relativePath,
+                                JSONObject().apply {
+                                    put("fileId", task.item.meta.id)
+                                    put("md5", task.item.meta.md5Checksum ?: "")
+                                    put("modifiedTime", task.item.meta.modifiedTime ?: "")
+                                    put("size", task.item.meta.size)
+                                }
+                            )
+                            if (task.existed) updated++ else added++
+                        } else {
+                            failed++
+                            if (task.cachedEntry != null) {
+                                nextManifest.put(task.item.relativePath, task.cachedEntry)
+                            }
                         }
                     }
                 }
@@ -228,7 +268,23 @@ class GoogleDriveSyncRepository(
         return files
     }
 
-    private fun downloadFile(fileId: String, accessToken: String, target: java.io.File): Boolean {
+    private suspend fun downloadFileWithRetry(fileId: String, accessToken: String, target: java.io.File): Boolean {
+        for (attempt in 0..MAX_DOWNLOAD_RETRIES) {
+            val status = downloadFile(fileId, accessToken, target)
+            if (status == DownloadStatus.SUCCESS) return true
+            if (status == DownloadStatus.PERMANENT_FAILURE || attempt == MAX_DOWNLOAD_RETRIES) return false
+            delay(if (attempt == 0) 500L else 1_200L)
+        }
+        return false
+    }
+
+    private enum class DownloadStatus {
+        SUCCESS,
+        RETRYABLE_FAILURE,
+        PERMANENT_FAILURE
+    }
+
+    private fun downloadFile(fileId: String, accessToken: String, target: java.io.File): DownloadStatus {
         target.parentFile?.mkdirs()
         val tempFile = java.io.File(target.parentFile, "${target.name}.tmp")
         val endpoint = "${DriveSyncConfig.FILES_API_BASE}/${URLEncoder.encode(fileId, "UTF-8")}?alt=media"
@@ -243,7 +299,11 @@ class GoogleDriveSyncRepository(
             val code = conn.responseCode
             if (code !in 200..299) {
                 tempFile.delete()
-                return false
+                return if (code == 429 || code in 500..599) {
+                    DownloadStatus.RETRYABLE_FAILURE
+                } else {
+                    DownloadStatus.PERMANENT_FAILURE
+                }
             }
             conn.inputStream.use { input ->
                 FileOutputStream(tempFile).use { output ->
@@ -251,10 +311,10 @@ class GoogleDriveSyncRepository(
                 }
             }
             if (target.exists()) target.delete()
-            tempFile.renameTo(target)
+            if (tempFile.renameTo(target)) DownloadStatus.SUCCESS else DownloadStatus.RETRYABLE_FAILURE
         } catch (_: Exception) {
             tempFile.delete()
-            false
+            DownloadStatus.RETRYABLE_FAILURE
         } finally {
             conn?.disconnect()
         }

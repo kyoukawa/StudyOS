@@ -6,7 +6,9 @@
 
 ### iPadOS 端（SwiftUI + PDFKit + PencilKit）
 - **扁平科目资料库挂载**：直接挂载本地或同步的 `StudyOS_Library` 目录，支持科目筛选、搜索、最近打开与本地增量缓存。
-- **PDFKit + PencilKit 原生批注**：120Hz 手写批注、仅 Apple Pencil 书写开关、页码滑块、草稿页与原子化本地保存。
+- **PDFKit + PencilKit 原生批注**：120Hz 手写批注、`layer.sublayers` 递归高清倍率刷新、iOS 17.5+ `UIPencilInteraction`、双指轻点撤销、固定笔色条（黑/红/蓝/灰/荧光黄 + 笔宽记忆 + 一键橡皮）、仅 Apple Pencil 书写开关、多级 `PDFOutline` 目录跳转与后台线程序列化。
+- **并发两阶段安全同步 & 离线队列**：Google Drive 上传/下载并发加速（4/6 通道 + 429/5xx 退避重试）、严格两阶段屏障（全部页面文件成功后才提交 `.meta.json`）、MD5/409/412 冲突另存副本不静默覆盖、持久化 `OfflineUploadQueue` 自动补传、书架与 AI 按钮 6pt 同步状态圆点。
+- **StudyUI 声明式原生原型**：内置 `StudyUIDynamicCard.swift`（9 种原语、容错 JSON 解析、双栏锚点联动与选择题复盘 `#Preview`）。
 - **AI 协作定位符**：一键复制 `<relativePath> 第 X/Y 页`，配合 Gemini / 任意 OpenAI 兼容接口进行文档锚定答疑（密钥仅存系统 Keychain）。
 - **离线 HTML / Markdown / TeX 预览**：内置轻量 `WKWebView` 与源码预览。
 - **零 `.pbxproj` 工程**：使用 XcodeGen（`project.yml`）配合 GitHub Actions `macos-15` 自动打包未签名 `.ipa`。
