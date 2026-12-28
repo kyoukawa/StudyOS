@@ -1,0 +1,64 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and Swift versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild \
+            -project StudyOS.xcodeproj \
+            -scheme StudyOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify app bundle and package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/StudyOS.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built app not found at $APP_PATH"
+            exit 1
+          fi
+
+          APP_SIZE=$(du -sh "$APP_PATH" | awk '{print $1}')
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist" 2>/dev/null || echo "unknown")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist" 2>/dev/null || echo "unknown")
+          echo "Built StudyOS.app | Size: $APP_SIZE | Bundle ID: $BUNDLE_ID | Min iPadOS: $MIN_OS"
+
+          rm -rf Payload StudyOS-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry StudyOS-unsigned.ipa Payload
+          ls -lh StudyOS-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOS-unsigned-ipa
+          path: StudyOS-unsigned.ipa
+          retention-days: 30

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none';" />
+  <title>StudyOS IUI Runtime</title>
+  <link rel="stylesheet" href="./iui-styles.css" />
+  <script>
+    window.__studyosIUIQueue = window.__studyosIUIQueue || [];
+    window.__studyosRenderIUI = function (markup, theme, streaming) {
+      window.__studyosIUIQueue.push({
+        markup: markup == null ? "" : String(markup),
+        theme: theme === "noir" ? "noir" : "paper",
+        streaming: Boolean(streaming)
+      });
+      return true;
+    };
+  </script>
+</head>
+<body data-theme="paper">
+  <intelligent-ui id="iui-root"></intelligent-ui>
+  <div id="iui-error-banner" role="alert" hidden></div>
+  <script src="./iui-runtime.js"></script>
+</body>
+</html>
