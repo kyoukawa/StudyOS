@@ -2589,7 +2589,7 @@ struct StudyUIInlineCompanionView: View {
     }
 
     private func reloadMatch() {
-        cardStore.reload(mountedRootURL: mountedRootURL)
+        cardStore.reloadLocalCatalog(mountedRootURL: mountedRootURL)
         if let found = cardStore.matchingDescriptor(for: documentNode) {
             matchedDescriptor = found
             let loaded = cardStore.loadNode(for: found)
