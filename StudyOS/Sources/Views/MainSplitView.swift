@@ -1004,8 +1004,7 @@ struct MainSplitView: View {
                                 }
                             )
                             .frame(
-                                width: showInlineCompanion ? geo.size.width * companionSplitRatio : nil,
-                                maxWidth: showInlineCompanion ? nil : .infinity,
+                                maxWidth: showInlineCompanion ? geo.size.width * companionSplitRatio : .infinity,
                                 maxHeight: .infinity
                             )
 
