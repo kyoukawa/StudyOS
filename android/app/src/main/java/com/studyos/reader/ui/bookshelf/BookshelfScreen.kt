@@ -316,7 +316,7 @@ private fun DocumentCard(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(RoundedCornerShape(11.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10)),
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
