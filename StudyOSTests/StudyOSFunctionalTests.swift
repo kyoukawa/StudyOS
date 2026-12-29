@@ -708,7 +708,7 @@ final class StudyOSFunctionalTests: XCTestCase {
     func testStudyUIClassroomJSONParsing() {
         let demo = StudyUIDemoFixtures.openUIReadingCard
         XCTAssertEqual(demo.kind, .vstack)
-        XCTAssertEqual(demo.children?.count, 2)
+        XCTAssertEqual(demo.children?.count, 3)
 
         guard let split = demo.children?.first(where: { $0.kind == .split }) else {
             XCTFail("Expected split node in demo fixture")
