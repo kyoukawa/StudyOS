@@ -3,6 +3,7 @@ import SwiftUI
 struct AICopilotDrawer: View {
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var aiClient: AIClient
+    var showsHeader: Bool = true
     let onClose: () -> Void
     let onOpenSettings: () -> Void
     let onCopyCurrentPageImage: () -> Void
@@ -22,7 +23,9 @@ struct AICopilotDrawer: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            if showsHeader {
+                headerBar
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {

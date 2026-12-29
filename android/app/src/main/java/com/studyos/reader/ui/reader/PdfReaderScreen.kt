@@ -10,11 +10,15 @@ import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +37,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -76,8 +81,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -93,17 +100,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
- * 极简纯净 PDF 阅读器（零手写 / 无绘图画布依赖）。
- * 基于 Android 原生 `PdfRenderer`：
- * - 支持竖向连续滚动 / 单页左右翻页
- * - 双指缩放 + 双击切换 1x / 2x
- * - 记忆上次阅读页码（通过 `logicalKey`）
- * - 纯白 / 纸感浅色 / 夜间反色阅读模式
- * - 单击屏幕中央一键切换全屏沉浸阅读
- * - 极简「AI 按钮」一键复制 `<relativePath> 第 X/Y 页`（可选跳转 Gemini App）
+ * 现代悬浮胶囊风格 PDF 阅读器：
+ * - 非缩放态 100% 放行单指竖向滚动/水平翻页，仅双指缩放或已放大拖移时消费手势
+ * - 真实视口边界钳制 + 双击 1x/2x 切换
+ * - 线程安全 `PdfRendererHolder`（AtomicBoolean + Mutex）与相邻页预渲染
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -129,50 +133,43 @@ fun PdfReaderScreen(
         mutableIntStateOf(document.lastReadPageIndex.coerceAtLeast(0))
     }
 
-    // Pinch/double-tap zoom state shared across the viewport
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val rendererHolder = remember(document.localPath) { PdfRendererHolder(File(document.localPath)) }
-
-    DisposableEffect(rendererHolder) {
-        onDispose { rendererHolder.close() }
+    val targetRenderWidthPx = remember(context) {
+        (context.resources.displayMetrics.widthPixels * 1.4f).roundToInt().coerceIn(1080, 2000)
     }
 
-    // Toggle system bars for immersive fullscreen reading
+    val rendererHolder = remember(document.localPath) { PdfRendererHolder(File(document.localPath)) }
+    DisposableEffect(rendererHolder) { onDispose { rendererHolder.close() } }
+
     DisposableEffect(isFullscreen) {
         val window = (context as? Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         if (controller != null) {
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (isFullscreen) {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-            }
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (isFullscreen) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
         }
-        onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-        }
+        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
     }
 
     LaunchedEffect(rendererHolder) {
         try {
             val count = rendererHolder.open()
             pageCount = count
-            if (count > 0) {
-                currentPageIndex = document.lastReadPageIndex.coerceIn(0, count - 1)
-            }
+            if (count > 0) currentPageIndex = document.lastReadPageIndex.coerceIn(0, count - 1)
         } catch (e: Exception) {
             loadError = "无法打开 PDF：${e.message ?: "文件可能已损坏"}"
         }
     }
 
-    // Persist reading progress whenever current page changes
+    // Persist progress + prefetch adjacent pages for instant page turns
     LaunchedEffect(currentPageIndex, pageCount) {
         if (pageCount > 0) {
             onSaveProgress(currentPageIndex, pageCount)
+            rendererHolder.prefetchNeighbors(currentPageIndex, targetRenderWidthPx)
         }
     }
 
@@ -181,24 +178,14 @@ fun PdfReaderScreen(
         ReaderPaperTheme.PAPER_LIGHT -> StudyPalette.PaperBackground
         ReaderPaperTheme.NIGHT -> StudyPalette.Charcoal
     }
-
     val chromeContainer = when (paperTheme) {
-        ReaderPaperTheme.PURE_LIGHT -> StudyPalette.PureWhite.copy(alpha = 0.96f)
-        ReaderPaperTheme.PAPER_LIGHT -> StudyPalette.PaperBackground.copy(alpha = 0.96f)
-        ReaderPaperTheme.NIGHT -> Color(0xFF181818).copy(alpha = 0.96f)
+        ReaderPaperTheme.PURE_LIGHT -> StudyPalette.PureWhite.copy(alpha = 0.90f)
+        ReaderPaperTheme.PAPER_LIGHT -> StudyPalette.PaperBackground.copy(alpha = 0.90f)
+        ReaderPaperTheme.NIGHT -> Color(0xFF1A1D22).copy(alpha = 0.90f)
     }
-
-    val chromeContent = if (paperTheme == ReaderPaperTheme.NIGHT) {
-        Color(0xFFEAEAEA)
-    } else {
-        StudyPalette.Ink
-    }
-
-    val chromeMuted = if (paperTheme == ReaderPaperTheme.NIGHT) {
-        StudyPalette.MutedDark
-    } else {
-        StudyPalette.MutedLight
-    }
+    val chromeContent = if (paperTheme == ReaderPaperTheme.NIGHT) Color(0xFFECEEF2) else StudyPalette.Ink
+    val chromeMuted = if (paperTheme == ReaderPaperTheme.NIGHT) StudyPalette.MutedDark else StudyPalette.MutedLight
+    val chromeBorder = if (paperTheme == ReaderPaperTheme.NIGHT) StudyPalette.HairlineDark else StudyPalette.HairlineLight
 
     val pageColorFilter = remember(paperTheme) {
         when (paperTheme) {
@@ -241,24 +228,17 @@ fun PdfReaderScreen(
                 actionLabel = "打开 Gemini",
                 duration = SnackbarDuration.Short
             )
-            if (result == SnackbarResult.ActionPerformed) {
-                AiLocatorHelper.openGeminiApp(context)
-            }
+            if (result == SnackbarResult.ActionPerformed) AiLocatorHelper.openGeminiApp(context)
         }
     }
 
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = document.lastReadPageIndex.coerceAtLeast(0)
-    )
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = document.lastReadPageIndex.coerceAtLeast(0))
     val pagerState = rememberPagerState(
         initialPage = currentPageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
         pageCount = { pageCount.coerceAtLeast(1) }
     )
+    val visibleVerticalIndex by remember { derivedStateOf { listState.firstVisibleItemIndex } }
 
-    // Sync visible page index back to state
-    val visibleVerticalIndex by remember {
-        derivedStateOf { listState.firstVisibleItemIndex }
-    }
     LaunchedEffect(visibleVerticalIndex, scrollMode, pageCount) {
         if (scrollMode == ReaderScrollMode.VERTICAL && pageCount > 0) {
             currentPageIndex = visibleVerticalIndex.coerceIn(0, pageCount - 1)
@@ -269,16 +249,11 @@ fun PdfReaderScreen(
             currentPageIndex = pagerState.currentPage.coerceIn(0, pageCount - 1)
         }
     }
-
-    // Jump when switching modes so user stays on the exact same page
     LaunchedEffect(scrollMode, pageCount) {
         if (pageCount > 0) {
             val target = currentPageIndex.coerceIn(0, pageCount - 1)
-            if (scrollMode == ReaderScrollMode.VERTICAL) {
-                listState.scrollToItem(target)
-            } else {
-                pagerState.scrollToPage(target)
-            }
+            if (scrollMode == ReaderScrollMode.VERTICAL) listState.scrollToItem(target)
+            else pagerState.scrollToPage(target)
         }
     }
 
@@ -286,19 +261,12 @@ fun PdfReaderScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(canvasBackground)
+            .onSizeChanged { viewportSize = it }
     ) {
         when {
             loadError != null -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
+                Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(text = loadError.orEmpty(), color = chromeContent)
                         TextButton(onClick = onBack) { Text("返回书架") }
                     }
@@ -306,7 +274,7 @@ fun PdfReaderScreen(
             }
             pageCount == 0 -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = chromeContent, strokeWidth = 2.dp)
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, strokeWidth = 2.dp)
                 }
             }
             else -> {
@@ -326,21 +294,32 @@ fun PdfReaderScreen(
                                 }
                             )
                         }
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val nextScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
-                                if (nextScale <= 1.02f) {
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                } else {
-                                    zoomScale = nextScale
-                                    val maxOffsetX = (nextScale - 1f) * 520f
-                                    val maxOffsetY = (nextScale - 1f) * 760f
-                                    panOffset = Offset(
-                                        x = (panOffset.x + pan.x).coerceIn(-maxOffsetX, maxOffsetX),
-                                        y = (panOffset.y + pan.y).coerceIn(-maxOffsetY, maxOffsetY)
-                                    )
-                                }
+                        .pointerInput(viewportSize) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val shouldHandle = pressedCount >= 2 || zoomScale > 1.02f
+                                    if (shouldHandle && (zoomChange != 1f || panChange != Offset.Zero)) {
+                                        val nextScale = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
+                                        if (nextScale <= 1.02f) {
+                                            zoomScale = 1f
+                                            panOffset = Offset.Zero
+                                        } else {
+                                            zoomScale = nextScale
+                                            val maxX = ((nextScale - 1f) * viewportSize.width * 0.5f).coerceAtLeast(0f)
+                                            val maxY = ((nextScale - 1f) * viewportSize.height * 0.5f).coerceAtLeast(0f)
+                                            panOffset = Offset(
+                                                x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                            )
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         }
                         .graphicsLayer {
@@ -353,8 +332,8 @@ fun PdfReaderScreen(
                     if (scrollMode == ReaderScrollMode.VERTICAL) {
                         LazyColumn(
                             state = listState,
-                            userScrollEnabled = zoomScale <= 1.05f,
-                            contentPadding = PaddingValues(vertical = if (isFullscreen) 12.dp else 72.dp),
+                            userScrollEnabled = zoomScale <= 1.02f,
+                            contentPadding = PaddingValues(vertical = if (isFullscreen) 12.dp else 76.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
@@ -362,39 +341,29 @@ fun PdfReaderScreen(
                                 PdfPageCard(
                                     rendererHolder = rendererHolder,
                                     pageIndex = pageIndex,
+                                    targetWidthPx = targetRenderWidthPx,
                                     colorFilter = pageColorFilter,
-                                    placeholderColor = if (paperTheme == ReaderPaperTheme.NIGHT) {
-                                        Color(0xFF1F1F1F)
-                                    } else {
-                                        StudyPalette.SoftGray
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 8.dp)
+                                    placeholderColor = if (paperTheme == ReaderPaperTheme.NIGHT) Color(0xFF1F2227) else StudyPalette.SoftGray,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
                                 )
                             }
                         }
                     } else {
                         HorizontalPager(
                             state = pagerState,
-                            userScrollEnabled = zoomScale <= 1.05f,
+                            userScrollEnabled = zoomScale <= 1.02f,
                             modifier = Modifier.fillMaxSize()
                         ) { pageIndex ->
                             Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 8.dp, vertical = if (isFullscreen) 8.dp else 64.dp),
+                                modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = if (isFullscreen) 8.dp else 72.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 PdfPageCard(
                                     rendererHolder = rendererHolder,
                                     pageIndex = pageIndex,
+                                    targetWidthPx = targetRenderWidthPx,
                                     colorFilter = pageColorFilter,
-                                    placeholderColor = if (paperTheme == ReaderPaperTheme.NIGHT) {
-                                        Color(0xFF1F1F1F)
-                                    } else {
-                                        StudyPalette.SoftGray
-                                    },
+                                    placeholderColor = if (paperTheme == ReaderPaperTheme.NIGHT) Color(0xFF1F2227) else StudyPalette.SoftGray,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
@@ -404,217 +373,142 @@ fun PdfReaderScreen(
             }
         }
 
-        // Top minimal chrome
+        // Modern floating capsule top bar
         AnimatedVisibility(
             visible = !isFullscreen,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
             Surface(
                 color = chromeContainer,
                 contentColor = chromeContent,
-                shadowElevation = 0.dp
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, chromeBorder),
+                shadowElevation = 3.dp
             ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .height(52.dp)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                                contentDescription = "返回书架"
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回书架")
+                    }
+                    Text(
+                        text = document.displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { copyAiLocator(includePreviousPage = false) }) {
+                        Icon(Icons.Outlined.AutoAwesome, contentDescription = "复制 AI 页码定位符", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(text = "AI", color = MaterialTheme.colorScheme.primary)
+                    }
+                    IconButton(onClick = { isFullscreen = true }) {
+                        Icon(Icons.Outlined.Fullscreen, contentDescription = "全屏沉浸阅读")
+                    }
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "更多阅读选项")
                         }
-                        Text(
-                            text = document.displayTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        // One-tap minimal AI locator button
-                        TextButton(
-                            onClick = { copyAiLocator(includePreviousPage = false) }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.AutoAwesome,
-                                contentDescription = "复制 AI 页码定位符",
-                                tint = chromeContent,
-                                modifier = Modifier.size(16.dp)
+                        DropdownMenu(expanded = showOverflowMenu, onDismissRequest = { showOverflowMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("复制本页及上页定位符") },
+                                onClick = { showOverflowMenu = false; copyAiLocator(includePreviousPage = true) }
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(text = "AI", color = chromeContent)
-                        }
-                        IconButton(onClick = { isFullscreen = true }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Fullscreen,
-                                contentDescription = "全屏沉浸阅读"
+                            DropdownMenuItem(
+                                text = { Text("打开 Gemini App") },
+                                onClick = { showOverflowMenu = false; AiLocatorHelper.openGeminiApp(context) }
                             )
-                        }
-                        Box {
-                            IconButton(onClick = { showOverflowMenu = true }) {
-                                Icon(
-                                    imageVector = Icons.Outlined.MoreVert,
-                                    contentDescription = "更多阅读选项"
+                            HorizontalDivider()
+                            ReaderScrollMode.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Text((if (mode == scrollMode) "✓ " else "   ") + mode.label) },
+                                    onClick = { showOverflowMenu = false; onScrollModeChange(mode) }
                                 )
                             }
-                            DropdownMenu(
-                                expanded = showOverflowMenu,
-                                onDismissRequest = { showOverflowMenu = false }
-                            ) {
+                            HorizontalDivider()
+                            ReaderPaperTheme.entries.forEach { theme ->
                                 DropdownMenuItem(
-                                    text = { Text("复制本页及上页定位符") },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        copyAiLocator(includePreviousPage = true)
-                                    }
+                                    text = { Text((if (theme == paperTheme) "✓ " else "   ") + "${theme.label}背景") },
+                                    onClick = { showOverflowMenu = false; onPaperThemeChange(theme) }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("打开 Gemini App") },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        AiLocatorHelper.openGeminiApp(context)
-                                    }
-                                )
-                                HorizontalDivider()
-                                ReaderScrollMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            val prefix = if (mode == scrollMode) "✓ " else "   "
-                                            Text("$prefix${mode.label}")
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            onScrollModeChange(mode)
-                                        }
-                                    )
-                                }
-                                HorizontalDivider()
-                                ReaderPaperTheme.entries.forEach { theme ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            val prefix = if (theme == paperTheme) "✓ " else "   "
-                                            Text("$prefix${theme.label}背景")
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            onPaperThemeChange(theme)
-                                        }
-                                    )
-                                }
                             }
                         }
                     }
-                    HorizontalDivider(
-                        color = if (paperTheme == ReaderPaperTheme.NIGHT) {
-                            StudyPalette.HairlineDark
-                        } else {
-                            StudyPalette.HairlineLight
-                        }
-                    )
                 }
             }
         }
 
-        // Bottom minimal page scrubber
+        // Modern floating capsule bottom page scrubber
         AnimatedVisibility(
             visible = !isFullscreen && pageCount > 0,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
             Surface(
                 color = chromeContainer,
                 contentColor = chromeContent,
-                shadowElevation = 0.dp
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, chromeBorder),
+                shadowElevation = 3.dp
             ) {
-                Column {
-                    HorizontalDivider(
-                        color = if (paperTheme == ReaderPaperTheme.NIGHT) {
-                            StudyPalette.HairlineDark
-                        } else {
-                            StudyPalette.HairlineLight
-                        }
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "${currentPageIndex + 1} / $pageCount",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = chromeMuted
-                        )
-                        if (pageCount > 1) {
-                            Slider(
-                                value = currentPageIndex.toFloat(),
-                                onValueChange = { value ->
-                                    val target = value.roundToInt().coerceIn(0, pageCount - 1)
-                                    if (target != currentPageIndex) {
-                                        currentPageIndex = target
-                                        scope.launch {
-                                            if (scrollMode == ReaderScrollMode.VERTICAL) {
-                                                listState.scrollToItem(target)
-                                            } else {
-                                                pagerState.scrollToPage(target)
-                                            }
-                                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(text = "${currentPageIndex + 1} / $pageCount", style = MaterialTheme.typography.bodySmall, color = chromeMuted)
+                    if (pageCount > 1) {
+                        Slider(
+                            value = currentPageIndex.toFloat(),
+                            onValueChange = { value ->
+                                val target = value.roundToInt().coerceIn(0, pageCount - 1)
+                                if (target != currentPageIndex) {
+                                    currentPageIndex = target
+                                    scope.launch {
+                                        if (scrollMode == ReaderScrollMode.VERTICAL) listState.scrollToItem(target)
+                                        else pagerState.scrollToPage(target)
                                     }
-                                },
-                                valueRange = 0f..(pageCount - 1).toFloat(),
-                                modifier = Modifier.weight(1f)
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                        Text(
-                            text = paperTheme.label,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = chromeMuted
+                                }
+                            },
+                            valueRange = 0f..(pageCount - 1).toFloat(),
+                            modifier = Modifier.weight(1f)
                         )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
+                    Text(text = paperTheme.label, style = MaterialTheme.typography.bodySmall, color = chromeMuted)
                 }
             }
         }
 
-        // Quiet floating exit button in fullscreen mode (top-right corner)
         AnimatedVisibility(
             visible = isFullscreen,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .statusBarsPadding()
-                .padding(12.dp)
+            modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp)
         ) {
             Surface(
-                color = chromeContainer.copy(alpha = 0.72f),
+                color = chromeContainer.copy(alpha = 0.78f),
                 contentColor = chromeContent,
-                shape = RoundedCornerShape(20.dp)
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, chromeBorder)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { copyAiLocator(includePreviousPage = false) }) {
-                        Icon(
-                            imageVector = Icons.Outlined.AutoAwesome,
-                            contentDescription = "复制 AI 定位符",
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.Outlined.AutoAwesome, contentDescription = "复制 AI 定位符", modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = { isFullscreen = false }) {
-                        Icon(
-                            imageVector = Icons.Outlined.FullscreenExit,
-                            contentDescription = "退出全屏",
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.Outlined.FullscreenExit, contentDescription = "退出全屏", modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -622,9 +516,7 @@ fun PdfReaderScreen(
 
         SnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = if (isFullscreen) 16.dp else 68.dp)
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isFullscreen) 18.dp else 76.dp)
         )
     }
 }
@@ -633,20 +525,17 @@ fun PdfReaderScreen(
 private fun PdfPageCard(
     rendererHolder: PdfRendererHolder,
     pageIndex: Int,
+    targetWidthPx: Int,
     colorFilter: ColorFilter?,
     placeholderColor: Color,
     modifier: Modifier = Modifier
 ) {
-    var bitmap by remember(rendererHolder, pageIndex) {
-        mutableStateOf(rendererHolder.getCachedBitmap(pageIndex))
-    }
-    var ratio by remember(rendererHolder, pageIndex) {
-        mutableFloatStateOf(rendererHolder.getCachedAspectRatio(pageIndex) ?: (1f / 1.414f))
-    }
+    var bitmap by remember(rendererHolder, pageIndex) { mutableStateOf(rendererHolder.getCachedBitmap(pageIndex)) }
+    var ratio by remember(rendererHolder, pageIndex) { mutableFloatStateOf(rendererHolder.getCachedAspectRatio(pageIndex) ?: (1f / 1.414f)) }
 
-    LaunchedEffect(rendererHolder, pageIndex) {
+    LaunchedEffect(rendererHolder, pageIndex, targetWidthPx) {
         if (bitmap == null) {
-            val rendered = rendererHolder.renderPage(pageIndex, targetWidthPx = 1440)
+            val rendered = rendererHolder.renderPage(pageIndex, targetWidthPx = targetWidthPx)
             if (rendered != null) {
                 bitmap = rendered.bitmap
                 ratio = rendered.aspectRatio
@@ -655,11 +544,11 @@ private fun PdfPageCard(
     }
 
     val currentBitmap = bitmap
-    Box(
-        modifier = modifier
-            .aspectRatio(ratio.coerceIn(0.4f, 2.5f))
-            .background(if (currentBitmap == null) placeholderColor else Color.Transparent),
-        contentAlignment = Alignment.Center
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (currentBitmap == null) placeholderColor else Color.Transparent,
+        shadowElevation = if (currentBitmap != null) 2.dp else 0.dp,
+        modifier = modifier.aspectRatio(ratio.coerceIn(0.4f, 2.5f))
     ) {
         if (currentBitmap != null) {
             Image(
@@ -673,27 +562,22 @@ private fun PdfPageCard(
     }
 }
 
-private data class RenderedPage(
-    val bitmap: Bitmap,
-    val aspectRatio: Float
-)
+private data class RenderedPage(val bitmap: Bitmap, val aspectRatio: Float)
 
-/**
- * 线程安全的 `PdfRenderer` 封装：串行化打开/渲染页面并使用 LRU 内存缓存。
- */
 private class PdfRendererHolder(private val file: File) {
     private val mutex = Mutex()
+    private val isClosed = AtomicBoolean(false)
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
     private val ratios = mutableMapOf<Int, Float>()
 
-    // Cache up to ~32 MB of rendered page bitmaps
     private val bitmapCache = object : LruCache<Int, Bitmap>(32 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount / 1024
     }
 
     suspend fun open(): Int = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (isClosed.get()) return@withLock 0
             if (renderer == null) {
                 val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 pfd = descriptor
@@ -704,12 +588,20 @@ private class PdfRendererHolder(private val file: File) {
     }
 
     fun getCachedBitmap(pageIndex: Int): Bitmap? = bitmapCache.get(pageIndex)
-
     fun getCachedAspectRatio(pageIndex: Int): Float? = ratios[pageIndex]
+
+    suspend fun prefetchNeighbors(pageIndex: Int, targetWidthPx: Int) {
+        for (neighbor in listOf(pageIndex + 1, pageIndex - 1)) {
+            if (neighbor >= 0 && bitmapCache.get(neighbor) == null && !isClosed.get()) {
+                renderPage(neighbor, targetWidthPx)
+            }
+        }
+    }
 
     suspend fun renderPage(pageIndex: Int, targetWidthPx: Int): RenderedPage? =
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                if (isClosed.get()) return@withLock null
                 val activeRenderer = renderer ?: return@withLock null
                 if (pageIndex < 0 || pageIndex >= activeRenderer.pageCount) return@withLock null
 
@@ -737,6 +629,7 @@ private class PdfRendererHolder(private val file: File) {
         }
 
     fun close() {
+        if (!isClosed.compareAndSet(false, true)) return
         runCatching {
             bitmapCache.evictAll()
             renderer?.close()

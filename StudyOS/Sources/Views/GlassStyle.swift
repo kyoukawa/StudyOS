@@ -8,6 +8,7 @@ enum StudyOSGlassMetrics {
     static let cardRadius: CGFloat = 16
     static let rowRadius: CGFloat = 14
     static let chipRadius: CGFloat = 12
+    static let tabRadius: CGFloat = 10
     static let barHorizontalPadding: CGFloat = 12
     static let barVerticalPadding: CGFloat = 7
     static let minTapTarget: CGFloat = 44
@@ -197,6 +198,37 @@ extension View {
 
     func studyOSGlassSheetStyle() -> some View {
         modifier(StudyOSGlassSheetStyleModifier())
+    }
+
+    func studyOSTabPill(isActive: Bool) -> some View {
+        modifier(StudyOSFloatingTabPillModifier(isActive: isActive))
+    }
+}
+
+/// ReadOS-inspired desktop workspace tab pill with minimal Liquid Glass rim.
+struct StudyOSFloatingTabPillModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: StudyOSGlassMetrics.tabRadius, style: .continuous)
+        content
+            .background {
+                if isActive {
+                    shape.fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.92))
+                } else {
+                    shape.fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.primary.opacity(0.04))
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    isActive
+                        ? (colorScheme == .dark ? Color.white.opacity(0.28) : Color.black.opacity(0.09))
+                        : Color.clear,
+                    lineWidth: 0.7
+                )
+            }
+            .shadow(color: isActive ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06) : .clear, radius: 4, y: 1)
     }
 }
 

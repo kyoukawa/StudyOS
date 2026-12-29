@@ -12,11 +12,13 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 data class DriveSyncResult(
@@ -24,6 +26,7 @@ data class DriveSyncResult(
     val addedCount: Int = 0,
     val updatedCount: Int = 0,
     val skippedCount: Int = 0,
+    val removedCount: Int = 0,
     val failedCount: Int = 0,
     val message: String
 )
@@ -44,14 +47,10 @@ private data class RemotePdfItem(
 )
 
 /**
- * Google Drive API v3 只读同步骨架（零第三方 HTTP/JSON 依赖）。
- *
- * 与 iOS 端 `GoogleDriveSyncService` 对齐：
- * - 默认根目录 ID：`YOUR_ROOT_FOLDER_ID`（`StudyOS_Library`）
- * - 自动忽略目录：`99_待清理旧版`、`GoodNotes`、`00_StudyOS笔迹回传`、`tex源码`
- * - 仅拉取 PDF 文件进行离线缓存，按 `md5Checksum` + `modifiedTime` 做增量跳过
- * - OAuth 登录流程占位：回到电脑后可在 Google Cloud Console 配置 Android OAuth Client ID
- *   并接入 Credential Manager / AppAuth 获取 `drive.readonly` scope access token。
+ * Google Drive API v3 只读同步仓库：
+ * - 单次扁平批量查询 + 内存建树（与 iOS 端一致，大幅降低网络往返）
+ * - 5 路并发下载 + UUID 临时文件原子替换
+ * - 401 自动刷新 Token 单次重试 + 失效旧缓存安全清理
  */
 class GoogleDriveSyncRepository(
     @Suppress("unused") private val context: Context,
@@ -59,19 +58,18 @@ class GoogleDriveSyncRepository(
     private val preferences: ReadingPreferences,
     private val authManager: GoogleDriveAuthManager
 ) {
-
     private companion object {
         const val FOLDER_MIME = "application/vnd.google-apps.folder"
         const val PDF_MIME = "application/pdf"
         const val CONNECT_TIMEOUT_MS = 20_000
         const val READ_TIMEOUT_MS = 60_000
-        const val MAX_CONCURRENT_DOWNLOADS = 3
+        const val MAX_CONCURRENT_DOWNLOADS = 5
         const val MAX_DOWNLOAD_RETRIES = 2
     }
 
     suspend fun syncReadOnly(onProgress: (String) -> Unit = {}): DriveSyncResult =
         withContext(Dispatchers.IO) {
-            val token = authManager.getValidAccessToken().orEmpty().trim()
+            var token = authManager.getValidAccessToken().orEmpty().trim()
             if (token.isEmpty()) {
                 return@withContext DriveSyncResult(
                     success = false,
@@ -83,21 +81,35 @@ class GoogleDriveSyncRepository(
                 .ifEmpty { DriveSyncConfig.DEFAULT_ROOT_FOLDER_ID }
 
             try {
-                onProgress("正在扫描 Google Drive 资料目录…")
-                val remoteItems = collectRemotePdfItems(rootFolderId = rootFolderId, accessToken = token)
+                onProgress("正在快速扫描 Google Drive 资料目录…")
+                val remoteItems = try {
+                    collectRemotePdfItemsFlat(rootFolderId = rootFolderId, accessToken = token)
+                } catch (e: HttpStatusException) {
+                    if (e.code == 401) {
+                        val refreshed = authManager.forceRefreshAccessToken().orEmpty().trim()
+                        if (refreshed.isEmpty()) throw e
+                        token = refreshed
+                        collectRemotePdfItemsFlat(rootFolderId = rootFolderId, accessToken = token)
+                    } else {
+                        throw e
+                    }
+                }
 
                 val manifestJson = runCatching {
                     JSONObject(preferences.readCacheManifestJson())
                 }.getOrDefault(JSONObject())
                 val nextManifest = JSONObject()
+                val seenPaths = mutableSetOf<String>()
 
                 var added = 0
                 var updated = 0
                 var skipped = 0
+                var removed = 0
                 var failed = 0
+
                 data class DownloadTask(
                     val item: RemotePdfItem,
-                    val targetFile: java.io.File,
+                    val targetFile: File,
                     val cachedEntry: JSONObject?,
                     val existed: Boolean
                 )
@@ -109,13 +121,15 @@ class GoogleDriveSyncRepository(
                         failed++
                         continue
                     }
+                    seenPaths += item.relativePath
 
                     val cachedEntry = manifestJson.optJSONObject(item.relativePath)
                     val isUnchanged = targetFile.exists() &&
                         cachedEntry != null &&
                         cachedEntry.optString("fileId") == item.meta.id &&
                         cachedEntry.optString("md5") == (item.meta.md5Checksum ?: "") &&
-                        cachedEntry.optString("modifiedTime") == (item.meta.modifiedTime ?: "")
+                        cachedEntry.optString("modifiedTime") == (item.meta.modifiedTime ?: "") &&
+                        (item.meta.size <= 0L || targetFile.length() == item.meta.size)
 
                     if (isUnchanged) {
                         nextManifest.put(item.relativePath, cachedEntry)
@@ -135,21 +149,22 @@ class GoogleDriveSyncRepository(
                     val semaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
                     val completedCount = AtomicInteger(0)
                     val totalPending = pendingDownloads.size
+                    val tokenSnapshot = token
                     val results = coroutineScope {
                         pendingDownloads.map { task ->
                             async(Dispatchers.IO) {
                                 semaphore.withPermit {
-                                    val ok = downloadFileWithRetry(task.item.meta.id, token, task.targetFile)
+                                    val status = downloadFileWithRetry(task.item.meta.id, tokenSnapshot, task.targetFile)
                                     val done = completedCount.incrementAndGet()
                                     onProgress("正在并发缓存 ($done/$totalPending)：${task.item.meta.name}")
-                                    Pair(task, ok)
+                                    Pair(task, status)
                                 }
                             }
                         }.awaitAll()
                     }
 
-                    for ((task, ok) in results) {
-                        if (ok) {
+                    for ((task, status) in results) {
+                        if (status == DownloadStatus.SUCCESS) {
                             nextManifest.put(
                                 task.item.relativePath,
                                 JSONObject().apply {
@@ -169,6 +184,17 @@ class GoogleDriveSyncRepository(
                     }
                 }
 
+                // Safely prune deleted remote PDFs strictly inside driveCacheRoot
+                val keysIter = manifestJson.keys()
+                while (keysIter.hasNext()) {
+                    val staleRelPath = keysIter.next()
+                    if (staleRelPath in seenPaths) continue
+                    val staleFile = libraryStore.resolveSafeDriveCacheFile(staleRelPath)
+                    if (staleFile != null && staleFile.exists() && staleFile.extension.equals("pdf", ignoreCase = true)) {
+                        if (staleFile.delete()) removed++
+                    }
+                }
+
                 preferences.writeCacheManifestJson(nextManifest.toString())
                 preferences.setDriveLastSyncAt(System.currentTimeMillis())
 
@@ -177,9 +203,13 @@ class GoogleDriveSyncRepository(
                     addedCount = added,
                     updatedCount = updated,
                     skippedCount = skipped,
+                    removedCount = removed,
                     failedCount = failed,
-                    message = "同步完成：新增 $added，更新 $updated，未变化 $skipped" +
-                        if (failed > 0) "，失败 $failed" else ""
+                    message = buildString {
+                        append("同步完成：新增 $added，更新 $updated，未变化 $skipped")
+                        if (removed > 0) append("，清理 $removed")
+                        if (failed > 0) append("，失败 $failed")
+                    }
                 )
             } catch (e: HttpStatusException) {
                 val hint = when (e.code) {
@@ -194,20 +224,36 @@ class GoogleDriveSyncRepository(
             }
         }
 
-    private fun collectRemotePdfItems(
+    /**
+     * 单次扁平批量查询所有文件夹与 PDF，并在内存中从 rootFolderId 重建目录树。
+     */
+    private fun collectRemotePdfItemsFlat(
         rootFolderId: String,
         accessToken: String
     ): List<RemotePdfItem> {
-        val result = mutableListOf<RemotePdfItem>()
+        val query = "trashed = false and (mimeType = '$FOLDER_MIME' or mimeType = '$PDF_MIME' or name contains '.pdf')"
+        val allEntries = listFilesByQuery(query, accessToken)
 
-        fun traverse(folderId: String, prefixSegments: List<String>, depth: Int) {
+        val childrenByParent = HashMap<String, MutableList<RemoteFileMeta>>(128)
+        for (meta in allEntries) {
+            for (parentId in meta.parents) {
+                childrenByParent.getOrPut(parentId) { mutableListOf() }.add(meta)
+            }
+        }
+
+        val result = mutableListOf<RemotePdfItem>()
+        val visited = mutableSetOf(rootFolderId)
+
+        fun walk(folderId: String, prefixSegments: List<String>, depth: Int) {
             if (depth > DriveSyncConfig.MAX_RECURSION_DEPTH) return
-            val children = listChildren(folderId, accessToken)
+            val children = childrenByParent[folderId] ?: return
             for (meta in children) {
                 val normalizedName = Normalizer.normalize(meta.name, Normalizer.Form.NFC)
+                if (normalizedName.startsWith(".")) continue
                 if (meta.mimeType == FOLDER_MIME) {
                     if (normalizedName in DriveSyncConfig.EXCLUDED_FOLDER_NAMES) continue
-                    traverse(meta.id, prefixSegments + normalizedName, depth + 1)
+                    if (!visited.add(meta.id)) continue
+                    walk(meta.id, prefixSegments + normalizedName, depth + 1)
                 } else if (
                     meta.mimeType == PDF_MIME ||
                     normalizedName.endsWith(".pdf", ignoreCase = true)
@@ -218,21 +264,19 @@ class GoogleDriveSyncRepository(
             }
         }
 
-        traverse(rootFolderId, emptyList(), 0)
+        walk(rootFolderId, emptyList(), 0)
         return result
     }
 
-    private fun listChildren(folderId: String, accessToken: String): List<RemoteFileMeta> {
+    private fun listFilesByQuery(query: String, accessToken: String): List<RemoteFileMeta> {
         val files = mutableListOf<RemoteFileMeta>()
         var pageToken: String? = null
-        val escapedId = folderId.replace("'", "\\'")
-        val query = "'$escapedId' in parents and trashed = false"
         val fields = "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size,parents)"
 
         do {
             val urlBuilder = StringBuilder(DriveSyncConfig.FILES_API_BASE)
                 .append("?q=").append(URLEncoder.encode(query, "UTF-8"))
-                .append("&pageSize=200")
+                .append("&pageSize=1000")
                 .append("&supportsAllDrives=true&includeItemsFromAllDrives=true")
                 .append("&fields=").append(URLEncoder.encode(fields, "UTF-8"))
             if (!pageToken.isNullOrBlank()) {
@@ -268,14 +312,15 @@ class GoogleDriveSyncRepository(
         return files
     }
 
-    private suspend fun downloadFileWithRetry(fileId: String, accessToken: String, target: java.io.File): Boolean {
+    private suspend fun downloadFileWithRetry(fileId: String, accessToken: String, target: File): DownloadStatus {
         for (attempt in 0..MAX_DOWNLOAD_RETRIES) {
             val status = downloadFile(fileId, accessToken, target)
-            if (status == DownloadStatus.SUCCESS) return true
-            if (status == DownloadStatus.PERMANENT_FAILURE || attempt == MAX_DOWNLOAD_RETRIES) return false
+            if (status == DownloadStatus.SUCCESS || status == DownloadStatus.PERMANENT_FAILURE || attempt == MAX_DOWNLOAD_RETRIES) {
+                return status
+            }
             delay(if (attempt == 0) 500L else 1_200L)
         }
-        return false
+        return DownloadStatus.PERMANENT_FAILURE
     }
 
     private enum class DownloadStatus {
@@ -284,9 +329,9 @@ class GoogleDriveSyncRepository(
         PERMANENT_FAILURE
     }
 
-    private fun downloadFile(fileId: String, accessToken: String, target: java.io.File): DownloadStatus {
+    private fun downloadFile(fileId: String, accessToken: String, target: File): DownloadStatus {
         target.parentFile?.mkdirs()
-        val tempFile = java.io.File(target.parentFile, "${target.name}.tmp")
+        val tempFile = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.part")
         val endpoint = "${DriveSyncConfig.FILES_API_BASE}/${URLEncoder.encode(fileId, "UTF-8")}?alt=media"
         var conn: HttpURLConnection? = null
         return try {

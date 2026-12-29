@@ -87,7 +87,46 @@ enum DocumentKind: String, Codable, Hashable {
     }
 }
 
+enum WorkspaceInspectorMode: String, CaseIterable, Identifiable {
+    case none
+    case companion
+    case scratchpad
+    case copilot
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "收起"
+        case .companion: return "伴学"
+        case .scratchpad: return "草稿"
+        case .copilot: return "AI"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .none: return "sidebar.right"
+        case .companion: return "book.pages"
+        case .scratchpad: return "square.and.pencil"
+        case .copilot: return "sparkles"
+        }
+    }
+}
+
 enum StableKeyBuilder {
+    private static let datePrefixRegex = try? NSRegularExpression(
+        pattern: #"^\d{4}[-_]?\d{2}[-_]?\d{2}[_\-\s]+"#
+    )
+    private static let suffixRegexes: [NSRegularExpression] = [
+        #"[_\-\s]+v\d+$"#,
+        #"[_\-\s]+\d+页$"#,
+        #"[_\-\s]+纯电子版$"#,
+        #"[_\-\s]+修订版$"#,
+        #"[_\-\s]+最新版$"#,
+        #"[_\-\s]+旧版$"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
     /// Builds a stable logical key from a library-relative path so that PDF updates
     /// (new date prefix, `_v2`, `_11页`, etc.) never orphan saved PencilKit annotations.
     static func logicalKey(for relativePath: String) -> String {
@@ -103,26 +142,16 @@ enum StableKeyBuilder {
 
     static func normalizeTitle(_ rawBaseName: String) -> String {
         var name = rawBaseName
-        // Strip leading YYYY-MM-DD_ or YYYYMMDD_ date prefixes
-        name = name.replacingOccurrences(
-            of: #"^\d{4}[-_]?\d{2}[-_]?\d{2}[_\-\s]+"#,
-            with: "",
-            options: .regularExpression
-        )
-        // Strip version / page-count / edition suffixes repeatedly
-        let suffixPatterns = [
-            #"[_\-\s]+v\d+$"#,
-            #"[_\-\s]+\d+页$"#,
-            #"[_\-\s]+纯电子版$"#,
-            #"[_\-\s]+修订版$"#,
-            #"[_\-\s]+最新版$"#,
-            #"[_\-\s]+旧版$"#
-        ]
+        if let regex = datePrefixRegex {
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            name = regex.stringByReplacingMatches(in: name, range: range, withTemplate: "")
+        }
         var changed = true
         while changed {
             changed = false
-            for pat in suffixPatterns {
-                let updated = name.replacingOccurrences(of: pat, with: "", options: [.regularExpression, .caseInsensitive])
+            for regex in suffixRegexes {
+                let range = NSRange(name.startIndex..<name.endIndex, in: name)
+                let updated = regex.stringByReplacingMatches(in: name, range: range, withTemplate: "")
                 if updated != name && !updated.trimmingCharacters(in: .whitespaces).isEmpty {
                     name = updated
                     changed = true

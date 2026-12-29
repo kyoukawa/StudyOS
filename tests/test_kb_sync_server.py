@@ -16,9 +16,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from unittest.mock import patch
 from tools.kb_sync_server import (  # noqa: E402
     DEFAULT_ANNOTATED_SUBDIR,
     MAX_UPLOAD_BYTES,
+    _sha256_file,
     create_server,
 )
 
@@ -288,8 +290,121 @@ class TestKbSyncServer(unittest.TestCase):
                 body=b"%PDF-1.4 fail",
             )
             self.assertEqual(status, 401)
+
+            # PUT /layered without token -> 401
+            status, _, _ = auth_fixture.request(
+                "PUT",
+                "/layered/doc1/doc1_p0.drawing",
+                body=b"ink",
+            )
+            self.assertEqual(status, 401)
         finally:
             auth_fixture.close()
+
+    def test_manifest_hash_cache_hit_and_invalidation(self) -> None:
+        call_count = 0
+        real_hash = _sha256_file
+
+        def counting_hash(path: Path) -> str:
+            nonlocal call_count
+            call_count += 1
+            return real_hash(path)
+
+        with patch("tools.kb_sync_server._sha256_file", side_effect=counting_hash):
+            s1, _, b1 = self.fixture.request("GET", "/manifest.json")
+            self.assertEqual(s1, 200)
+            first_calls = call_count
+            self.assertEqual(first_calls, len(self.allowed_files))
+
+            # Repeat call without file changes must reuse cached SHA-256 values
+            s2, _, b2 = self.fixture.request("GET", "/manifest.json")
+            self.assertEqual(s2, 200)
+            self.assertEqual(call_count, first_calls)
+            self.assertEqual(json.loads(b1)["files"], json.loads(b2)["files"])
+
+            # Mutating one file invalidates only that entry
+            updated_md = "# Updated content!".encode("utf-8")
+            (self.root / "guide.md").write_bytes(updated_md)
+            s3, _, b3 = self.fixture.request("GET", "/manifest.json")
+            self.assertEqual(s3, 200)
+            self.assertEqual(call_count, first_calls + 1)
+            by_path = {entry["path"]: entry for entry in json.loads(b3)["files"]}
+            self.assertEqual(by_path["guide.md"]["sha256"], _sha256(updated_md))
+
+    def test_get_files_etag_not_modified(self) -> None:
+        status, headers, body = self.fixture.request("GET", "/files/guide.md")
+        self.assertEqual(status, 200)
+        etag = headers.get("etag")
+        self.assertIsNotNone(etag)
+        self.assertEqual(etag, f'"{_sha256(body)}"')
+
+        status304, headers304, body304 = self.fixture.request(
+            "GET",
+            "/files/guide.md",
+            headers={"If-None-Match": etag or ""},
+        )
+        self.assertEqual(status304, 304)
+        self.assertEqual(headers304.get("etag"), etag)
+        self.assertEqual(body304, b"")
+
+        # Stale ETag returns full 200 body
+        status200, _, body200 = self.fixture.request(
+            "GET",
+            "/files/guide.md",
+            headers={"If-None-Match": '"deadbeef"'},
+        )
+        self.assertEqual(status200, 200)
+        self.assertEqual(body200, body)
+
+    def test_put_layered_ink_success_and_rejections(self) -> None:
+        doc_base = quote("力学专题", safe="")
+        cases = [
+            ("doc_p0.drawing", b"\x01\x02\x03drawing"),
+            ("doc_p0_ink.png", b"\x89PNG\r\n\x1a\npng"),
+            ("doc.meta.json", b'{"schemaVersion":1}'),
+            ("doc_preview.pdf", b"%PDF-1.4 preview"),
+        ]
+        for fname, payload in cases:
+            with self.subTest(file=fname):
+                status, _, body = self.fixture.request(
+                    "PUT", f"/layered/{doc_base}/{fname}", body=payload
+                )
+                self.assertEqual(status, 200)
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertTrue(parsed["ok"])
+                self.assertEqual(parsed["path"], f"{DEFAULT_ANNOTATED_SUBDIR}/力学专题/{fname}")
+                self.assertEqual(parsed["sha256"], _sha256(payload))
+                disk_path = self.root / DEFAULT_ANNOTATED_SUBDIR / "力学专题" / fname
+                self.assertEqual(disk_path.read_bytes(), payload)
+
+        # Atomic overwrite check
+        updated_drawing = b"\x09\x08\x07updated"
+        status, _, body = self.fixture.request(
+            "PUT", f"/layered/{doc_base}/doc_p0.drawing", body=updated_drawing
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            (self.root / DEFAULT_ANNOTATED_SUBDIR / "力学专题" / "doc_p0.drawing").read_bytes(),
+            updated_drawing,
+        )
+
+        # Rejected layered paths
+        bad_paths = [
+            "/layered/onlyone",
+            "/layered/doc/a/b.drawing",
+            "/layered/../escape.drawing",
+            "/layered/%2e%2e/escape.drawing",
+            "/layered/.hidden/doc.drawing",
+            "/layered/doc/.hidden.drawing",
+            "/layered/doc/script.sh",
+            "/layered/doc/notes.txt",
+            "/layered/doc/a%5cb.drawing",
+            "/layered/doc/a%00.drawing",
+        ]
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                status, _, _ = self.fixture.request("PUT", bad, body=b"x")
+                self.assertEqual(status, 403, f"Expected 403 for {bad}, got {status}")
 
 
 if __name__ == "__main__":

@@ -12,26 +12,31 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * 极简黑白灰 + 纸感中性色板（无渐变、无冗余装饰、大留白）。
+ * ReadOS × X iOS 极简圆角低饱和色板（60-30-10，克制强调蓝 #2563EB，WCAG AA 高对比度）。
  */
 object StudyPalette {
-    val Ink = Color(0xFF141414)
-    val Charcoal = Color(0xFF121212)
-    val PaperBackground = Color(0xFFF6F4EE)
+    val Accent = Color(0xFF2563EB)
+    val AccentDark = Color(0xFF60A5FA)
+    val Ink = Color(0xFF141619)
+    val Charcoal = Color(0xFF101215)
+    val PaperBackground = Color(0xFFF6F5F0)
+    val CanvasLight = Color(0xFFF5F6F8)
     val PureWhite = Color(0xFFFFFFFF)
-    val SoftGray = Color(0xFFF2F2F2)
-    val HairlineLight = Color(0xFFE5E5E5)
-    val HairlineDark = Color(0xFF2B2B2B)
-    val MutedLight = Color(0xFF6B6B6B)
-    val MutedDark = Color(0xFF9E9E9E)
+    val SoftGray = Color(0xFFECEEF2)
+    val SurfaceDark = Color(0xFF191C21)
+    val SurfaceVariantDark = Color(0xFF23272E)
+    val HairlineLight = Color(0xFFE2E6EC)
+    val HairlineDark = Color(0xFF2A2F38)
+    val MutedLight = Color(0xFF5D6673)
+    val MutedDark = Color(0xFF9CA3AF)
 }
 
 private val LightColorScheme = lightColorScheme(
-    primary = StudyPalette.Ink,
+    primary = StudyPalette.Accent,
     onPrimary = Color.White,
-    secondary = Color(0xFF4A4A4A),
+    secondary = StudyPalette.Ink,
     onSecondary = Color.White,
-    background = StudyPalette.PureWhite,
+    background = StudyPalette.CanvasLight,
     onBackground = StudyPalette.Ink,
     surface = StudyPalette.PureWhite,
     onSurface = StudyPalette.Ink,
@@ -42,15 +47,15 @@ private val LightColorScheme = lightColorScheme(
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFFF0F0F0),
+    primary = StudyPalette.AccentDark,
     onPrimary = StudyPalette.Charcoal,
-    secondary = Color(0xFFBDBDBD),
+    secondary = Color(0xFFE5E7EB),
     onSecondary = StudyPalette.Charcoal,
     background = StudyPalette.Charcoal,
-    onBackground = Color(0xFFEBEBEB),
-    surface = Color(0xFF1A1A1A),
-    onSurface = Color(0xFFEBEBEB),
-    surfaceVariant = Color(0xFF242424),
+    onBackground = Color(0xFFECEEF2),
+    surface = StudyPalette.SurfaceDark,
+    onSurface = Color(0xFFECEEF2),
+    surfaceVariant = StudyPalette.SurfaceVariantDark,
     onSurfaceVariant = StudyPalette.MutedDark,
     outline = StudyPalette.HairlineDark,
     outlineVariant = StudyPalette.HairlineDark
@@ -58,14 +63,14 @@ private val DarkColorScheme = darkColorScheme(
 
 private val MinimalTypography = Typography(
     headlineSmall = TextStyle(
-        fontSize = 22.sp,
+        fontSize = 23.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = (-0.3).sp,
-        lineHeight = 28.sp
+        letterSpacing = (-0.4).sp,
+        lineHeight = 29.sp
     ),
     titleMedium = TextStyle(
-        fontSize = 16.sp,
-        fontWeight = FontWeight.Medium,
+        fontSize = 15.5.sp,
+        fontWeight = FontWeight.SemiBold,
         lineHeight = 22.sp
     ),
     bodyMedium = TextStyle(
@@ -81,7 +86,7 @@ private val MinimalTypography = Typography(
     labelMedium = TextStyle(
         fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
-        letterSpacing = 0.2.sp
+        letterSpacing = 0.1.sp
     )
 )
 

@@ -270,8 +270,10 @@ struct SettingsView: View {
     }
 
     private func refreshCacheSize() {
-        let bytes = DrawingStore.shared.totalCacheSizeBytes()
-        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        Task { @MainActor in
+            let bytes = await DrawingStore.shared.totalCacheSizeBytesAsync()
+            cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }
     }
 }
 

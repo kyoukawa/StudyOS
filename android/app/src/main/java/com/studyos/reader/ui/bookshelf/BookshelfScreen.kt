@@ -1,5 +1,7 @@
 package com.studyos.reader.ui.bookshelf
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -29,7 +32,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -40,6 +42,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -51,6 +54,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.studyos.reader.model.DocumentSource
@@ -112,26 +116,24 @@ fun BookshelfScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "StudyOS",
-                            style = MaterialTheme.typography.headlineSmall
-                        )
-                    }
+                    Text(text = "StudyOS", style = MaterialTheme.typography.headlineSmall)
                 },
                 actions = {
-                    IconButton(onClick = onImportLocalPdf) {
-                        Icon(
-                            imageVector = Icons.Outlined.Add,
-                            contentDescription = "导入本地 PDF"
-                        )
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(modifier = Modifier.padding(horizontal = 4.dp)) {
+                            IconButton(onClick = onImportLocalPdf) {
+                                Icon(Icons.Outlined.Add, contentDescription = "导入本地 PDF")
+                            }
+                            IconButton(onClick = onOpenSyncSheet) {
+                                Icon(Icons.Outlined.CloudSync, contentDescription = "Google Drive 同步设置")
+                            }
+                        }
                     }
-                    IconButton(onClick = onOpenSyncSheet) {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudSync,
-                            contentDescription = "Google Drive 同步设置"
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(12.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -147,12 +149,11 @@ fun BookshelfScreen(
         ) {
             if (isSyncing) {
                 LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).clip(CircleShape),
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
-
             if (isSyncing && !syncStatusText.isNullOrBlank()) {
                 Text(
                     text = syncStatusText,
@@ -162,44 +163,32 @@ fun BookshelfScreen(
                 )
             }
 
-            // Minimal search bar
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
                 placeholder = { Text("搜索讲义、专题或科目") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                },
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { onSearchChange("") }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "清除搜索",
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Outlined.Close, contentDescription = "清除搜索", modifier = Modifier.size(18.dp))
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(16.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
                     focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
-                    .padding(top = 4.dp, bottom = 12.dp)
+                    .padding(top = 6.dp, bottom = 10.dp)
             )
 
-            // Flat subject filter bar aligned with iOS SubjectTag
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -212,12 +201,8 @@ fun BookshelfScreen(
                     FilterChip(
                         selected = selected,
                         onClick = { onSelectSubject(tag) },
-                        label = {
-                            Text(
-                                text = tag.shortName,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        },
+                        shape = CircleShape,
+                        label = { Text(text = tag.shortName, style = MaterialTheme.typography.labelMedium) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primary,
                             selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
@@ -234,11 +219,10 @@ fun BookshelfScreen(
                 }
             }
 
-            // Quiet metadata + sort row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(horizontal = 22.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -253,18 +237,12 @@ fun BookshelfScreen(
                         Text(
                             text = option.label,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (active) {
-                                MaterialTheme.colorScheme.onBackground
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.clickable { onSortChange(option) }
                         )
                     }
                 }
             }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             if (filteredDocuments.isEmpty()) {
                 EmptyBookshelfState(
@@ -275,17 +253,14 @@ fun BookshelfScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(items = filteredDocuments, key = { it.id }) { doc ->
-                        DocumentRow(
+                        DocumentCard(
                             document = doc,
                             onClick = { onOpenDocument(doc) },
                             onDeleteClick = { pendingDelete = doc }
-                        )
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant,
-                            modifier = Modifier.padding(horizontal = 20.dp)
                         )
                     }
                 }
@@ -299,81 +274,94 @@ fun BookshelfScreen(
             title = { Text("移除本地缓存") },
             text = { Text("将从本机移除「${doc.displayTitle}」。云端原文件不受影响。") },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteDocument(doc)
-                        pendingDelete = null
-                    }
-                ) {
-                    Text("移除")
-                }
+                TextButton(onClick = { onDeleteDocument(doc); pendingDelete = null }) { Text("移除") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text("取消")
-                }
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
             }
         )
     }
 }
 
 @Composable
-private fun DocumentRow(
+private fun DocumentCard(
     document: StudyDocument,
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val progress = if (document.totalPages > 0) {
+        ((document.lastReadPageIndex + 1).toFloat() / document.totalPages.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
     val metaParts = buildList {
         add(document.subject.shortName)
-        if (document.totalPages > 0) {
-            add("P.${document.lastReadPageIndex + 1}/${document.totalPages}")
-        } else if (document.lastReadPageIndex > 0) {
-            add("P.${document.lastReadPageIndex + 1}")
-        }
-        if (document.formattedSize.isNotEmpty()) {
-            add(document.formattedSize)
-        }
+        if (document.totalPages > 0) add("P.${document.lastReadPageIndex + 1}/${document.totalPages}")
+        else if (document.lastReadPageIndex > 0) add("P.${document.lastReadPageIndex + 1}")
+        if (document.formattedSize.isNotEmpty()) add(document.formattedSize)
         add(if (document.source == DocumentSource.LOCAL_IMPORT) "本地" else "离线")
     }
 
-    Row(
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = Icons.Outlined.Description,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(modifier = Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = document.displayTitle,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = metaParts.joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        IconButton(onClick = onDeleteClick) {
-            Icon(
-                imageVector = Icons.Outlined.DeleteOutline,
-                contentDescription = "移除本地文件",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = document.displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = metaParts.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onDeleteClick) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "移除本地文件",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (progress > 0f) {
+                Spacer(modifier = Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            }
         }
     }
 }
@@ -385,37 +373,34 @@ private fun EmptyBookshelfState(
     onOpenSyncSheet: () -> Unit
 ) {
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 32.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
-            Text(
-                text = if (hasQuery) "没有匹配的资料" else "书架还是空的",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                text = if (hasQuery) {
-                    "试试更换科目筛选或清空搜索词。"
-                } else {
-                    "可直接导入手机里的 PDF，或配置 Google Drive 只读同步。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (!hasQuery) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = onImportLocalPdf) {
-                        Text("导入本地 PDF")
-                    }
-                    OutlinedButton(onClick = onOpenSyncSheet) {
-                        Text("配置云端同步")
+            Column(
+                modifier = Modifier.padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (hasQuery) "没有匹配的资料" else "书架还是空的",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (hasQuery) "试试更换科目筛选或清空搜索词。" else "可直接导入手机里的 PDF，或配置 Google Drive 只读同步。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!hasQuery) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = onImportLocalPdf, shape = CircleShape) { Text("导入本地 PDF") }
+                        OutlinedButton(onClick = onOpenSyncSheet, shape = CircleShape) { Text("配置云端同步") }
                     }
                 }
             }

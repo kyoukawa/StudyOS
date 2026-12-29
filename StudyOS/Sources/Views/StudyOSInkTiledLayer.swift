@@ -1,9 +1,10 @@
+import os
 @preconcurrency import PencilKit
 import UIKit
 
 /// Committed ink layer backed by `CATiledLayer` for razor-sharp rendering at arbitrary PDF zoom levels.
-/// Only visible 512×512 tiles are rasterized asynchronously at `min(8.0, max(screenScale, ctmScale))`,
-/// completely eliminating 2x–6x bitmap stretch blur without allocating huge full-page backing buffers.
+/// Pre-splits highlighter (`.marker`) and crisp ink strokes into an immutable `RenderSnapshot` on update
+/// so asynchronous tile rendering in `draw(_:in:)` performs zero array filtering or allocations.
 final class StudyOSInkTiledView: UIView {
     override class var layerClass: AnyClass {
         CATiledLayer.self
@@ -14,9 +15,48 @@ final class StudyOSInkTiledView: UIView {
         layer as! CATiledLayer
     }
 
-    private let stateLock = NSLock()
-    private var _drawing: PKDrawing = PKDrawing()
-    private var _baseScreenScale: CGFloat = 2.0
+    private struct RenderSnapshot {
+        var markerDrawing: PKDrawing = PKDrawing()
+        var inkDrawing: PKDrawing = PKDrawing()
+        var combinedBounds: CGRect = .null
+        var markerBounds: CGRect = .null
+        var inkBounds: CGRect = .null
+        var hasStrokes: Bool = false
+        var baseScreenScale: CGFloat = 2.0
+
+        static func make(from drawing: PKDrawing, baseScreenScale: CGFloat) -> RenderSnapshot {
+            guard !drawing.strokes.isEmpty else {
+                return RenderSnapshot(baseScreenScale: baseScreenScale)
+            }
+            var markers: [PKStroke] = []
+            var inks: [PKStroke] = []
+            markers.reserveCapacity(drawing.strokes.count / 4)
+            inks.reserveCapacity(drawing.strokes.count)
+            for stroke in drawing.strokes {
+                if stroke.ink.inkType == .marker {
+                    markers.append(stroke)
+                } else {
+                    inks.append(stroke)
+                }
+            }
+            let markerDrawing = markers.isEmpty ? PKDrawing() : PKDrawing(strokes: markers)
+            let inkDrawing = inks.isEmpty ? PKDrawing() : PKDrawing(strokes: inks)
+            let markerBounds = markers.isEmpty ? .null : markerDrawing.bounds.insetBy(dx: -16, dy: -16)
+            let inkBounds = inks.isEmpty ? .null : inkDrawing.bounds.insetBy(dx: -16, dy: -16)
+            let combinedBounds = markerBounds.union(inkBounds)
+            return RenderSnapshot(
+                markerDrawing: markerDrawing,
+                inkDrawing: inkDrawing,
+                combinedBounds: combinedBounds,
+                markerBounds: markerBounds,
+                inkBounds: inkBounds,
+                hasStrokes: true,
+                baseScreenScale: baseScreenScale
+            )
+        }
+    }
+
+    private let snapshotLock = OSAllocatedUnfairLock(initialState: RenderSnapshot())
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -35,7 +75,7 @@ final class StudyOSInkTiledView: UIView {
         clipsToBounds = false
 
         let scale = min(3.0, max(2.0, UIScreen.main.scale))
-        _baseScreenScale = scale
+        snapshotLock.withLock { $0.baseScreenScale = scale }
         contentScaleFactor = scale
 
         let tl = tiledLayer
@@ -53,19 +93,16 @@ final class StudyOSInkTiledView: UIView {
         super.didMoveToWindow()
         if let screenScale = window?.screen.scale {
             let clamped = min(3.0, max(2.0, screenScale))
-            stateLock.lock()
-            _baseScreenScale = clamped
-            stateLock.unlock()
+            snapshotLock.withLock { $0.baseScreenScale = clamped }
             contentScaleFactor = clamped
             tiledLayer.contentsScale = clamped
         }
     }
 
     func updateDrawing(_ drawing: PKDrawing, invalidateRect: CGRect? = nil) {
-        stateLock.lock()
-        _drawing = drawing
-        stateLock.unlock()
-
+        snapshotLock.withLock { state in
+            state = RenderSnapshot.make(from: drawing, baseScreenScale: state.baseScreenScale)
+        }
         if let rect = invalidateRect, !rect.isNull, !rect.isEmpty {
             tiledLayer.setNeedsDisplay(rect.insetBy(dx: -12, dy: -12))
         } else {
@@ -74,7 +111,7 @@ final class StudyOSInkTiledView: UIView {
     }
 
     override func draw(_ rect: CGRect) {
-        // Intentionally empty; rendering is driven asynchronously per tile in draw(_ layer:in ctx:).
+        // Driven asynchronously per 512×512 tile in draw(_ layer:in ctx:).
     }
 
     override func draw(_ layer: CALayer, in ctx: CGContext) {
@@ -83,41 +120,21 @@ final class StudyOSInkTiledView: UIView {
             return
         }
 
-        stateLock.lock()
-        let drawingSnapshot = _drawing
-        let screenScale = _baseScreenScale
-        stateLock.unlock()
-
-        guard !drawingSnapshot.strokes.isEmpty else {
-            return
-        }
-        // Fast reject tiles that do not intersect any stroke bounds.
-        if !drawingSnapshot.bounds.insetBy(dx: -16, dy: -16).intersects(clipRect) {
+        let snapshot = snapshotLock.withLock { $0 }
+        guard snapshot.hasStrokes, !snapshot.combinedBounds.isNull, snapshot.combinedBounds.intersects(clipRect) else {
             return
         }
 
-        // Compute true zoom scale directly from the CoreGraphics transform matrix.
         let ctmScale = max(1.0, hypot(ctx.ctm.a, ctx.ctm.b))
-        let effectiveScale = min(8.0, max(screenScale, ctmScale))
+        let effectiveScale = min(8.0, max(snapshot.baseScreenScale, ctmScale))
 
-        // Two-pass GoodNotes-style layering: Highlight Behind Ink (markers below crisp pen strokes).
-        let markerStrokes = drawingSnapshot.strokes.filter { $0.ink.inkType == .marker }
-        let inkStrokes = drawingSnapshot.strokes.filter { $0.ink.inkType != .marker }
-
+        // Two-pass GoodNotes-style layering: Highlight Behind Ink (zero per-tile allocations).
         UIGraphicsPushContext(ctx)
-        if !markerStrokes.isEmpty {
-            let markerDrawing = PKDrawing(strokes: markerStrokes)
-            if markerDrawing.bounds.insetBy(dx: -16, dy: -16).intersects(clipRect) {
-                let markerImg = markerDrawing.image(from: clipRect, scale: effectiveScale)
-                markerImg.draw(in: clipRect)
-            }
+        if !snapshot.markerBounds.isNull && snapshot.markerBounds.intersects(clipRect) {
+            snapshot.markerDrawing.image(from: clipRect, scale: effectiveScale).draw(in: clipRect)
         }
-        if !inkStrokes.isEmpty {
-            let inkDrawing = PKDrawing(strokes: inkStrokes)
-            if inkDrawing.bounds.insetBy(dx: -16, dy: -16).intersects(clipRect) {
-                let inkImg = inkDrawing.image(from: clipRect, scale: effectiveScale)
-                inkImg.draw(in: clipRect)
-            }
+        if !snapshot.inkBounds.isNull && snapshot.inkBounds.intersects(clipRect) {
+            snapshot.inkDrawing.image(from: clipRect, scale: effectiveScale).draw(in: clipRect)
         }
         UIGraphicsPopContext()
     }
@@ -210,15 +227,7 @@ final class StudyOSPageOverlayView: UIView {
         redoStack.removeAll()
         committedDrawing = drawing
         tiledView.updateDrawing(drawing, invalidateRect: nil)
-        if isInteractiveEditMode {
-            isErasingSession = true
-            tiledView.isHidden = true
-            setLiveCanvasDrawing(drawing)
-        } else {
-            isErasingSession = false
-            tiledView.isHidden = false
-            setLiveCanvasDrawing(PKDrawing())
-        }
+        syncEditLayer(with: drawing)
     }
 
     /// Eagerly syncs committed strokes into `liveCanvas` while Eraser or Lasso is active
@@ -235,10 +244,8 @@ final class StudyOSPageOverlayView: UIView {
 
     func beginErasingSession() {
         guard !isErasingSession else { return }
-        // First fold any pending live ink strokes into committedDrawing.
         if !liveCanvas.drawing.strokes.isEmpty {
-            let pending = liveCanvas.drawing
-            let merged = PKDrawing(strokes: committedDrawing.strokes + pending.strokes)
+            let merged = PKDrawing(strokes: committedDrawing.strokes + liveCanvas.drawing.strokes)
             pushUndoSnapshot(committedDrawing)
             committedDrawing = merged
         }
@@ -247,8 +254,6 @@ final class StudyOSPageOverlayView: UIView {
         tiledView.isHidden = true
     }
 
-    /// Commits any pending live strokes (or eraser session edits) into `committedDrawing`
-    /// and returns the dirty bounding rect that needs tile invalidation, or `nil` if nothing changed.
     @discardableResult
     func finalizeErasingSession() -> CGRect? {
         guard isErasingSession else { return nil }
@@ -269,8 +274,6 @@ final class StudyOSPageOverlayView: UIView {
     @discardableResult
     func commitPendingEdits() -> CGRect? {
         if isErasingSession {
-            // While Eraser/Lasso remains selected, snapshot edits into committedDrawing
-            // WITHOUT clearing liveCanvas so consecutive erase/lasso drags keep working.
             if isInteractiveEditMode {
                 let updated = liveCanvas.drawing
                 let dirtyRect = committedDrawing.bounds.union(updated.bounds)
@@ -289,7 +292,6 @@ final class StudyOSPageOverlayView: UIView {
         var liveStrokes = liveCanvas.drawing.strokes
         guard !liveStrokes.isEmpty else { return nil }
 
-        // GoodNotes Draw-and-Hold Ink-to-Shape: if a single stroke pauses at the end, snap to clean vector shape.
         var dirtyRect = liveCanvas.drawing.bounds
         if liveStrokes.count == 1,
            let candidate = liveStrokes.first,
@@ -316,13 +318,7 @@ final class StudyOSPageOverlayView: UIView {
         let dirtyRect = committedDrawing.bounds.union(previous.bounds)
         committedDrawing = previous
         tiledView.updateDrawing(previous, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
-        if isInteractiveEditMode {
-            isErasingSession = true
-            tiledView.isHidden = true
-            setLiveCanvasDrawing(previous)
-        } else {
-            tiledView.isHidden = false
-        }
+        syncEditLayer(with: previous)
         return true
     }
 
@@ -334,13 +330,7 @@ final class StudyOSPageOverlayView: UIView {
         let dirtyRect = committedDrawing.bounds.union(next.bounds)
         committedDrawing = next
         tiledView.updateDrawing(next, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
-        if isInteractiveEditMode {
-            isErasingSession = true
-            tiledView.isHidden = true
-            setLiveCanvasDrawing(next)
-        } else {
-            tiledView.isHidden = false
-        }
+        syncEditLayer(with: next)
         return true
     }
 
@@ -348,11 +338,29 @@ final class StudyOSPageOverlayView: UIView {
         let oldBounds = combinedDrawing.bounds
         undoStack.removeAll()
         redoStack.removeAll()
-        isErasingSession = false
         committedDrawing = PKDrawing()
-        tiledView.isHidden = false
         tiledView.updateDrawing(committedDrawing, invalidateRect: oldBounds.isNull ? nil : oldBounds)
-        setLiveCanvasDrawing(PKDrawing())
+        if isInteractiveEditMode {
+            isErasingSession = true
+            tiledView.isHidden = true
+            setLiveCanvasDrawing(PKDrawing())
+        } else {
+            isErasingSession = false
+            tiledView.isHidden = false
+            setLiveCanvasDrawing(PKDrawing())
+        }
+    }
+
+    private func syncEditLayer(with drawing: PKDrawing) {
+        if isInteractiveEditMode {
+            isErasingSession = true
+            tiledView.isHidden = true
+            setLiveCanvasDrawing(drawing)
+        } else {
+            isErasingSession = false
+            tiledView.isHidden = false
+            setLiveCanvasDrawing(PKDrawing())
+        }
     }
 
     private func pushUndoSnapshot(_ snapshot: PKDrawing) {

@@ -213,59 +213,33 @@ struct PDFAnnotatorView: View {
     @State private var activeScratchPage: ScratchPageMeta?
 
     var body: some View {
-        GeometryReader { geo in
-            let canShowTwoColumn = geo.size.width >= 640
-            let effectiveTwoColumn = twoColumnDraft && canShowTwoColumn
-
-            HStack(spacing: 0) {
-                // Left (or full width): native PDFView with PDFPageOverlayViewProvider PencilKit overlays
-                PDFPencilRepresentable(
-                    documentNode: documentNode,
-                    pencilOnly: pencilOnly,
-                    showToolPicker: showToolPicker,
-                    requestedPageIndex: workspaceStore.activeContext.pageIndex,
-                    controller: controller,
-                    onPageChanged: { index, total, pageText in
-                        currentPageIndex = index
-                        totalPages = total
-                        workspaceStore.updateContext(
-                            pageIndex: index,
-                            totalPages: total,
-                            pageTextSnippet: pageText
-                        )
-                    },
-                    onSelectionChanged: { selectedText in
-                        workspaceStore.updateContext(
-                            pageIndex: currentPageIndex,
-                            totalPages: totalPages,
-                            selectedText: selectedText
-                        )
-                    },
-                    onPDFUpdated: { realignedCount in
-                        onPDFUpdated(realignedCount)
-                    }
+        PDFPencilRepresentable(
+            documentNode: documentNode,
+            pencilOnly: pencilOnly,
+            showToolPicker: showToolPicker,
+            requestedPageIndex: workspaceStore.activeContext.pageIndex,
+            controller: controller,
+            onPageChanged: { index, total, pageText in
+                currentPageIndex = index
+                totalPages = total
+                workspaceStore.updateContext(
+                    pageIndex: index,
+                    totalPages: total,
+                    pageTextSnippet: pageText
                 )
-                .frame(
-                    maxWidth: effectiveTwoColumn ? geo.size.width * 0.56 : .infinity,
-                    maxHeight: .infinity
+            },
+            onSelectionChanged: { selectedText in
+                workspaceStore.updateContext(
+                    pageIndex: currentPageIndex,
+                    totalPages: totalPages,
+                    selectedText: selectedText
                 )
-
-                // Right: independent dual-pane dot-grid scratchpad sharing the PDF's single PKToolPicker
-                if effectiveTwoColumn {
-                    Divider()
-                    DualPaneScratchpadView(
-                        documentKey: documentNode.logicalKey,
-                        pencilOnly: pencilOnly,
-                        showToolPicker: showToolPicker,
-                        toolPicker: controller.sharedToolPicker,
-                        controller: controller
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
+            },
+            onPDFUpdated: { realignedCount in
+                onPDFUpdated(realignedCount)
             }
-            .ignoresSafeArea(edges: [.bottom])
-        }
+        )
+        .ignoresSafeArea(edges: [.bottom])
         .onAppear {
             controller.onOpenScratchPage = {
                 let existing = DrawingStore.shared.scratchPages(
@@ -452,7 +426,9 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         }
         coordinator.lastRequestedPageIndex = requestedPageIndex
 
-        coordinator.updateScaleLimits(for: pdfView)
+        if coordinator.needsScaleLimitsUpdate(for: pdfView) {
+            coordinator.updateScaleLimits(for: pdfView)
+        }
 
         if coordinator.lastShowToolPicker != showToolPicker {
             coordinator.lastShowToolPicker = showToolPicker
@@ -514,6 +490,8 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         var lastPencilOnly: Bool?
         private var lastScaleBoundsSize: CGSize = .zero
         private var lastScaleDisplayMode: PDFDisplayMode?
+        private var loadGeneration: Int = 0
+        private var loadTask: Task<Void, Never>?
 
         private var currentURL: URL?
         private var observers: [NSObjectProtocol] = []
@@ -578,6 +556,8 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         }
 
         func teardownObservers() {
+            loadTask?.cancel()
+            loadTask = nil
             pendingScaleUpdateWorkItem?.cancel()
             pendingScaleUpdateWorkItem = nil
             pendingPageTextWorkItem?.cancel()
@@ -596,6 +576,10 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
 
         func loadDocument(node: DocumentNode, initialPage: Int) {
             flushAllPendingSaves()
+            loadTask?.cancel()
+            loadGeneration &+= 1
+            let generation = loadGeneration
+
             pendingSyncWorkItem?.cancel()
             pendingSyncWorkItem = nil
             pendingSyncPages.removeAll()
@@ -613,55 +597,64 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
             currentFingerprint = node.contentFingerprint
             currentURL = node.url
 
-            guard let pdfView else { return }
-            let doc: PDFDocument?
-            if let data = LibraryWatcher.coordinatedReadData(from: node.url) {
-                doc = PDFDocument(data: data)
-            } else {
-                doc = PDFDocument(url: node.url)
-            }
+            let docURL = node.url
+            let docKey = node.logicalKey
+            let fingerprint = node.contentFingerprint
 
-            if let doc, Thread.isMainThread {
-                let outcome = MainActor.assumeIsolated {
-                    DrawingStore.shared.realignAnnotationsIfNeeded(
-                        documentKey: node.logicalKey,
-                        pdfDocument: doc,
-                        newFingerprint: node.contentFingerprint
-                    )
+            // Load PDF bytes, parse document, and build outline off the main thread.
+            loadTask = Task { @MainActor [weak self] in
+                let loaded = await Task.detached(priority: .userInitiated) { () -> (PDFDocument?, [PDFOutlineNode]) in
+                    guard !Task.isCancelled else { return (nil, []) }
+                    let doc: PDFDocument?
+                    if let data = LibraryWatcher.coordinatedReadData(from: docURL) {
+                        doc = PDFDocument(data: data)
+                    } else {
+                        doc = PDFDocument(url: docURL)
+                    }
+                    let outline = doc.map { PDFOutlineNode.buildTree(from: $0) } ?? []
+                    return (doc, outline)
+                }.value
+
+                guard let self, !Task.isCancelled, self.loadGeneration == generation, let pdfView = self.pdfView else {
+                    return
                 }
-                if outcome.didUpdatePDF {
-                    let count = outcome.realignedCount
-                    DispatchQueue.main.async { [weak self] in
-                        self?.parent.onPDFUpdated(count)
+                let doc = loaded.0
+                if let doc {
+                    let outcome = DrawingStore.shared.realignAnnotationsIfNeeded(
+                        documentKey: docKey,
+                        pdfDocument: doc,
+                        newFingerprint: fingerprint
+                    )
+                    if outcome.didUpdatePDF {
+                        self.parent.onPDFUpdated(outcome.realignedCount)
                     }
                 }
+
+                // Guarantee overlay provider is set BEFORE assigning pdfView.document
+                pdfView.pageOverlayViewProvider = self
+                self.toolPicker.addObserver(self)
+                pdfView.document = doc
+
+                if let scrollView = PDFPencilRepresentable.findPDFScrollView(in: pdfView) {
+                    PDFPencilRepresentable.configureScrollView(scrollView, pencilOnly: self.parent.pencilOnly)
+                }
+
+                let count = doc?.pageCount ?? 0
+                let safeIndex = min(max(0, initialPage), max(0, count - 1))
+                self.currentPageIndex = safeIndex
+                self.lastRequestedPageIndex = initialPage
+
+                self.parent.controller.outlineNodes = loaded.1
+                self.parent.controller.totalPages = count
+                self.parent.controller.currentPageIndex = safeIndex
+                self.parent.controller.documentToken = UUID()
+
+                self.updateScaleLimits(for: pdfView)
+                if let page = doc?.page(at: safeIndex) {
+                    pdfView.go(to: page)
+                }
+                self.notifyPageChanged()
             }
-
-            // Guarantee overlay provider is set BEFORE assigning pdfView.document
-            pdfView.pageOverlayViewProvider = self
-            pdfView.document = doc
-
-            if let scrollView = PDFPencilRepresentable.findPDFScrollView(in: pdfView) {
-                PDFPencilRepresentable.configureScrollView(scrollView, pencilOnly: parent.pencilOnly)
-            }
-
-            let count = doc?.pageCount ?? 0
-            let safeIndex = min(max(0, initialPage), max(0, count - 1))
-            currentPageIndex = safeIndex
-            lastRequestedPageIndex = initialPage
-
-            let outline = doc.map { PDFOutlineNode.buildTree(from: $0) } ?? []
-            parent.controller.outlineNodes = outline
-            parent.controller.totalPages = count
-            parent.controller.currentPageIndex = safeIndex
-            parent.controller.documentToken = UUID()
-
-            updateScaleLimits(for: pdfView)
-            if let page = doc?.page(at: safeIndex) {
-                pdfView.go(to: page)
-            }
-
-            notifyPageChanged()
         }
 
         func reloadCurrentDocumentFromDisk() {
@@ -820,20 +813,7 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
         }
 
         private func togglePenEraser() {
-            if toolPicker.selectedTool is PKEraserTool {
-                let restore = lastInkingTool ?? PKInkingTool(.pen, color: .label, width: 2.2)
-                toolPicker.selectedTool = restore
-                parent.controller.activeCanvasView?.tool = restore
-                parent.controller.scratchCanvasView?.tool = restore
-            } else {
-                if let currentInk = toolPicker.selectedTool as? PKInkingTool {
-                    lastInkingTool = currentInk
-                }
-                let eraser = PKEraserTool(.vector)
-                toolPicker.selectedTool = eraser
-                parent.controller.activeCanvasView?.tool = eraser
-                parent.controller.scratchCanvasView?.tool = eraser
-            }
+            parent.controller.toggleEraser()
         }
 
         func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
@@ -1268,7 +1248,11 @@ private struct PDFPencilRepresentable: UIViewRepresentable {
             if let ink = selected as? PKInkingTool {
                 lastInkingTool = ink
             }
-            let isEditTool = (selected is PKEraserTool) || (selected is PKLassoTool)
+            let isEraser = selected is PKEraserTool
+            let isLasso = selected is PKLassoTool
+            let isEditTool = isEraser || isLasso
+            parent.controller.isEraserActive = isEraser
+            parent.controller.isLassoActive = isLasso
             for (pageIndex, overlay) in overlayByPageIndex {
                 let prevDirty = dirtyPages.contains(pageIndex)
                 let beforeCount = overlay.combinedDrawing.strokes.count

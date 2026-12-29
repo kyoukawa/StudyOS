@@ -788,4 +788,107 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(StudyUICondition(key: "score", lt: 5, gte: 2).evaluate(in: state))
         XCTAssertFalse(StudyUICondition(key: "score", gt: 3).evaluate(in: state))
     }
+
+    // MARK: - 9. Pre-split Ink Tiled Layer & ClearAll in Interactive Edit Mode
+
+    func testInkTiledViewPreSplitAndClearAllInteractiveEditMode() {
+        let overlay = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 220))
+        let pen = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .black, inkType: .pen, width: 3.0)
+        let marker = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .systemYellow, inkType: .marker, width: 16.0)
+        overlay.loadCommittedDrawing(PKDrawing(strokes: [pen, marker]))
+
+        overlay.setInteractiveEditMode(true)
+        XCTAssertTrue(overlay.isInteractiveEditMode)
+        XCTAssertTrue(overlay.isErasingSession)
+        XCTAssertTrue(overlay.tiledView.isHidden)
+        XCTAssertEqual(overlay.liveCanvas.drawing.strokes.count, 2)
+
+        // Clearing while eraser/lasso stays active must keep edit session consistent
+        overlay.clearAll()
+        XCTAssertEqual(overlay.committedDrawing.strokes.count, 0)
+        XCTAssertEqual(overlay.liveCanvas.drawing.strokes.count, 0)
+        XCTAssertTrue(overlay.isErasingSession)
+        XCTAssertTrue(overlay.tiledView.isHidden)
+
+        // Exiting edit mode restores tiledView visibility
+        overlay.setInteractiveEditMode(false)
+        XCTAssertFalse(overlay.isErasingSession)
+        XCTAssertFalse(overlay.tiledView.isHidden)
+    }
+
+    // MARK: - 10. Observable StudyUI State & Strict Document/Page Matching
+
+    func testStudyUIPageStateObservableAndStrictMatching() {
+        let docID = "unit-test-observable-\(UUID().uuidString.prefix(8))"
+        let store = StudyUIPageStateStore(docID: docID, defaults: ["tab": .string("overview"), "score": .number(1)])
+        XCTAssertEqual(store.values["tab"], .string("overview"))
+        store.set("tab", value: .string("drill"))
+        XCTAssertEqual(store.values["tab"], .string("drill"))
+        store.toggle("flag")
+        XCTAssertEqual(store.values["flag"], .bool(true))
+        store.reset(key: "tab")
+        XCTAssertEqual(store.values["tab"], .string("overview"))
+        store.flushPersist()
+
+        // Clean up UserDefaults test key
+        UserDefaults.standard.removeObject(forKey: "studyui.state.\(docID)")
+
+        // Strict matching must return nil for an unrelated PDF (no demo fallback)
+        let fakeURL = URL(fileURLWithPath: "/tmp/no_such_companion_\(UUID().uuidString.prefix(6)).pdf")
+        let fakeDoc = DocumentNode(
+            id: fakeURL.lastPathComponent,
+            name: fakeURL.lastPathComponent,
+            url: fakeURL,
+            relativePath: fakeURL.lastPathComponent,
+            logicalKey: StableKeyBuilder.logicalKey(for: fakeURL.lastPathComponent),
+            kind: .pdf,
+            subject: .math,
+            fileSize: 0,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
+        XCTAssertNil(StudyUICardStore.shared.matchingDescriptor(for: fakeDoc, pageIndex: 0))
+    }
+
+    // MARK: - 11. SyncPathSanitizer & Precompiled StableKeyBuilder
+
+    func testSyncPathSanitizerAndStableKeyBuilder() {
+        XCTAssertEqual(
+            StableKeyBuilder.logicalKey(for: "02_数学/2026-12-29_导数专题_v2_11页.pdf"),
+            "02_数学/导数专题"
+        )
+        XCTAssertEqual(
+            StableKeyBuilder.normalizeTitle("20261229-函数压轴_修订版"),
+            "函数压轴"
+        )
+        XCTAssertNotNil(SyncPathSanitizer.validateRelativePath("02_数学/导数专题.pdf"))
+        XCTAssertNil(SyncPathSanitizer.validateRelativePath("../secret.pdf"))
+        XCTAssertNil(SyncPathSanitizer.validateRelativePath("a\\b.pdf"))
+        XCTAssertNil(SyncPathSanitizer.validateRelativePath("/etc/passwd"))
+        XCTAssertEqual(SyncPathSanitizer.sanitizedUploadFilename(from: "../bad:name"), "_bad_name.pdf")
+        XCTAssertEqual(SyncPathSanitizer.md5Hex(of: Data("abc".utf8)), "900150983cd24fb0d6963f7d28e17f72")
+    }
+
+    // MARK: - 12. DrawingStore Memory Cache & Clear Consistency
+
+    func testDrawingStoreMemoryCacheAndClearConsistency() async {
+        let testKey = "unit_test_cache_\(UUID().uuidString.prefix(8))"
+        let stroke = makeStroke(points: [CGPoint(x: 10, y: 10), CGPoint(x: 80, y: 40)], color: .systemBlue, width: 2.5)
+        let drawing = PKDrawing(strokes: [stroke])
+
+        DrawingStore.shared.saveDrawing(drawing, documentKey: testKey, pageIndex: 0)
+        // Immediate read must hit in-memory LRU cache even before async disk write finishes
+        let loaded = DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0)
+        XCTAssertEqual(loaded.strokes.count, 1)
+
+        DrawingStore.shared.clearPage(documentKey: testKey, pageIndex: 0)
+        let cleared = DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0)
+        XCTAssertEqual(cleared.strokes.count, 0)
+
+        let bytes = await DrawingStore.shared.totalCacheSizeBytesAsync()
+        XCTAssertGreaterThanOrEqual(bytes, 0)
+        DrawingStore.shared.flushMetadataImmediately()
+    }
 }

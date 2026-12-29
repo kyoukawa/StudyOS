@@ -89,6 +89,7 @@ final class GoogleDriveAuthService: NSObject, ObservableObject, ASWebAuthenticat
     @Published var authError: String?
 
     private var activeSession: ASWebAuthenticationSession?
+    private var inFlightRefreshTask: Task<String, Error>?
 
     override init() {
         super.init()
@@ -186,28 +187,37 @@ final class GoogleDriveAuthService: NSObject, ObservableObject, ASWebAuthenticat
             }
         }
 
+        if let existingTask = inFlightRefreshTask {
+            return try await existingTask.value
+        }
+
         guard let refreshToken = KeychainStore.load(key: KeychainStore.Keys.googleDriveRefreshToken),
               !refreshToken.isEmpty else {
             signOut()
             throw GoogleDriveAuthError.sessionExpired
         }
 
-        do {
-            let tokenResponse = try await requestToken(parameters: [
-                "client_id": Self.clientID,
-                "grant_type": "refresh_token",
-                "refresh_token": refreshToken
-            ])
-            persistTokens(tokenResponse)
-            isSignedIn = true
-            return tokenResponse.access_token
-        } catch GoogleDriveAuthError.tokenRequestFailed(let status, let detail) {
-            if status == 401 || detail.lowercased().contains("invalid_grant") {
-                signOut()
-                throw GoogleDriveAuthError.sessionExpired
+        let refreshTask = Task { @MainActor () throws -> String in
+            do {
+                let tokenResponse = try await self.requestToken(parameters: [
+                    "client_id": Self.clientID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refreshToken
+                ])
+                self.persistTokens(tokenResponse)
+                self.isSignedIn = true
+                return tokenResponse.access_token
+            } catch GoogleDriveAuthError.tokenRequestFailed(let status, let detail) {
+                if status == 401 || detail.lowercased().contains("invalid_grant") {
+                    self.signOut()
+                    throw GoogleDriveAuthError.sessionExpired
+                }
+                throw GoogleDriveAuthError.tokenRequestFailed(status, detail)
             }
-            throw GoogleDriveAuthError.tokenRequestFailed(status, detail)
         }
+        inFlightRefreshTask = refreshTask
+        defer { inFlightRefreshTask = nil }
+        return try await refreshTask.value
     }
 
     func signOut() {

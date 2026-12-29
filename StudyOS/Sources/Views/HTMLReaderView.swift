@@ -104,6 +104,7 @@ struct PlainTextPreviewView: View {
     let onContentLoaded: (String) -> Void
 
     @State private var content: String = ""
+    @State private var renderedMarkdown: AttributedString?
     @State private var loadError: String?
 
     var body: some View {
@@ -128,8 +129,9 @@ struct PlainTextPreviewView: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text((try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(content))
+                    Text(renderedMarkdown ?? AttributedString(content))
                         .font(.body)
+                        .lineSpacing(6)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -138,21 +140,35 @@ struct PlainTextPreviewView: View {
         }
         .background(Color(.systemBackground))
         .task(id: fileURL) {
-            loadFile()
+            await loadFileAsync()
         }
     }
 
-    private func loadFile() {
-        let accessed = fileURL.startAccessingSecurityScopedResource()
-        defer {
-            if accessed { fileURL.stopAccessingSecurityScopedResource() }
-        }
-        do {
-            let text = try String(contentsOf: fileURL, encoding: .utf8)
+    private func loadFileAsync() async {
+        let url = fileURL
+        let docKind = kind
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<(String, AttributedString?), Error> in
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                let parsed: AttributedString? = (docKind == .markdown)
+                    ? try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+                    : nil
+                return .success((text, parsed))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .success(let (text, parsed)):
             content = text
+            renderedMarkdown = parsed
             loadError = nil
             onContentLoaded(String(text.prefix(3500)))
-        } catch {
+        case .failure(let error):
             loadError = error.localizedDescription
         }
     }

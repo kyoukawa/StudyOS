@@ -28,6 +28,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var mountedFolderName: String = "未挂载资料库"
     @Published var rootNodes: [DocumentNode] = []
     @Published var selectedDocument: DocumentNode?
+    @Published var openTabs: [DocumentNode] = []
     @Published var searchQuery: String = ""
     @Published var selectedSubjectFilter: SubjectTag?
     @Published var recents: [RecentEntry] = []
@@ -52,6 +53,7 @@ final class WorkspaceStore: ObservableObject {
     private var hasSecurityScopeAccess = false
     private var libraryWatcher: LibraryWatcher?
     private var scanTask: Task<Void, Never>?
+    private var recentsPersistWorkItem: DispatchWorkItem?
     private var lastSeenDates: [String: TimeInterval] = [:]
     private let supportedExtensions: Set<String> = ["pdf", "html", "htm", "md", "markdown", "tex"]
 
@@ -80,6 +82,7 @@ final class WorkspaceStore: ObservableObject {
         mountedFolderName = "未挂载资料库"
         rootNodes = []
         selectedDocument = nil
+        openTabs = []
         UserDefaults.standard.removeObject(forKey: bookmarkKey)
         DrawingStore.shared.configureMountedFolder(nil)
     }
@@ -427,7 +430,12 @@ final class WorkspaceStore: ObservableObject {
             self.rootNodes = result.nodes
             self.lastSyncTimestamp = Date()
 
-            // If the currently open document was updated on disk, refresh its reference smoothly
+            // If any open document was updated on disk, refresh its reference smoothly
+            if !self.openTabs.isEmpty {
+                self.openTabs = self.openTabs.map { tab in
+                    self.findNode(logicalKey: tab.logicalKey, in: result.nodes) ?? tab
+                }
+            }
             if let active = self.selectedDocument,
                let updated = self.findNode(logicalKey: active.logicalKey, in: result.nodes) {
                 self.selectedDocument = updated
@@ -658,6 +666,11 @@ final class WorkspaceStore: ObservableObject {
             LibraryWatcher.ensureLocalDownload(for: texURL)
         }
         selectedDocument = node
+        if let tabIdx = openTabs.firstIndex(where: { $0.logicalKey == node.logicalKey }) {
+            openTabs[tabIdx] = node
+        } else {
+            openTabs.append(node)
+        }
         DrawingStore.shared.registerDocumentContext(documentKey: node.logicalKey, relativePath: node.relativePath, subject: node.subject.rawValue)
 
         // Mark seen timestamp to clear "新更新" badge
@@ -695,6 +708,25 @@ final class WorkspaceStore: ObservableObject {
         )
         recents = Array(updated.prefix(12))
         persistRecents()
+    }
+
+    func selectTab(_ node: DocumentNode) {
+        if selectedDocument?.logicalKey == node.logicalKey { return }
+        openDocument(node)
+    }
+
+    func closeTab(_ node: DocumentNode) {
+        guard let idx = openTabs.firstIndex(where: { $0.logicalKey == node.logicalKey }) else { return }
+        let wasActive = selectedDocument?.logicalKey == node.logicalKey
+        openTabs.remove(at: idx)
+        if wasActive {
+            if openTabs.isEmpty {
+                selectedDocument = nil
+            } else {
+                let nextIdx = min(idx, openTabs.count - 1)
+                openDocument(openTabs[nextIdx])
+            }
+        }
     }
 
     func openRecent(_ entry: RecentEntry) {
@@ -769,8 +801,17 @@ final class WorkspaceStore: ObservableObject {
         if let doc = selectedDocument,
            let idx = recents.firstIndex(where: { ($0.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)) == doc.logicalKey }) {
             recents[idx].lastPageIndex = pageIndex
-            persistRecents()
+            schedulePersistRecents()
         }
+    }
+
+    private func schedulePersistRecents() {
+        recentsPersistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.persistRecents()
+        }
+        recentsPersistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
     }
 
     private func findNode(logicalKey: String, in nodes: [DocumentNode]) -> DocumentNode? {
@@ -792,6 +833,8 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func persistRecents() {
+        recentsPersistWorkItem?.cancel()
+        recentsPersistWorkItem = nil
         guard let data = try? JSONEncoder().encode(recents) else { return }
         UserDefaults.standard.set(data, forKey: recentsKey)
     }

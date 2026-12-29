@@ -4,7 +4,7 @@ import PDFKit
 @preconcurrency import PencilKit
 import UIKit
 
-struct ScratchPageMeta: Codable, Identifiable, Hashable {
+struct ScratchPageMeta: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let documentKey: String
     var anchorPageIndex: Int
@@ -12,8 +12,8 @@ struct ScratchPageMeta: Codable, Identifiable, Hashable {
     let createdAt: Date
 }
 
-struct GeminiNotesIndex: Codable {
-    struct AnnotatedPageEntry: Codable {
+struct GeminiNotesIndex: Codable, Sendable {
+    struct AnnotatedPageEntry: Codable, Sendable {
         let pageIndex: Int
         let anchorText: String
         let strokeCount: Int
@@ -29,14 +29,14 @@ struct GeminiNotesIndex: Codable {
     let annotatedPages: [AnnotatedPageEntry]
     let bookmarks: [BookmarkSummary]
 
-    struct BookmarkSummary: Codable {
+    struct BookmarkSummary: Codable, Sendable {
         let pageIndex: Int
         let note: String
         let anchorLabel: String
     }
 }
 
-struct LayeredInkMetadata: Codable {
+struct LayeredInkMetadata: Codable, Sendable {
     let schemaVersion: Int
     let docId: String
     let documentKey: String
@@ -48,26 +48,43 @@ struct LayeredInkMetadata: Codable {
     let updatedAt: String
 }
 
-struct LayeredInkFile {
+struct LayeredInkFile: Sendable {
     let fileName: String
     let mimeType: String
     let data: Data
 }
 
-struct UploadedInkRecord: Codable, Equatable {
+struct UploadedInkRecord: Codable, Equatable, Sendable {
     let sha256: String
     let byteCount: Int
     let updatedAt: String
     var sourceModifiedAt: TimeInterval? = nil
 }
 
-struct LayeredInkPackage {
+struct LayeredInkPackage: Sendable {
     let docId: String
     let docBaseName: String
     let metadata: LayeredInkMetadata
     let files: [LayeredInkFile]
     var metaSignatureHash: String = ""
     var metaSignatureByteCount: Int = 0
+}
+
+private final class PKDrawingCacheBox: NSObject {
+    let drawing: PKDrawing
+    init(_ drawing: PKDrawing) {
+        self.drawing = drawing
+    }
+}
+
+private struct DirtyMetaFlags: OptionSet {
+    let rawValue: Int
+    static let annotations  = DirtyMetaFlags(rawValue: 1 << 0)
+    static let fingerprints = DirtyMetaFlags(rawValue: 1 << 1)
+    static let scratch      = DirtyMetaFlags(rawValue: 1 << 2)
+    static let notebook     = DirtyMetaFlags(rawValue: 1 << 3)
+    static let uploadedInk  = DirtyMetaFlags(rawValue: 1 << 4)
+    static let all: DirtyMetaFlags = [.annotations, .fingerprints, .scratch, .notebook, .uploadedInk]
 }
 
 @MainActor
@@ -82,24 +99,39 @@ final class DrawingStore {
     private var metadataFileURL: URL { rootDirectory.appendingPathComponent("annotations_index.json") }
     private var docFingerprintsFileURL: URL { rootDirectory.appendingPathComponent("fingerprints.json") }
     private var scratchIndexFileURL: URL { rootDirectory.appendingPathComponent("scratch_index.json") }
-    private var marginPageCountsFileURL: URL { rootDirectory.appendingPathComponent("margin_page_counts.json") }
     private var notebookPageCountsFileURL: URL { rootDirectory.appendingPathComponent("notebook_page_counts.json") }
     private var uploadedInkStateFileURL: URL { rootDirectory.appendingPathComponent("uploaded_ink_state.json") }
 
     private var metadataCache: [String: PageAnnotationMeta] = [:]
     private var docFingerprints: [String: String] = [:]
     private var scratchIndex: [String: [ScratchPageMeta]] = [:]
-    private var marginPageCounts: [String: Int] = [:]
     private var notebookPageCounts: [String: Int] = [:]
     private var uploadedInkState: [String: UploadedInkRecord] = [:]
     private var cachedPDFHashes: [String: (size: Int64, mtime: TimeInterval, sha256: String)] = [:]
-    private var marginStrokePages: [String: Set<Int>] = [:]
     private var bookmarksByKey: [String: [GeminiNotesIndex.BookmarkSummary]] = [:]
     private var docInfoByKey: [String: (relativePath: String, subject: String)] = [:]
+    private var migratedNotebookKeys: Set<String> = []
 
+    /// In-memory LRU cache eliminating repeated main-thread disk reads on page flips.
+    private let drawingMemoryCache: NSCache<NSString, PKDrawingCacheBox> = {
+        let cache = NSCache<NSString, PKDrawingCacheBox>()
+        cache.countLimit = 48
+        return cache
+    }()
+
+    private var dirtyMetaFlags: DirtyMetaFlags = []
+    private var pendingMetaPersistItem: DispatchWorkItem?
     private let saveQueue = DispatchQueue(label: "com.studyos.app.ink-save", qos: .userInitiated)
     private let exportQueue = DispatchQueue(label: "com.studyos.app.notes-export", qos: .utility)
     private var pendingExports: [String: DispatchWorkItem] = [:]
+
+    private nonisolated static let sharedDecoder = JSONDecoder()
+    private nonisolated static let compactEncoder = JSONEncoder()
+    private nonisolated static let prettyEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return enc
+    }()
 
     private init() {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -110,9 +142,16 @@ final class DrawingStore {
         loadMetadata()
     }
 
+    // MARK: - Storage Root Configuration
+
     /// Configures `.studyos-ink/` directly inside the mounted Google Drive folder when writable,
     /// falling back transparently to Application Support when unmounted or read-only.
     func configureMountedFolder(_ folderURL: URL?) {
+        flushMetadataImmediately()
+        drawingMemoryCache.removeAllObjects()
+        migratedNotebookKeys.removeAll()
+        cachedPDFHashes.removeAll()
+
         guard let folderURL else {
             rootDirectory = fallbackRootDirectory
             isUsingDriveSidecar = false
@@ -121,9 +160,7 @@ final class DrawingStore {
         }
 
         let accessed = folderURL.startAccessingSecurityScopedResource()
-        defer {
-            if accessed { folderURL.stopAccessingSecurityScopedResource() }
-        }
+        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
 
         let candidate = folderURL.appendingPathComponent(".studyos-ink", isDirectory: true)
         let fm = fileManager
@@ -177,8 +214,14 @@ final class DrawingStore {
     private func documentDirectory(for documentKey: String) -> URL {
         let safeDir = StableKeyBuilder.safeDirectoryName(for: documentKey)
         let docDir = rootDirectory.appendingPathComponent(safeDir, isDirectory: true)
-        try? fileManager.createDirectory(at: docDir, withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: docDir.path) {
+            try? fileManager.createDirectory(at: docDir, withIntermediateDirectories: true)
+        }
         return docDir
+    }
+
+    private func cacheKey(kind: String, documentKey: String, suffix: String) -> NSString {
+        "\(kind)|\(documentKey)|\(suffix)" as NSString
     }
 
     // MARK: - Main PDF Page Ink
@@ -188,12 +231,17 @@ final class DrawingStore {
     }
 
     func loadDrawing(documentKey: String, pageIndex: Int) -> PKDrawing {
+        let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
+        if let hit = drawingMemoryCache.object(forKey: memKey) {
+            return hit.drawing
+        }
         let url = drawingFileURL(documentKey: documentKey, pageIndex: pageIndex)
         guard fileManager.fileExists(atPath: url.path),
               let data = Self.coordinatedRead(url: url),
               let drawing = try? PKDrawing(data: data) else {
             return PKDrawing()
         }
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
         return drawing
     }
 
@@ -205,18 +253,24 @@ final class DrawingStore {
         contentFingerprint: String = "",
         pdfURL: URL? = nil
     ) {
+        let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
         let url = drawingFileURL(documentKey: documentKey, pageIndex: pageIndex)
         let metaKey = "\(documentKey)_p\(pageIndex)"
 
         if drawing.strokes.isEmpty {
-            try? fileManager.removeItem(at: url)
-            try? fileManager.removeItem(at: documentDirectory(for: documentKey).appendingPathComponent("page-\(pageIndex + 1).png"))
+            drawingMemoryCache.removeObject(forKey: memKey)
+            let pngURL = documentDirectory(for: documentKey).appendingPathComponent("page-\(pageIndex + 1).png")
+            saveQueue.async {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: pngURL)
+            }
             metadataCache.removeValue(forKey: metaKey)
-            persistMetadata()
+            schedulePersistMetadata(.annotations)
             scheduleGeminiExport(documentKey: documentKey, pageIndex: nil, pdfURL: pdfURL)
             return
         }
 
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
         let strokeCount = drawing.strokes.count
         let drawingSnapshot = drawing
         saveQueue.async {
@@ -232,10 +286,12 @@ final class DrawingStore {
             updatedAt: Date(),
             strokeCount: strokeCount
         )
+        var flags: DirtyMetaFlags = .annotations
         if !contentFingerprint.isEmpty {
             docFingerprints[documentKey] = contentFingerprint
+            flags.insert(.fingerprints)
         }
-        persistMetadata()
+        schedulePersistMetadata(flags)
         scheduleGeminiExport(documentKey: documentKey, pageIndex: pageIndex, pdfURL: pdfURL)
     }
 
@@ -243,7 +299,7 @@ final class DrawingStore {
         saveDrawing(PKDrawing(), documentKey: documentKey, pageIndex: pageIndex)
     }
 
-    // MARK: - Annotated PDF Flattening for Sync Upload
+    // MARK: - Annotated PDF Flattening (Sync + Async Background)
 
     func hasAnnotatedInk(documentKey: String) -> Bool {
         if metadataCache.values.contains(where: { $0.documentKey == documentKey && $0.strokeCount > 0 }) {
@@ -272,6 +328,19 @@ final class DrawingStore {
 
     func flattenAnnotatedPDFIfPresent(documentKey: String, sourcePDFURL: URL) -> URL? {
         guard hasAnnotatedInk(documentKey: documentKey) else { return nil }
+        let docDir = documentDirectory(for: documentKey)
+        return Self.flattenAnnotatedPDFWorker(docDir: docDir, sourcePDFURL: sourcePDFURL)
+    }
+
+    func flattenAnnotatedPDFAsync(documentKey: String, sourcePDFURL: URL) async -> URL? {
+        guard hasAnnotatedInk(documentKey: documentKey) else { return nil }
+        let docDir = documentDirectory(for: documentKey)
+        return await Task.detached(priority: .utility) {
+            Self.flattenAnnotatedPDFWorker(docDir: docDir, sourcePDFURL: sourcePDFURL)
+        }.value
+    }
+
+    private nonisolated static func flattenAnnotatedPDFWorker(docDir: URL, sourcePDFURL: URL) -> URL? {
         guard let pdfData = LibraryWatcher.coordinatedReadData(from: sourcePDFURL),
               let doc = PDFDocument(data: pdfData),
               doc.pageCount > 0 else {
@@ -280,10 +349,14 @@ final class DrawingStore {
 
         var drawingsByPage: [Int: PKDrawing] = [:]
         for idx in 0..<doc.pageCount {
-            let drawing = loadDrawing(documentKey: documentKey, pageIndex: idx)
-            if !drawing.strokes.isEmpty {
-                drawingsByPage[idx] = drawing
+            let url = docDir.appendingPathComponent("page_\(idx).pkdrawing")
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let data = coordinatedRead(url: url),
+                  let drawing = try? PKDrawing(data: data),
+                  !drawing.strokes.isEmpty else {
+                continue
             }
+            drawingsByPage[idx] = drawing
         }
         guard !drawingsByPage.isEmpty else { return nil }
 
@@ -323,7 +396,7 @@ final class DrawingStore {
 
     // MARK: - Layered PencilKit Ink Export
 
-    static func sanitizedLayeredDocId(from rawName: String) -> String {
+    nonisolated static func sanitizedLayeredDocId(from rawName: String) -> String {
         var name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.lowercased().hasSuffix(".pdf") {
             name = String(name.dropLast(4))
@@ -344,7 +417,7 @@ final class DrawingStore {
         return name.isEmpty ? "document" : name
     }
 
-    static func renderTransparentInkPNG(
+    nonisolated static func renderTransparentInkPNG(
         drawing: PKDrawing,
         pageBounds: CGRect?,
         maxDimension: CGFloat = 1600
@@ -393,9 +466,8 @@ final class DrawingStore {
         return img.pngData()
     }
 
-    static func sha256Hex(of data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+    nonisolated static func sha256Hex(of data: Data) -> String {
+        SyncPathSanitizer.sha256Hex(of: data)
     }
 
     private func uploadedInkKey(documentKey: String, fileName: String) -> String {
@@ -407,15 +479,6 @@ final class DrawingStore {
             return false
         }
         return record.sha256 == sha256 && record.byteCount == byteCount
-    }
-
-    private func fileStat(at url: URL) -> (size: Int64, mtime: TimeInterval)? {
-        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value,
-              let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
-            return nil
-        }
-        return (size, mtime)
     }
 
     func hasUploadedInkFastMatch(documentKey: String, fileName: String, byteCount: Int, mtime: TimeInterval) -> Bool {
@@ -441,19 +504,13 @@ final class DrawingStore {
             updatedAt: formatter.string(from: Date()),
             sourceModifiedAt: sourceModifiedAt
         )
-        persistUploadedInkState()
+        schedulePersistMetadata(.uploadedInk)
     }
 
     func clearUploadedInkRecord(documentKey: String, fileName: String) {
         let key = uploadedInkKey(documentKey: documentKey, fileName: fileName)
         if uploadedInkState.removeValue(forKey: key) != nil {
-            persistUploadedInkState()
-        }
-    }
-
-    private func persistUploadedInkState() {
-        if let uData = try? JSONEncoder().encode(uploadedInkState) {
-            Self.coordinatedAtomicWrite(data: uData, to: uploadedInkStateFileURL)
+            schedulePersistMetadata(.uploadedInk)
         }
     }
 
@@ -479,6 +536,48 @@ final class DrawingStore {
         return false
     }
 
+    func exportLayeredInkPackageAsync(
+        documentKey: String,
+        sourcePDFURL: URL,
+        relativePath: String,
+        docBaseName: String? = nil,
+        onlyChangedSinceLastUpload: Bool = false,
+        targetPageIndices: Set<Int>? = nil,
+        targetNotebookIndices: Set<Int>? = nil
+    ) async -> LayeredInkPackage? {
+        let hasPDFInk = hasAnnotatedInk(documentKey: documentKey)
+        let hasDraftInk = hasNotebookInk(documentKey: documentKey)
+        guard hasPDFInk || hasDraftInk else { return nil }
+
+        let docDir = documentDirectory(for: documentKey)
+        let cachedHash = cachedPDFHashes[documentKey]
+        let uploadedSnapshot = uploadedInkState
+        let notebookCount = hasDraftInk ? notebookPageCount(documentKey: documentKey) : 0
+
+        let result = await Task.detached(priority: .utility) { () -> (LayeredInkPackage?, (size: Int64, mtime: TimeInterval, sha256: String)?) in
+            Self.exportLayeredInkPackageWorker(
+                documentKey: documentKey,
+                docDir: docDir,
+                sourcePDFURL: sourcePDFURL,
+                relativePath: relativePath,
+                docBaseName: docBaseName,
+                hasPDFInk: hasPDFInk,
+                hasDraftInk: hasDraftInk,
+                notebookCount: notebookCount,
+                cachedPDFHash: cachedHash,
+                uploadedSnapshot: uploadedSnapshot,
+                onlyChangedSinceLastUpload: onlyChangedSinceLastUpload,
+                targetPageIndices: targetPageIndices,
+                targetNotebookIndices: targetNotebookIndices
+            )
+        }.value
+
+        if let newHash = result.1 {
+            cachedPDFHashes[documentKey] = newHash
+        }
+        return result.0
+    }
+
     func exportLayeredInkPackageIfPresent(
         documentKey: String,
         sourcePDFURL: URL,
@@ -491,25 +590,87 @@ final class DrawingStore {
         let hasPDFInk = hasAnnotatedInk(documentKey: documentKey)
         let hasDraftInk = hasNotebookInk(documentKey: documentKey)
         guard hasPDFInk || hasDraftInk else { return nil }
-        // Fast path: cache sourcePDFSHA256 by fileSize + mtime to avoid re-reading large PDFs on every sync
-        let sourcePDFSHA256: String
-        let pdfStat = fileStat(at: sourcePDFURL)
-        var loadedPDFData: Data? = nil
-        var loadedPDFDoc: PDFDocument? = nil
-        if let pdfStat,
-           let cached = cachedPDFHashes[documentKey],
-           cached.size == pdfStat.size,
-           abs(cached.mtime - pdfStat.mtime) < 0.001 {
-            sourcePDFSHA256 = cached.sha256
-        } else {
-            guard let pdfData = LibraryWatcher.coordinatedReadData(from: sourcePDFURL) else {
+
+        let result = Self.exportLayeredInkPackageWorker(
+            documentKey: documentKey,
+            docDir: documentDirectory(for: documentKey),
+            sourcePDFURL: sourcePDFURL,
+            relativePath: relativePath,
+            docBaseName: docBaseName,
+            hasPDFInk: hasPDFInk,
+            hasDraftInk: hasDraftInk,
+            notebookCount: hasDraftInk ? notebookPageCount(documentKey: documentKey) : 0,
+            cachedPDFHash: cachedPDFHashes[documentKey],
+            uploadedSnapshot: uploadedInkState,
+            onlyChangedSinceLastUpload: onlyChangedSinceLastUpload,
+            targetPageIndices: targetPageIndices,
+            targetNotebookIndices: targetNotebookIndices
+        )
+        if let newHash = result.1 {
+            cachedPDFHashes[documentKey] = newHash
+        }
+        return result.0
+    }
+
+    private nonisolated static func exportLayeredInkPackageWorker(
+        documentKey: String,
+        docDir: URL,
+        sourcePDFURL: URL,
+        relativePath: String,
+        docBaseName: String?,
+        hasPDFInk: Bool,
+        hasDraftInk: Bool,
+        notebookCount: Int,
+        cachedPDFHash: (size: Int64, mtime: TimeInterval, sha256: String)?,
+        uploadedSnapshot: [String: UploadedInkRecord],
+        onlyChangedSinceLastUpload: Bool,
+        targetPageIndices: Set<Int>?,
+        targetNotebookIndices: Set<Int>?
+    ) -> (LayeredInkPackage?, (size: Int64, mtime: TimeInterval, sha256: String)?) {
+        let fm = FileManager.default
+
+        func fileStat(at url: URL) -> (size: Int64, mtime: TimeInterval)? {
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value,
+                  let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
                 return nil
             }
-            let hash = Self.sha256Hex(of: pdfData)
+            return (size, mtime)
+        }
+
+        func inkKey(_ fileName: String) -> String {
+            "\(documentKey)|\(fileName.precomposedStringWithCanonicalMapping)"
+        }
+
+        func matchesUploaded(fileName: String, sha256: String, byteCount: Int) -> Bool {
+            guard let rec = uploadedSnapshot[inkKey(fileName)] else { return false }
+            return rec.sha256 == sha256 && rec.byteCount == byteCount
+        }
+
+        func fastMatchesUploaded(fileName: String, byteCount: Int, mtime: TimeInterval) -> Bool {
+            guard let rec = uploadedSnapshot[inkKey(fileName)], let recMtime = rec.sourceModifiedAt else { return false }
+            return rec.byteCount == byteCount && abs(recMtime - mtime) < 0.001
+        }
+
+        var updatedHashCache: (size: Int64, mtime: TimeInterval, sha256: String)?
+        var loadedPDFData: Data?
+        var loadedPDFDoc: PDFDocument?
+        let pdfStat = fileStat(at: sourcePDFURL)
+        let sourcePDFSHA256: String
+
+        if let pdfStat, let cachedPDFHash,
+           cachedPDFHash.size == pdfStat.size,
+           abs(cachedPDFHash.mtime - pdfStat.mtime) < 0.001 {
+            sourcePDFSHA256 = cachedPDFHash.sha256
+        } else {
+            guard let pdfData = LibraryWatcher.coordinatedReadData(from: sourcePDFURL) else {
+                return (nil, nil)
+            }
+            let hash = SyncPathSanitizer.sha256Hex(of: pdfData)
             sourcePDFSHA256 = hash
             loadedPDFData = pdfData
             if let pdfStat {
-                cachedPDFHashes[documentKey] = (pdfStat.size, pdfStat.mtime, hash)
+                updatedHashCache = (pdfStat.size, pdfStat.mtime, hash)
             }
         }
 
@@ -528,197 +689,138 @@ final class DrawingStore {
             return nil
         }
 
-        let resolvedBaseName = Self.sanitizedLayeredDocId(from: docBaseName ?? sourcePDFURL.lastPathComponent)
-        let docId = resolvedBaseName
-
+        let resolvedBaseName = sanitizedLayeredDocId(from: docBaseName ?? sourcePDFURL.lastPathComponent)
         var annotatedPageIndices: [Int] = []
         var pageFiles: [LayeredInkFile] = []
 
         if hasPDFInk {
-            let docDir = documentDirectory(for: documentKey)
-            let pageNames = (try? fileManager.contentsOfDirectory(atPath: docDir.path)) ?? []
+            let pageNames = (try? fm.contentsOfDirectory(atPath: docDir.path)) ?? []
             let pageIndices = pageNames.compactMap { name -> Int? in
                 guard name.hasPrefix("page_") && name.hasSuffix(".pkdrawing") else { return nil }
                 return Int(name.dropFirst("page_".count).dropLast(".pkdrawing".count))
             }.sorted()
 
             for idx in pageIndices {
-                let rawURL = drawingFileURL(documentKey: documentKey, pageIndex: idx)
-                guard let stat = fileStat(at: rawURL), stat.size > 0 else {
-                    continue
-                }
-                let drawingFileName = "\(docId)_p\(idx).drawing"
-                let pngFileName = "\(docId)_p\(idx)_ink.png"
+                let rawURL = docDir.appendingPathComponent("page_\(idx).pkdrawing")
+                guard let stat = fileStat(at: rawURL), stat.size > 0 else { continue }
+                let drawingFileName = "\(resolvedBaseName)_p\(idx).drawing"
+                let pngFileName = "\(resolvedBaseName)_p\(idx)_ink.png"
                 annotatedPageIndices.append(idx)
 
-                // Priority-upload filter: still record idx in annotatedPageIndices, but skip exporting/rendering non-target pages
-                if let targetPageIndices, !targetPageIndices.contains(idx) {
-                    continue
-                }
-
-                // Ultra-fast path: skip reading file bytes & SHA-256 if mtime and byteCount match last upload
+                if let targetPageIndices, !targetPageIndices.contains(idx) { continue }
                 if onlyChangedSinceLastUpload,
-                   hasUploadedInkFastMatch(documentKey: documentKey, fileName: drawingFileName, byteCount: Int(stat.size), mtime: stat.mtime) {
+                   fastMatchesUploaded(fileName: drawingFileName, byteCount: Int(stat.size), mtime: stat.mtime) {
                     continue
                 }
-
-                guard let rawData = Self.coordinatedRead(url: rawURL), !rawData.isEmpty else {
-                    continue
-                }
-                let rawHash = Self.sha256Hex(of: rawData)
+                guard let rawData = coordinatedRead(url: rawURL), !rawData.isEmpty else { continue }
+                let rawHash = SyncPathSanitizer.sha256Hex(of: rawData)
                 if onlyChangedSinceLastUpload,
-                   hasUploadedInkMatch(documentKey: documentKey, fileName: drawingFileName, sha256: rawHash, byteCount: rawData.count) {
+                   matchesUploaded(fileName: drawingFileName, sha256: rawHash, byteCount: rawData.count) {
                     continue
                 }
+                guard let drawing = try? PKDrawing(data: rawData), !drawing.strokes.isEmpty else { continue }
 
-                guard let drawing = try? PKDrawing(data: rawData),
-                      !drawing.strokes.isEmpty else {
-                    continue
-                }
-
-                pageFiles.append(
-                    LayeredInkFile(
-                        fileName: drawingFileName,
-                        mimeType: "application/octet-stream",
-                        data: rawData
-                    )
-                )
+                pageFiles.append(LayeredInkFile(fileName: drawingFileName, mimeType: "application/octet-stream", data: rawData))
                 let pageBounds = ensurePDFDocument()?.page(at: idx)?.bounds(for: .cropBox)
-                if let pngData = Self.renderTransparentInkPNG(drawing: drawing, pageBounds: pageBounds, maxDimension: 1600) {
-                    pageFiles.append(
-                        LayeredInkFile(
-                            fileName: pngFileName,
-                            mimeType: "image/png",
-                            data: pngData
-                        )
-                    )
+                if let pngData = renderTransparentInkPNG(drawing: drawing, pageBounds: pageBounds, maxDimension: 1600) {
+                    pageFiles.append(LayeredInkFile(fileName: pngFileName, mimeType: "image/png", data: pngData))
                 }
             }
         }
 
-        // Also export changed independent notebook scratchpad pages (notebook_p*.pkdrawing)
         var notebookIndices: [Int] = []
         if hasDraftInk {
-            let count = notebookPageCount(documentKey: documentKey)
-            for idx in 0..<count {
-                let rawURL = notebookFileURL(documentKey: documentKey, pageIndex: idx)
-                guard fileManager.fileExists(atPath: rawURL.path),
-                      let rawData = Self.coordinatedRead(url: rawURL),
-                      !rawData.isEmpty else {
-                    continue
-                }
-                let nbDrawingName = "\(docId)_notebook_p\(idx).drawing"
-                let nbPNGName = "\(docId)_notebook_p\(idx)_ink.png"
-                let nbHash = Self.sha256Hex(of: rawData)
-
+            for idx in 0..<notebookCount {
+                let rawURL = docDir.appendingPathComponent("notebook_p\(idx).pkdrawing")
+                guard fm.fileExists(atPath: rawURL.path),
+                      let rawData = coordinatedRead(url: rawURL),
+                      !rawData.isEmpty else { continue }
+                let nbDrawingName = "\(resolvedBaseName)_notebook_p\(idx).drawing"
+                let nbPNGName = "\(resolvedBaseName)_notebook_p\(idx)_ink.png"
+                let nbHash = SyncPathSanitizer.sha256Hex(of: rawData)
                 notebookIndices.append(idx)
 
-                if let targetNotebookIndices, !targetNotebookIndices.contains(idx) {
-                    continue
-                }
-
+                if let targetNotebookIndices, !targetNotebookIndices.contains(idx) { continue }
                 if onlyChangedSinceLastUpload,
-                   hasUploadedInkMatch(documentKey: documentKey, fileName: nbDrawingName, sha256: nbHash, byteCount: rawData.count) {
+                   matchesUploaded(fileName: nbDrawingName, sha256: nbHash, byteCount: rawData.count) {
                     continue
                 }
+                guard let drawing = try? PKDrawing(data: rawData), !drawing.strokes.isEmpty else { continue }
 
-                guard let drawing = try? PKDrawing(data: rawData),
-                      !drawing.strokes.isEmpty else {
-                    continue
-                }
-
-                pageFiles.append(
-                    LayeredInkFile(
-                        fileName: nbDrawingName,
-                        mimeType: "application/octet-stream",
-                        data: rawData
-                    )
-                )
-                if let pngData = Self.renderScratchpadPNG(drawing: drawing, maxDimension: 1600) {
-                    pageFiles.append(
-                        LayeredInkFile(
-                            fileName: nbPNGName,
-                            mimeType: "image/png",
-                            data: pngData
-                        )
-                    )
+                pageFiles.append(LayeredInkFile(fileName: nbDrawingName, mimeType: "application/octet-stream", data: rawData))
+                if let pngData = renderScratchpadPNG(drawing: drawing, maxDimension: 1600) {
+                    pageFiles.append(LayeredInkFile(fileName: nbPNGName, mimeType: "image/png", data: pngData))
                 }
             }
         }
 
-        guard !annotatedPageIndices.isEmpty || !notebookIndices.isEmpty else { return nil }
+        guard !annotatedPageIndices.isEmpty || !notebookIndices.isEmpty else {
+            return (nil, updatedHashCache)
+        }
 
-        // Compute stable meta signature (excluding updatedAt timestamp) to detect structural/page-list changes
-        let metaFileName = "\(docId).meta.json"
+        let metaFileName = "\(resolvedBaseName).meta.json"
         let metaSignatureRaw = "\(sourcePDFSHA256)|pages:\(annotatedPageIndices)|notebook:\(notebookIndices)|\(relativePath)"
-        let metaSignatureHash = Self.sha256Hex(of: Data(metaSignatureRaw.utf8))
-        let metaChanged = !onlyChangedSinceLastUpload || !hasUploadedInkMatch(
-            documentKey: documentKey,
+        let metaSignatureHash = SyncPathSanitizer.sha256Hex(of: Data(metaSignatureRaw.utf8))
+        let metaChanged = !onlyChangedSinceLastUpload || !matchesUploaded(
             fileName: "\(metaFileName).sig",
             sha256: metaSignatureHash,
             byteCount: metaSignatureRaw.utf8.count
         )
 
         if onlyChangedSinceLastUpload && pageFiles.isEmpty && !metaChanged {
-            return nil
+            return (nil, updatedHashCache)
         }
 
-        let formatter = ISO8601DateFormatter()
         let totalPageCount = ensurePDFDocument()?.pageCount ?? (annotatedPageIndices.max().map { $0 + 1 } ?? 0)
         let metadata = LayeredInkMetadata(
             schemaVersion: 1,
-            docId: docId,
+            docId: resolvedBaseName,
             documentKey: documentKey,
             originalFilename: sourcePDFURL.lastPathComponent,
             relativePath: relativePath,
             sourcePDFSHA256: sourcePDFSHA256,
             pageCount: totalPageCount,
             annotatedPageIndices: annotatedPageIndices,
-            updatedAt: formatter.string(from: Date())
+            updatedAt: ISO8601DateFormatter().string(from: Date())
         )
 
         var files: [LayeredInkFile] = []
-        if metaChanged || !pageFiles.isEmpty {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let metaData = try? encoder.encode(metadata) {
-                files.append(
-                    LayeredInkFile(
-                        fileName: metaFileName,
-                        mimeType: "application/json",
-                        data: metaData
-                    )
-                )
-            }
+        if (metaChanged || !pageFiles.isEmpty), let metaData = try? prettyEncoder.encode(metadata) {
+            files.append(LayeredInkFile(fileName: metaFileName, mimeType: "application/json", data: metaData))
         }
         files.append(contentsOf: pageFiles)
+        guard !files.isEmpty else { return (nil, updatedHashCache) }
 
-        guard !files.isEmpty else { return nil }
-
-        return LayeredInkPackage(
-            docId: docId,
-            docBaseName: resolvedBaseName,
-            metadata: metadata,
-            files: files,
-            metaSignatureHash: metaSignatureHash,
-            metaSignatureByteCount: metaSignatureRaw.utf8.count
+        return (
+            LayeredInkPackage(
+                docId: resolvedBaseName,
+                docBaseName: resolvedBaseName,
+                metadata: metadata,
+                files: files,
+                metaSignatureHash: metaSignatureHash,
+                metaSignatureByteCount: metaSignatureRaw.utf8.count
+            ),
+            updatedHashCache
         )
     }
 
-    // MARK: - Per-Document Independent Scratchpad Notebook (decoupled from PDF pageIndex)
+    // MARK: - Per-Document Independent Scratchpad Notebook
 
     func notebookFileURL(documentKey: String, pageIndex: Int) -> URL {
         documentDirectory(for: documentKey).appendingPathComponent("notebook_p\(max(0, pageIndex)).pkdrawing")
     }
 
+    /// One-time migration from legacy `margin_p*.pkdrawing` sidecar files into `notebook_p*.pkdrawing`.
     private func migrateLegacyMarginDrawingsIfNeeded(documentKey: String) {
+        guard !migratedNotebookKeys.contains(documentKey) else { return }
+        migratedNotebookKeys.insert(documentKey)
+
         let docDir = documentDirectory(for: documentKey)
         guard let contents = try? fileManager.contentsOfDirectory(atPath: docDir.path) else { return }
 
         let hasNotebookFile = contents.contains { $0.hasPrefix("notebook_p") && $0.hasSuffix(".pkdrawing") }
         guard !hasNotebookFile else { return }
 
-        // Parse legacy margin_p{page}.pkdrawing and margin_p{page}_s{sub}.pkdrawing in sorted order
         var legacyItems: [(page: Int, sub: Int, fileName: String)] = []
         for name in contents where name.hasPrefix("margin_p") && name.hasSuffix(".pkdrawing") {
             let body = name.dropFirst("margin_p".count).dropLast(".pkdrawing".count)
@@ -729,24 +831,18 @@ final class DrawingStore {
         }
         guard !legacyItems.isEmpty else { return }
 
-        legacyItems.sort { lhs, rhs in
-            lhs.page != rhs.page ? lhs.page < rhs.page : lhs.sub < rhs.sub
-        }
-
+        legacyItems.sort { $0.page != $1.page ? $0.page < $1.page : $0.sub < $1.sub }
         var migratedCount = 0
         for item in legacyItems {
             let src = docDir.appendingPathComponent(item.fileName)
             let dst = docDir.appendingPathComponent("notebook_p\(migratedCount).pkdrawing")
-            do {
-                try fileManager.copyItem(at: src, to: dst)
+            if (try? fileManager.copyItem(at: src, to: dst)) != nil {
                 migratedCount += 1
-            } catch {
-                // Keep original margin file untouched on failure
             }
         }
         if migratedCount > 0 {
             notebookPageCounts[documentKey] = max(notebookPageCounts[documentKey] ?? 1, migratedCount)
-            persistMetadata()
+            schedulePersistMetadata(.notebook)
         }
     }
 
@@ -769,107 +865,46 @@ final class DrawingStore {
     func addNotebookPage(documentKey: String) -> Int {
         let current = notebookPageCount(documentKey: documentKey)
         notebookPageCounts[documentKey] = current + 1
-        persistMetadata()
+        schedulePersistMetadata(.notebook)
         return current
     }
 
     func loadNotebookDrawing(documentKey: String, pageIndex: Int) -> PKDrawing {
         migrateLegacyMarginDrawingsIfNeeded(documentKey: documentKey)
-        let url = notebookFileURL(documentKey: documentKey, pageIndex: pageIndex)
+        let safeIndex = max(0, pageIndex)
+        let memKey = cacheKey(kind: "nb", documentKey: documentKey, suffix: "\(safeIndex)")
+        if let hit = drawingMemoryCache.object(forKey: memKey) {
+            return hit.drawing
+        }
+        let url = notebookFileURL(documentKey: documentKey, pageIndex: safeIndex)
         guard fileManager.fileExists(atPath: url.path),
               let data = Self.coordinatedRead(url: url),
               let drawing = try? PKDrawing(data: data) else {
             return PKDrawing()
         }
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
         return drawing
     }
 
     func saveNotebookDrawing(_ drawing: PKDrawing, documentKey: String, pageIndex: Int) {
         let safeIndex = max(0, pageIndex)
+        let memKey = cacheKey(kind: "nb", documentKey: documentKey, suffix: "\(safeIndex)")
         let url = notebookFileURL(documentKey: documentKey, pageIndex: safeIndex)
         if drawing.strokes.isEmpty {
-            try? fileManager.removeItem(at: url)
+            drawingMemoryCache.removeObject(forKey: memKey)
+            saveQueue.async {
+                try? FileManager.default.removeItem(at: url)
+            }
             return
         }
-        Self.coordinatedAtomicWrite(data: drawing.dataRepresentation(), to: url)
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
+        let snapshot = drawing
+        saveQueue.async {
+            Self.coordinatedAtomicWrite(data: snapshot.dataRepresentation(), to: url)
+        }
         if (notebookPageCounts[documentKey] ?? 1) < safeIndex + 1 {
             notebookPageCounts[documentKey] = safeIndex + 1
-            persistMetadata()
-        }
-    }
-
-    // MARK: - Dual-Pane Dot-Grid Scratch Margin Ink
-
-    private func marginCountKey(documentKey: String, pageIndex: Int) -> String {
-        "\(documentKey)_p\(pageIndex)"
-    }
-
-    func marginFileURL(documentKey: String, pageIndex: Int, subpageIndex: Int = 0) -> URL {
-        let filename = subpageIndex <= 0
-            ? "margin_p\(pageIndex).pkdrawing"
-            : "margin_p\(pageIndex)_s\(subpageIndex).pkdrawing"
-        return documentDirectory(for: documentKey).appendingPathComponent(filename)
-    }
-
-    func marginSubpageCount(documentKey: String, pageIndex: Int) -> Int {
-        let key = marginCountKey(documentKey: documentKey, pageIndex: pageIndex)
-        var maxCount = max(1, marginPageCounts[key] ?? 1)
-        let prefix = "margin_p\(pageIndex)_s"
-        let docDir = documentDirectory(for: documentKey)
-        if let contents = try? fileManager.contentsOfDirectory(atPath: docDir.path) {
-            for name in contents where name.hasPrefix(prefix) && name.hasSuffix(".pkdrawing") {
-                let raw = name.dropFirst(prefix.count).dropLast(".pkdrawing".count)
-                if let idx = Int(raw), idx + 1 > maxCount {
-                    maxCount = idx + 1
-                }
-            }
-        }
-        return maxCount
-    }
-
-    @discardableResult
-    func addMarginSubpage(documentKey: String, pageIndex: Int) -> Int {
-        let current = marginSubpageCount(documentKey: documentKey, pageIndex: pageIndex)
-        let key = marginCountKey(documentKey: documentKey, pageIndex: pageIndex)
-        marginPageCounts[key] = current + 1
-        persistMetadata()
-        return current
-    }
-
-    func loadMarginDrawing(documentKey: String, pageIndex: Int, subpageIndex: Int = 0) -> PKDrawing {
-        let url = marginFileURL(documentKey: documentKey, pageIndex: pageIndex, subpageIndex: subpageIndex)
-        guard fileManager.fileExists(atPath: url.path),
-              let data = Self.coordinatedRead(url: url),
-              let drawing = try? PKDrawing(data: data) else {
-            return PKDrawing()
-        }
-        if subpageIndex <= 0 {
-            marginStrokePages[documentKey, default: []].insert(pageIndex)
-        }
-        return drawing
-    }
-
-    func saveMarginDrawing(_ drawing: PKDrawing, documentKey: String, pageIndex: Int, subpageIndex: Int = 0) {
-        let url = marginFileURL(documentKey: documentKey, pageIndex: pageIndex, subpageIndex: subpageIndex)
-        if drawing.strokes.isEmpty {
-            try? fileManager.removeItem(at: url)
-            if subpageIndex <= 0 {
-                try? fileManager.removeItem(at: documentDirectory(for: documentKey).appendingPathComponent("scratch-\(pageIndex + 1).png"))
-                marginStrokePages[documentKey]?.remove(pageIndex)
-                scheduleGeminiExport(documentKey: documentKey, pageIndex: nil, pdfURL: nil)
-            }
-            return
-        }
-        Self.coordinatedAtomicWrite(data: drawing.dataRepresentation(), to: url)
-        if subpageIndex > 0 {
-            let key = marginCountKey(documentKey: documentKey, pageIndex: pageIndex)
-            if (marginPageCounts[key] ?? 1) < subpageIndex + 1 {
-                marginPageCounts[key] = subpageIndex + 1
-                persistMetadata()
-            }
-        } else {
-            marginStrokePages[documentKey, default: []].insert(pageIndex)
-            scheduleGeminiExport(documentKey: documentKey, pageIndex: pageIndex, pdfURL: nil, exportScratch: true)
+            schedulePersistMetadata(.notebook)
         }
     }
 
@@ -899,33 +934,46 @@ final class DrawingStore {
             createdAt: Date()
         )
         scratchIndex[documentKey, default: []].append(meta)
-        persistMetadata()
+        schedulePersistMetadata(.scratch)
         return meta
     }
 
     func deleteScratchPage(id: String, documentKey: String) {
-        try? fileManager.removeItem(at: scratchFileURL(documentKey: documentKey, scratchID: id))
+        drawingMemoryCache.removeObject(forKey: cacheKey(kind: "sc", documentKey: documentKey, suffix: id))
+        let url = scratchFileURL(documentKey: documentKey, scratchID: id)
+        saveQueue.async { try? FileManager.default.removeItem(at: url) }
         scratchIndex[documentKey]?.removeAll { $0.id == id }
-        persistMetadata()
+        schedulePersistMetadata(.scratch)
     }
 
     func loadScratchDrawing(documentKey: String, scratchID: String) -> PKDrawing {
+        let memKey = cacheKey(kind: "sc", documentKey: documentKey, suffix: scratchID)
+        if let hit = drawingMemoryCache.object(forKey: memKey) {
+            return hit.drawing
+        }
         let url = scratchFileURL(documentKey: documentKey, scratchID: scratchID)
         guard fileManager.fileExists(atPath: url.path),
               let data = Self.coordinatedRead(url: url),
               let drawing = try? PKDrawing(data: data) else {
             return PKDrawing()
         }
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
         return drawing
     }
 
     func saveScratchDrawing(_ drawing: PKDrawing, documentKey: String, scratchID: String) {
+        let memKey = cacheKey(kind: "sc", documentKey: documentKey, suffix: scratchID)
         let url = scratchFileURL(documentKey: documentKey, scratchID: scratchID)
         if drawing.strokes.isEmpty {
-            try? fileManager.removeItem(at: url)
+            drawingMemoryCache.removeObject(forKey: memKey)
+            saveQueue.async { try? FileManager.default.removeItem(at: url) }
             return
         }
-        Self.coordinatedAtomicWrite(data: drawing.dataRepresentation(), to: url)
+        drawingMemoryCache.setObject(PKDrawingCacheBox(drawing), forKey: memKey)
+        let snapshot = drawing
+        saveQueue.async {
+            Self.coordinatedAtomicWrite(data: snapshot.dataRepresentation(), to: url)
+        }
     }
 
     // MARK: - Debounced Gemini-Readable Export (notes-index.json + ~1600px PNGs)
@@ -933,10 +981,9 @@ final class DrawingStore {
     private func scheduleGeminiExport(
         documentKey: String,
         pageIndex: Int?,
-        pdfURL: URL?,
-        exportScratch: Bool = false
+        pdfURL: URL?
     ) {
-        let taskKey = "\(documentKey)_\(pageIndex.map(String.init) ?? "idx")_\(exportScratch ? "s" : "p")"
+        let taskKey = "\(documentKey)_\(pageIndex.map(String.init) ?? "idx")"
         pendingExports[taskKey]?.cancel()
 
         let docDir = documentDirectory(for: documentKey)
@@ -944,14 +991,12 @@ final class DrawingStore {
         let metaSnapshot = metadataCache.values
             .filter { $0.documentKey == documentKey && $0.strokeCount > 0 }
             .sorted { $0.pageIndex < $1.pageIndex }
-        let scratchPagesSet = marginStrokePages[documentKey] ?? []
         let bookmarksSnapshot = bookmarksByKey[documentKey] ?? []
 
         let workItem = DispatchWorkItem { [weak self] in
             guard self != nil else { return }
             autoreleasepool {
-                // 1. Export clean PNG for the edited PDF page (~1600px longest edge)
-                if let pageIndex, !exportScratch {
+                if let pageIndex {
                     let drawingURL = docDir.appendingPathComponent("page_\(pageIndex).pkdrawing")
                     if let data = Self.coordinatedRead(url: drawingURL),
                        let drawing = try? PKDrawing(data: data),
@@ -963,32 +1008,14 @@ final class DrawingStore {
                     }
                 }
 
-                // 2. Export clean PNG for dual-pane scratchpad (~1600px longest edge)
-                if let pageIndex, exportScratch {
-                    let marginURL = docDir.appendingPathComponent("margin_p\(pageIndex).pkdrawing")
-                    if let data = Self.coordinatedRead(url: marginURL),
-                       let drawing = try? PKDrawing(data: data),
-                       !drawing.strokes.isEmpty {
-                        let scratchPNGURL = docDir.appendingPathComponent("scratch-\(pageIndex + 1).png")
-                        if let pngData = Self.renderScratchpadPNG(drawing: drawing, maxDimension: 1600) {
-                            Self.coordinatedAtomicWrite(data: pngData, to: scratchPNGURL)
-                        }
-                    }
-                }
-
-                // 3. Write updated notes-index.json atomically
-                let formatter = ISO8601DateFormatter()
-                let pageSet = Set(metaSnapshot.map(\.pageIndex)).union(scratchPagesSet).sorted()
-                let entries = pageSet.map { idx -> GeminiNotesIndex.AnnotatedPageEntry in
-                    let meta = metaSnapshot.first { $0.pageIndex == idx }
-                    let hasScratch = scratchPagesSet.contains(idx)
-                    return GeminiNotesIndex.AnnotatedPageEntry(
-                        pageIndex: idx,
-                        anchorText: meta?.normalizedAnchorText ?? "",
-                        strokeCount: meta?.strokeCount ?? 0,
-                        hasDualPaneScratch: hasScratch,
-                        pngFileName: meta != nil ? "page-\(idx + 1).png" : nil,
-                        scratchPngFileName: hasScratch ? "scratch-\(idx + 1).png" : nil
+                let entries = metaSnapshot.map { meta in
+                    GeminiNotesIndex.AnnotatedPageEntry(
+                        pageIndex: meta.pageIndex,
+                        anchorText: meta.normalizedAnchorText,
+                        strokeCount: meta.strokeCount,
+                        hasDualPaneScratch: false,
+                        pngFileName: "page-\(meta.pageIndex + 1).png",
+                        scratchPngFileName: nil
                     )
                 }
 
@@ -996,14 +1023,12 @@ final class DrawingStore {
                     documentKey: documentKey,
                     relativePDFPath: info.relativePath,
                     subject: info.subject,
-                    lastUpdated: formatter.string(from: Date()),
+                    lastUpdated: ISO8601DateFormatter().string(from: Date()),
                     annotatedPages: entries,
                     bookmarks: bookmarksSnapshot
                 )
 
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                if let jsonData = try? encoder.encode(index) {
+                if let jsonData = try? Self.prettyEncoder.encode(index) {
                     let indexURL = docDir.appendingPathComponent("notes-index.json")
                     Self.coordinatedAtomicWrite(data: jsonData, to: indexURL)
                 }
@@ -1014,7 +1039,7 @@ final class DrawingStore {
         exportQueue.asyncAfter(deadline: .now() + 2.0, execute: workItem)
     }
 
-    private static func renderReadablePagePNG(
+    private nonisolated static func renderReadablePagePNG(
         pdfURL: URL?,
         pageIndex: Int,
         drawing: PKDrawing,
@@ -1028,7 +1053,10 @@ final class DrawingStore {
             let longest = max(cropBounds.width, cropBounds.height)
             guard longest > 1 else { return nil }
             let scale = min(2.0, maxDimension / longest)
-            let size = CGSize(width: max(1, (cropBounds.width * scale).rounded()), height: max(1, (cropBounds.height * scale).rounded()))
+            let size = CGSize(
+                width: max(1, (cropBounds.width * scale).rounded()),
+                height: max(1, (cropBounds.height * scale).rounded())
+            )
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             format.opaque = true
@@ -1057,15 +1085,17 @@ final class DrawingStore {
             }
             return img.pngData()
         }
-
         return renderScratchpadPNG(drawing: drawing, maxDimension: maxDimension)
     }
 
-    private static func renderScratchpadPNG(drawing: PKDrawing, maxDimension: CGFloat) -> Data? {
+    private nonisolated static func renderScratchpadPNG(drawing: PKDrawing, maxDimension: CGFloat) -> Data? {
         let padded = drawing.bounds.insetBy(dx: -24, dy: -24)
         guard padded.width > 1, padded.height > 1 else { return nil }
         let scale = min(2.0, maxDimension / max(padded.width, padded.height))
-        let size = CGSize(width: max(1, (padded.width * scale).rounded()), height: max(1, (padded.height * scale).rounded()))
+        let size = CGSize(
+            width: max(1, (padded.width * scale).rounded()),
+            height: max(1, (padded.height * scale).rounded())
+        )
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
@@ -1092,7 +1122,7 @@ final class DrawingStore {
 
         let oldFingerprint = docFingerprints[documentKey]
         docFingerprints[documentKey] = newFingerprint
-        defer { persistMetadata() }
+        defer { schedulePersistMetadata([.annotations, .fingerprints]) }
 
         guard let oldFingerprint, oldFingerprint != newFingerprint else {
             return (0, false)
@@ -1129,6 +1159,7 @@ final class DrawingStore {
         }
 
         for meta in existingPages {
+            drawingMemoryCache.removeObject(forKey: cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(meta.pageIndex)"))
             try? fileManager.removeItem(at: drawingFileURL(documentKey: documentKey, pageIndex: meta.pageIndex))
             metadataCache.removeValue(forKey: meta.id)
         }
@@ -1137,6 +1168,7 @@ final class DrawingStore {
         for item in payloads {
             let url = drawingFileURL(documentKey: documentKey, pageIndex: item.targetIndex)
             Self.coordinatedAtomicWrite(data: item.drawing.dataRepresentation(), to: url)
+            drawingMemoryCache.setObject(PKDrawingCacheBox(item.drawing), forKey: cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(item.targetIndex)"))
             let newMeta = PageAnnotationMeta(
                 documentKey: documentKey,
                 pageIndex: item.targetIndex,
@@ -1148,7 +1180,6 @@ final class DrawingStore {
             metadataCache[newMeta.id] = newMeta
             remappedCount += 1
         }
-
         return (remappedCount, true)
     }
 
@@ -1168,6 +1199,7 @@ final class DrawingStore {
         }
 
         for meta in existingPages {
+            drawingMemoryCache.removeObject(forKey: cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(meta.pageIndex)"))
             try? fileManager.removeItem(at: drawingFileURL(documentKey: documentKey, pageIndex: meta.pageIndex))
             metadataCache.removeValue(forKey: meta.id)
         }
@@ -1175,24 +1207,40 @@ final class DrawingStore {
         for snap in snapshots {
             let url = drawingFileURL(documentKey: documentKey, pageIndex: snap.newIndex)
             Self.coordinatedAtomicWrite(data: snap.drawing.dataRepresentation(), to: url)
+            drawingMemoryCache.setObject(PKDrawingCacheBox(snap.drawing), forKey: cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(snap.newIndex)"))
             var updated = snap.meta
             updated.pageIndex = snap.newIndex
             metadataCache[updated.id] = updated
         }
 
+        var flags: DirtyMetaFlags = .annotations
         if var scratches = scratchIndex[documentKey] {
             for i in scratches.indices {
                 scratches[i].anchorPageIndex = min(max(0, scratches[i].anchorPageIndex + delta), pageCount - 1)
             }
             scratchIndex[documentKey] = scratches
+            flags.insert(.scratch)
         }
-        persistMetadata()
+        schedulePersistMetadata(flags)
         scheduleGeminiExport(documentKey: documentKey, pageIndex: nil, pdfURL: nil)
     }
 
+    // MARK: - Cache Maintenance
+
     func totalCacheSizeBytes() -> Int64 {
-        guard let enumerator = fileManager.enumerator(
-            at: rootDirectory,
+        Self.directorySizeBytes(at: rootDirectory)
+    }
+
+    func totalCacheSizeBytesAsync() async -> Int64 {
+        let dir = rootDirectory
+        return await Task.detached(priority: .utility) {
+            Self.directorySizeBytes(at: dir)
+        }.value
+    }
+
+    private nonisolated static func directorySizeBytes(at directory: URL) -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
             includingPropertiesForKeys: [.fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else {
@@ -1209,23 +1257,32 @@ final class DrawingStore {
     }
 
     func exportArchiveDirectory() -> URL {
-        rootDirectory
+        flushMetadataImmediately()
+        return rootDirectory
     }
 
     func clearAllCache() {
+        pendingMetaPersistItem?.cancel()
+        pendingMetaPersistItem = nil
+        dirtyMetaFlags = []
+        pendingExports.values.forEach { $0.cancel() }
+        pendingExports.removeAll()
+        drawingMemoryCache.removeAllObjects()
+        cachedPDFHashes.removeAll()
+        migratedNotebookKeys.removeAll()
+
         try? fileManager.removeItem(at: rootDirectory)
         try? fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
         metadataCache.removeAll()
         docFingerprints.removeAll()
         scratchIndex.removeAll()
-        marginPageCounts.removeAll()
         notebookPageCounts.removeAll()
         uploadedInkState.removeAll()
-        marginStrokePages.removeAll()
-        persistMetadata()
+        schedulePersistMetadata(.all)
+        flushMetadataImmediately()
     }
 
-    static func normalizeAnchorText(_ raw: String) -> String {
+    nonisolated static func normalizeAnchorText(_ raw: String) -> String {
         let condensed = raw
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -1233,59 +1290,108 @@ final class DrawingStore {
         return String(condensed.prefix(80)).lowercased()
     }
 
+    // MARK: - Dirty-Flagged Async Metadata Persistence
+
     private func loadMetadata() {
         metadataCache = [:]
         docFingerprints = [:]
         scratchIndex = [:]
-        marginPageCounts = [:]
         notebookPageCounts = [:]
         uploadedInkState = [:]
         if let data = Self.coordinatedRead(url: metadataFileURL),
-           let decoded = try? JSONDecoder().decode([String: PageAnnotationMeta].self, from: data) {
+           let decoded = try? Self.sharedDecoder.decode([String: PageAnnotationMeta].self, from: data) {
             metadataCache = decoded
         }
         if let fpData = Self.coordinatedRead(url: docFingerprintsFileURL),
-           let decodedFP = try? JSONDecoder().decode([String: String].self, from: fpData) {
+           let decodedFP = try? Self.sharedDecoder.decode([String: String].self, from: fpData) {
             docFingerprints = decodedFP
         }
         if let sData = Self.coordinatedRead(url: scratchIndexFileURL),
-           let decodedScratch = try? JSONDecoder().decode([String: [ScratchPageMeta]].self, from: sData) {
+           let decodedScratch = try? Self.sharedDecoder.decode([String: [ScratchPageMeta]].self, from: sData) {
             scratchIndex = decodedScratch
         }
-        if let mData = Self.coordinatedRead(url: marginPageCountsFileURL),
-           let decodedCounts = try? JSONDecoder().decode([String: Int].self, from: mData) {
-            marginPageCounts = decodedCounts
-        }
         if let nData = Self.coordinatedRead(url: notebookPageCountsFileURL),
-           let decodedNotebook = try? JSONDecoder().decode([String: Int].self, from: nData) {
+           let decodedNotebook = try? Self.sharedDecoder.decode([String: Int].self, from: nData) {
             notebookPageCounts = decodedNotebook
         }
         if let uData = Self.coordinatedRead(url: uploadedInkStateFileURL),
-           let decodedUploaded = try? JSONDecoder().decode([String: UploadedInkRecord].self, from: uData) {
+           let decodedUploaded = try? Self.sharedDecoder.decode([String: UploadedInkRecord].self, from: uData) {
             uploadedInkState = decodedUploaded
         }
     }
 
-    private func persistMetadata() {
-        if let data = try? JSONEncoder().encode(metadataCache) {
-            Self.coordinatedAtomicWrite(data: data, to: metadataFileURL)
+    private func schedulePersistMetadata(_ flags: DirtyMetaFlags) {
+        dirtyMetaFlags.formUnion(flags)
+        pendingMetaPersistItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.flushMetadataAsync()
         }
-        if let fpData = try? JSONEncoder().encode(docFingerprints) {
-            Self.coordinatedAtomicWrite(data: fpData, to: docFingerprintsFileURL)
-        }
-        if let sData = try? JSONEncoder().encode(scratchIndex) {
-            Self.coordinatedAtomicWrite(data: sData, to: scratchIndexFileURL)
-        }
-        if let mData = try? JSONEncoder().encode(marginPageCounts) {
-            Self.coordinatedAtomicWrite(data: mData, to: marginPageCountsFileURL)
-        }
-        if let nData = try? JSONEncoder().encode(notebookPageCounts) {
-            Self.coordinatedAtomicWrite(data: nData, to: notebookPageCountsFileURL)
-        }
-        persistUploadedInkState()
+        pendingMetaPersistItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
     }
 
-    private static func coordinatedRead(url: URL) -> Data? {
+    private func flushMetadataAsync() {
+        pendingMetaPersistItem = nil
+        let flags = dirtyMetaFlags
+        guard !flags.isEmpty else { return }
+        dirtyMetaFlags = []
+
+        let metaSnap = flags.contains(.annotations) ? metadataCache : nil
+        let fpSnap = flags.contains(.fingerprints) ? docFingerprints : nil
+        let scratchSnap = flags.contains(.scratch) ? scratchIndex : nil
+        let nbSnap = flags.contains(.notebook) ? notebookPageCounts : nil
+        let upSnap = flags.contains(.uploadedInk) ? uploadedInkState : nil
+
+        let metaURL = metadataFileURL
+        let fpURL = docFingerprintsFileURL
+        let scratchURL = scratchIndexFileURL
+        let nbURL = notebookPageCountsFileURL
+        let upURL = uploadedInkStateFileURL
+
+        saveQueue.async {
+            if let metaSnap, let data = try? Self.compactEncoder.encode(metaSnap) {
+                Self.coordinatedAtomicWrite(data: data, to: metaURL)
+            }
+            if let fpSnap, let data = try? Self.compactEncoder.encode(fpSnap) {
+                Self.coordinatedAtomicWrite(data: data, to: fpURL)
+            }
+            if let scratchSnap, let data = try? Self.compactEncoder.encode(scratchSnap) {
+                Self.coordinatedAtomicWrite(data: data, to: scratchURL)
+            }
+            if let nbSnap, let data = try? Self.compactEncoder.encode(nbSnap) {
+                Self.coordinatedAtomicWrite(data: data, to: nbURL)
+            }
+            if let upSnap, let data = try? Self.compactEncoder.encode(upSnap) {
+                Self.coordinatedAtomicWrite(data: data, to: upURL)
+            }
+        }
+    }
+
+    func flushMetadataImmediately() {
+        pendingMetaPersistItem?.cancel()
+        pendingMetaPersistItem = nil
+        let flags = dirtyMetaFlags
+        guard !flags.isEmpty else { return }
+        dirtyMetaFlags = []
+
+        if flags.contains(.annotations), let data = try? Self.compactEncoder.encode(metadataCache) {
+            Self.coordinatedAtomicWrite(data: data, to: metadataFileURL)
+        }
+        if flags.contains(.fingerprints), let data = try? Self.compactEncoder.encode(docFingerprints) {
+            Self.coordinatedAtomicWrite(data: data, to: docFingerprintsFileURL)
+        }
+        if flags.contains(.scratch), let data = try? Self.compactEncoder.encode(scratchIndex) {
+            Self.coordinatedAtomicWrite(data: data, to: scratchIndexFileURL)
+        }
+        if flags.contains(.notebook), let data = try? Self.compactEncoder.encode(notebookPageCounts) {
+            Self.coordinatedAtomicWrite(data: data, to: notebookPageCountsFileURL)
+        }
+        if flags.contains(.uploadedInk), let data = try? Self.compactEncoder.encode(uploadedInkState) {
+            Self.coordinatedAtomicWrite(data: data, to: uploadedInkStateFileURL)
+        }
+    }
+
+    private nonisolated static func coordinatedRead(url: URL) -> Data? {
         var result: Data?
         var error: NSError?
         let coordinator = NSFileCoordinator(filePresenter: nil)

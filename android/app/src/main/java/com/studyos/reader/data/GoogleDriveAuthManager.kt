@@ -247,41 +247,44 @@ class GoogleDriveAuthManager(
         )
     }
 
+    suspend fun forceRefreshAccessToken(): String? = withContext(Dispatchers.IO) {
+        val refreshToken = preferences.driveOAuthRefreshToken.first().trim()
+        val clientId = preferences.driveOAuthClientId.first().trim()
+        if (refreshToken.isEmpty() || clientId.isEmpty()) return@withContext null
+
+        val form = buildFormBody(
+            mapOf(
+                "client_id" to clientId,
+                "refresh_token" to refreshToken,
+                "grant_type" to "refresh_token"
+            )
+        )
+        val refreshed = postForm(TOKEN_ENDPOINT, form)
+        val newAccessToken = refreshed?.optString("access_token").orEmpty()
+        if (newAccessToken.isNotBlank()) {
+            val expiresInSec = refreshed?.optLong("expires_in", 3600L) ?: 3600L
+            preferences.saveOAuthSession(
+                accessToken = newAccessToken,
+                refreshToken = null,
+                expiresAtMillis = System.currentTimeMillis() + (expiresInSec - 60L).coerceAtLeast(60L) * 1000L,
+                userEmail = null
+            )
+            return@withContext newAccessToken
+        }
+        null
+    }
+
     /**
      * 获取可用的 Access Token（若已过期且存在 `refresh_token`，自动静默刷新）。
      */
     suspend fun getValidAccessToken(): String? = withContext(Dispatchers.IO) {
         val currentToken = preferences.driveOAuthToken.first().trim()
         val expiresAt = preferences.driveOAuthExpiresAt.first()
-        val refreshToken = preferences.driveOAuthRefreshToken.first().trim()
-        val clientId = preferences.driveOAuthClientId.first().trim()
 
         if (currentToken.isNotEmpty() && (expiresAt == 0L || System.currentTimeMillis() < expiresAt)) {
             return@withContext currentToken
         }
-
-        if (refreshToken.isNotEmpty() && clientId.isNotEmpty()) {
-            val form = buildFormBody(
-                mapOf(
-                    "client_id" to clientId,
-                    "refresh_token" to refreshToken,
-                    "grant_type" to "refresh_token"
-                )
-            )
-            val refreshed = postForm(TOKEN_ENDPOINT, form)
-            val newAccessToken = refreshed?.optString("access_token").orEmpty()
-            if (newAccessToken.isNotBlank()) {
-                val expiresInSec = refreshed?.optLong("expires_in", 3600L) ?: 3600L
-                preferences.saveOAuthSession(
-                    accessToken = newAccessToken,
-                    refreshToken = null,
-                    expiresAtMillis = System.currentTimeMillis() + (expiresInSec - 60L).coerceAtLeast(60L) * 1000L,
-                    userEmail = null
-                )
-                return@withContext newAccessToken
-            }
-        }
-        currentToken.takeIf { it.isNotEmpty() }
+        forceRefreshAccessToken() ?: currentToken.takeIf { it.isNotEmpty() }
     }
 
     private fun fetchUserEmail(accessToken: String): String? {

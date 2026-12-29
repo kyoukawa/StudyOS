@@ -22,6 +22,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 from urllib.parse import unquote, urlsplit
 
 DEFAULT_ROOT = os.path.expanduser("~/StudyOS_Library")
@@ -36,6 +37,7 @@ EXCLUDED_DIRS = frozenset({
     "00_StudyOS笔迹回传",
 })
 ALLOWED_READ_EXTENSIONS = frozenset({".pdf", ".tex", ".html", ".md"})
+ALLOWED_LAYERED_EXTENSIONS = frozenset({".drawing", ".png", ".json", ".pdf"})
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 STREAM_CHUNK_SIZE = 64 * 1024
 
@@ -99,8 +101,38 @@ class SyncConfig:
         object.__setattr__(self, "annotated_dir", annotated_dir)
 
 
+class ManifestHashCache:
+    """Thread-safe stat-keyed SHA-256 cache for manifest generation and ETag checks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[Path, tuple[tuple[int, int, int, int], str]] = {}
+
+    @staticmethod
+    def _stat_key(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def digest(self, path: Path, st: os.stat_result | None = None) -> str:
+        resolved_stat = st if st is not None else path.stat()
+        key = self._stat_key(resolved_stat)
+        with self._lock:
+            cached = self._entries.get(path)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        value = _sha256_file(path)
+        with self._lock:
+            self._entries[path] = (key, value)
+        return value
+
+    def prune(self, active_paths: set[Path]) -> None:
+        with self._lock:
+            stale = [p for p in self._entries if p not in active_paths]
+            for p in stale:
+                del self._entries[p]
+
+
 class SyncHTTPServer(ThreadingHTTPServer):
-    """Threaded HTTP server carrying StudyOS SyncConfig."""
+    """Threaded HTTP server carrying StudyOS SyncConfig and manifest hash cache."""
 
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
@@ -112,6 +144,7 @@ class SyncHTTPServer(ThreadingHTTPServer):
         config: SyncConfig,
     ) -> None:
         self.config = config
+        self.hash_cache = ManifestHashCache()
         super().__init__(server_address, handler_class)
 
 
@@ -188,31 +221,37 @@ def _validate_read_path(raw_relpath: str, config: SyncConfig) -> Path:
     return candidate
 
 
-def _validate_annotated_filename(raw_name: str, config: SyncConfig) -> tuple[str, Path]:
-    """Validate and resolve a sanitized PDF basename for PUT /annotated/<filename>."""
+def _validate_single_segment(raw_name: str, *, label: str = "filename") -> str:
+    """Validate and URL-decode a single safe path segment (no separators, traversal, or hidden prefix)."""
     if not raw_name:
-        raise RequestError(HTTPStatus.FORBIDDEN, "missing filename")
+        raise RequestError(HTTPStatus.FORBIDDEN, f"missing {label}")
 
-    def _check_name(name: str) -> None:
+    def _check(name: str) -> None:
         if not name:
-            raise RequestError(HTTPStatus.FORBIDDEN, "invalid filename")
+            raise RequestError(HTTPStatus.FORBIDDEN, f"invalid {label}")
         if any(ch in name for ch in ("/", "\\", ":", "\x00")):
-            raise RequestError(HTTPStatus.FORBIDDEN, "forbidden filename")
-        if any(ord(ch) < 32 for ch in name):
-            raise RequestError(HTTPStatus.FORBIDDEN, "forbidden filename")
-        if ".." in name:
-            raise RequestError(HTTPStatus.FORBIDDEN, "forbidden filename")
+            raise RequestError(HTTPStatus.FORBIDDEN, f"forbidden {label}")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise RequestError(HTTPStatus.FORBIDDEN, f"forbidden {label}")
+        if name in (".", "..") or ".." in name:
+            raise RequestError(HTTPStatus.FORBIDDEN, f"forbidden {label}")
         if name.startswith("."):
-            raise RequestError(HTTPStatus.FORBIDDEN, "hidden filename not allowed")
+            raise RequestError(HTTPStatus.FORBIDDEN, f"hidden {label} not allowed")
 
-    _check_name(raw_name)
+    _check(raw_name)
     decoded = unquote(raw_name)
-    _check_name(decoded)
+    _check(decoded)
 
     if decoded.endswith((".", " ")):
-        raise RequestError(HTTPStatus.FORBIDDEN, "invalid filename")
+        raise RequestError(HTTPStatus.FORBIDDEN, f"invalid {label}")
     if Path(decoded).is_absolute() or Path(decoded).name != decoded:
-        raise RequestError(HTTPStatus.FORBIDDEN, "forbidden filename")
+        raise RequestError(HTTPStatus.FORBIDDEN, f"forbidden {label}")
+    return decoded
+
+
+def _validate_annotated_filename(raw_name: str, config: SyncConfig) -> tuple[str, Path]:
+    """Validate and resolve a sanitized PDF basename for PUT /annotated/<filename>."""
+    decoded = _validate_single_segment(raw_name, label="filename")
     if Path(decoded).suffix.lower() != ".pdf":
         raise RequestError(HTTPStatus.FORBIDDEN, "only .pdf files are allowed")
 
@@ -230,6 +269,33 @@ def _validate_annotated_filename(raw_name: str, config: SyncConfig) -> tuple[str
     return decoded, target_path
 
 
+def _validate_layered_target(
+    raw_doc_base: str, raw_filename: str, config: SyncConfig
+) -> tuple[str, str, Path]:
+    """Validate PUT /layered/<doc_base>/<filename> inside annotated_dir."""
+    doc_base = _validate_single_segment(raw_doc_base, label="document folder")
+    filename = _validate_single_segment(raw_filename, label="filename")
+    ext = Path(filename).suffix.lower()
+    if ext not in ALLOWED_LAYERED_EXTENSIONS:
+        raise RequestError(HTTPStatus.FORBIDDEN, "extension not allowed")
+
+    try:
+        annotated_root = config.annotated_dir.resolve(strict=False)
+        doc_dir = (annotated_root / doc_base).resolve(strict=False)
+        target_path = (doc_dir / filename).resolve(strict=False)
+    except (OSError, ValueError) as exc:
+        raise RequestError(HTTPStatus.FORBIDDEN, "invalid target path") from exc
+
+    if not annotated_root.is_relative_to(config.root):
+        raise RequestError(HTTPStatus.FORBIDDEN, "forbidden target directory")
+    if not doc_dir.is_relative_to(annotated_root) or doc_dir == annotated_root:
+        raise RequestError(HTTPStatus.FORBIDDEN, "forbidden target directory")
+    if not target_path.is_relative_to(doc_dir) or not target_path.is_relative_to(config.annotated_dir):
+        raise RequestError(HTTPStatus.FORBIDDEN, "forbidden target path")
+
+    return doc_base, filename, target_path
+
+
 def _sha256_file(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as fh:
@@ -241,9 +307,13 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def build_manifest(config: SyncConfig) -> dict[str, object]:
+def build_manifest(
+    config: SyncConfig,
+    hash_cache: ManifestHashCache | None = None,
+) -> dict[str, object]:
     """Scan config.root and build the sorted JSON-serializable manifest."""
     entries: list[dict[str, object]] = []
+    active_paths: set[Path] = set()
 
     if config.root.is_dir():
         for dirpath_str, dirnames, filenames in os.walk(
@@ -285,10 +355,15 @@ def build_manifest(config: SyncConfig) -> dict[str, object]:
                     st = resolved.stat()
                     if not stat.S_ISREG(st.st_mode):
                         continue
-                    digest = _sha256_file(resolved)
+                    digest = (
+                        hash_cache.digest(resolved, st)
+                        if hash_cache is not None
+                        else _sha256_file(resolved)
+                    )
                 except OSError:
                     continue
 
+                active_paths.add(resolved)
                 relpath = full_path.relative_to(config.root).as_posix()
                 entries.append({
                     "path": relpath,
@@ -296,6 +371,9 @@ def build_manifest(config: SyncConfig) -> dict[str, object]:
                     "mtime": st.st_mtime,
                     "sha256": digest,
                 })
+
+    if hash_cache is not None:
+        hash_cache.prune(active_paths)
 
     entries.sort(key=lambda item: str(item["path"]))
     generated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -374,7 +452,7 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/manifest.json":
-                manifest = build_manifest(self.server.config)
+                manifest = build_manifest(self.server.config, self.server.hash_cache)
                 self._send_json(HTTPStatus.OK, manifest)
                 return
 
@@ -391,6 +469,23 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
     def _stream_file(self, target: Path) -> None:
         try:
             st = target.stat()
+            etag = f'"{self.server.hash_cache.digest(target, st)}"'
+        except FileNotFoundError as exc:
+            raise RequestError(HTTPStatus.NOT_FOUND, "file not found") from exc
+        except OSError as exc:
+            raise RequestError(HTTPStatus.FORBIDDEN, "cannot read file") from exc
+
+        if_none_match = self.headers.get("If-None-Match", "")
+        if if_none_match:
+            candidates = {tag.strip().removeprefix("W/") for tag in if_none_match.split(",")}
+            if etag in candidates or "*" in candidates:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        try:
             fh = target.open("rb")
         except FileNotFoundError as exc:
             raise RequestError(HTTPStatus.NOT_FOUND, "file not found") from exc
@@ -401,6 +496,7 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", _guess_content_type(target))
             self.send_header("Content-Length", str(st.st_size))
+            self.send_header("ETag", etag)
             self.end_headers()
             while True:
                 chunk = fh.read(STREAM_CHUNK_SIZE)
@@ -418,15 +514,28 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            if not path.startswith("/annotated/"):
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            if path.startswith("/annotated/"):
+                raw_name = path[len("/annotated/"):]
+                safe_name, _ = _validate_annotated_filename(
+                    raw_name, self.server.config
+                )
+                self._receive_upload(self.server.config.annotated_dir, safe_name)
                 return
 
-            raw_name = path[len("/annotated/"):]
-            safe_name, target_path = _validate_annotated_filename(
-                raw_name, self.server.config
-            )
-            self._receive_annotated_pdf(safe_name, target_path)
+            if path.startswith("/layered/"):
+                rest = path[len("/layered/"):]
+                if "/" not in rest:
+                    raise RequestError(HTTPStatus.FORBIDDEN, "invalid layered path")
+                raw_doc_base, raw_filename = rest.split("/", 1)
+                if "/" in raw_filename:
+                    raise RequestError(HTTPStatus.FORBIDDEN, "nested layered path forbidden")
+                doc_base, safe_name, _ = _validate_layered_target(
+                    raw_doc_base, raw_filename, self.server.config
+                )
+                self._receive_upload(self.server.config.annotated_dir / doc_base, safe_name)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
         except RequestError as exc:
             if exc.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
                 self.close_connection = True
@@ -453,13 +562,14 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             )
         return content_length
 
-    def _receive_annotated_pdf(self, safe_name: str, target_path: Path) -> None:
+    def _receive_upload(self, target_dir: Path, safe_name: str) -> None:
         content_length = self._parse_content_length()
         config = self.server.config
-        target_dir = config.annotated_dir
+        annotated_root = config.annotated_dir
 
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
+            resolved_annotated = annotated_root.resolve(strict=True)
             resolved_dir = target_dir.resolve(strict=True)
             resolved_target = (resolved_dir / safe_name).resolve(strict=False)
         except OSError as exc:
@@ -468,7 +578,8 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             ) from exc
 
         if (
-            not resolved_dir.is_relative_to(config.root)
+            not resolved_annotated.is_relative_to(config.root)
+            or not resolved_dir.is_relative_to(resolved_annotated)
             or not resolved_target.is_relative_to(resolved_dir)
             or not resolved_target.is_relative_to(config.root)
         ):
