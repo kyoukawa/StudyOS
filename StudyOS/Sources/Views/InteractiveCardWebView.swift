@@ -48,11 +48,7 @@ struct InteractiveCardWebView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(10)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
-                    )
+                    .studyOSGlassCard(cornerRadius: 12, tint: .orange)
                     .padding(12)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -251,7 +247,9 @@ struct InteractiveCardSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground))
+                    .studyOSGlassCapsule(tint: .accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
                 }
 
                 if showRawMarkup {

@@ -81,9 +81,11 @@ struct PDFOutlineSheetView: View {
                     List {
                         OutlineGroup(outlineNodes, children: \.children) { node in
                             outlineRow(for: node)
+                                .listRowBackground(Color.clear)
                         }
                     }
-                    .listStyle(.insetGrouped)
+                    .listStyle(.sidebar)
+                    .studyOSGlassSheetStyle()
                 } else if !texOutline.isEmpty {
                     List(texOutline) { item in
                         Button {
@@ -106,15 +108,22 @@ struct PDFOutlineSheetView: View {
                                 Spacer(minLength: 4)
                             }
                             .padding(.leading, CGFloat(max(0, item.level - 1) * 14))
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
                     }
-                    .listStyle(.insetGrouped)
+                    .listStyle(.sidebar)
+                    .studyOSGlassSheetStyle()
                 } else {
                     ContentUnavailableView(
                         "暂无目录",
                         systemImage: "list.bullet.indent",
-                        description: Text("当前 PDF 未包含大纲目录，可使用小图网格快速跳转。")
+                        description: Text("当前 PDF 未包含大纲目录。")
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(StudyOSGlassCanvasBackground())
                 }
             }
             .navigationTitle("目录")
@@ -143,17 +152,20 @@ struct PDFOutlineSheetView: View {
             Spacer(minLength: 8)
 
             if let idx = node.pageIndex {
-                Text("P.\(idx + 1)")
+                Text("\(idx + 1)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(isCurrent ? Color.white : Color.secondary)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(
-                        isCurrent ? Color.accentColor : Color.primary.opacity(0.07),
-                        in: Capsule()
+                        isCurrent ? Color.accentColor : Color.primary.opacity(0.06),
+                        in: Capsule(style: .continuous)
                     )
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .studyOSGlassSelection(isSelected: isCurrent, cornerRadius: 10)
         .contentShape(Rectangle())
 
         if canJump {
@@ -281,8 +293,9 @@ struct PDFThumbnailGridSheet: View {
                     )
                 }
             }
-            .background(Color(.secondarySystemBackground))
-            .navigationTitle("页面缩略图")
+            .background(StudyOSGlassCanvasBackground())
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .navigationTitle("缩略图")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -308,15 +321,15 @@ private struct PDFThumbnailGridCell: View {
         Button(action: onTap) {
             VStack(spacing: 8) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.08), radius: 4, y: 2)
+                        .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
 
                     if let image = thumbnail ?? cache.image(for: pageIndex) {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .padding(4)
                     } else {
                         ProgressView()
@@ -325,22 +338,25 @@ private struct PDFThumbnailGridCell: View {
                 }
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
-                            isCurrent ? Color.accentColor : Color.primary.opacity(0.08),
-                            lineWidth: isCurrent ? 2.5 : 0.75
+                            isCurrent ? Color.accentColor : Color.white.opacity(0.65),
+                            lineWidth: isCurrent ? 2.2 : 0.75
                         )
                 )
 
-                Text("P.\(pageIndex + 1)")
+                Text("\(pageIndex + 1)")
                     .font(.caption.monospacedDigit().weight(isCurrent ? .semibold : .regular))
                     .foregroundStyle(isCurrent ? Color.white : Color.primary)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 2)
-                    .background(
-                        isCurrent ? Color.accentColor : Color.primary.opacity(0.08),
-                        in: Capsule()
-                    )
+                    .background {
+                        if isCurrent {
+                            Capsule(style: .continuous).fill(Color.accentColor)
+                        } else {
+                            Capsule(style: .continuous).fill(.ultraThinMaterial)
+                        }
+                    }
             }
         }
         .buttonStyle(.plain)
@@ -353,10 +369,10 @@ private struct PDFThumbnailGridCell: View {
             let targetSize = CGSize(width: 240, height: 320)
             let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 guard !Task.isCancelled else { return nil }
-                PDFThumbnailRenderLock.lock.lock()
-                defer { PDFThumbnailRenderLock.lock.unlock() }
-                guard !Task.isCancelled else { return nil }
-                return page.thumbnail(of: targetSize, for: .cropBox)
+                return PDFThumbnailRenderLock.lock.withLock {
+                    guard !Task.isCancelled else { return nil }
+                    return page.thumbnail(of: targetSize, for: .cropBox)
+                }
             }.value
             guard !Task.isCancelled, let rendered else { return }
             cache.setImage(rendered, for: pageIndex)

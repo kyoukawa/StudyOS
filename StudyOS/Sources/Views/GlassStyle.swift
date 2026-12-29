@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Compile-safe iPadOS 27 / Liquid Glass design primitives for StudyOS.
-/// Runs cleanly on iOS 17.0+ and Xcode 16.x (`macos-15-intel` CI) using layered SwiftUI materials,
-/// specular directional rim gradients, continuous squircle geometry, and soft ambient elevation.
+/// Compile-safe Liquid Glass design primitives for StudyOS.
+/// Tuned for 120Hz iPadOS gestures: blur materials are reserved strictly for small
+/// floating capsules/toolbars, never full-screen backgrounds or scrolling list rows.
 enum StudyOSGlassMetrics {
     static let cardRadius: CGFloat = 18
     static let chipRadius: CGFloat = 12
@@ -10,28 +10,56 @@ enum StudyOSGlassMetrics {
     static let barVerticalPadding: CGFloat = 7
 }
 
-private struct GlassSpecularRim: View {
+/// Lightweight ambient backdrop for sidebars, drawers, sheets, and empty canvases.
+/// Uses an opaque/tinted system background gradient instead of full-screen blur sampling
+/// so scrolling, zooming, and Apple Pencil inking stay locked at 120Hz.
+struct StudyOSGlassCanvasBackground: View {
     @Environment(\.colorScheme) private var colorScheme
-    var lineWidth: CGFloat = 0.75
 
     var body: some View {
-        LinearGradient(
-            colors: colorScheme == .dark
-                ? [
-                    Color.white.opacity(0.28),
-                    Color.white.opacity(0.08),
-                    Color.white.opacity(0.04),
-                    Color.white.opacity(0.14)
-                ]
-                : [
-                    Color.white.opacity(0.85),
-                    Color.white.opacity(0.32),
-                    Color.black.opacity(0.06),
-                    Color.white.opacity(0.45)
-                ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        ZStack {
+            Color(.systemGroupedBackground)
+
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [
+                        Color.white.opacity(0.03),
+                        Color.clear,
+                        Color.black.opacity(0.10)
+                    ]
+                    : [
+                        Color.white.opacity(0.55),
+                        Color.clear,
+                        Color.accentColor.opacity(0.03)
+                    ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// Clean translucent card surface for grouped List / Form rows over a canvas.
+struct StudyOSGlassListRowSurface: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(
+                colorScheme == .dark
+                    ? Color(.secondarySystemGroupedBackground)
+                    : Color.white.opacity(0.92)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.08)
+                            : Color.black.opacity(0.05),
+                        lineWidth: 0.5
+                    )
+            )
     }
 }
 
@@ -41,47 +69,33 @@ struct StudyOSGlassCapsuleModifier: ViewModifier {
     var tint: Color? = nil
 
     func body(content: Content) -> some View {
-        let baseShadow = colorScheme == .dark ? Color.black.opacity(0.38) : Color.black.opacity(0.10)
-        let contactShadow = colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.05)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.08)
 
         content
             .background {
-                ZStack {
-                    Capsule(style: .continuous)
-                        .fill(prominent ? .thinMaterial : .ultraThinMaterial)
-                    if let tint {
-                        Capsule(style: .continuous)
-                            .fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                Capsule(style: .continuous)
+                    .fill(prominent ? .thinMaterial : .ultraThinMaterial)
+                    .overlay {
+                        if let tint {
+                            Capsule(style: .continuous)
+                                .fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                        }
                     }
-                    // Subtle inner top sheen
-                    Capsule(style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(colorScheme == .dark ? 0.10 : 0.34),
-                                    Color.clear
-                                ],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                }
             }
             .overlay {
                 Capsule(style: .continuous)
                     .strokeBorder(
                         LinearGradient(
                             colors: colorScheme == .dark
-                                ? [Color.white.opacity(0.30), Color.white.opacity(0.07), Color.white.opacity(0.14)]
-                                : [Color.white.opacity(0.90), Color.black.opacity(0.08), Color.white.opacity(0.45)],
+                                ? [Color.white.opacity(0.26), Color.white.opacity(0.08)]
+                                : [Color.white.opacity(0.85), Color.black.opacity(0.07)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
                         lineWidth: 0.75
                     )
             }
-            .shadow(color: baseShadow, radius: prominent ? 14 : 10, x: 0, y: prominent ? 6 : 4)
-            .shadow(color: contactShadow, radius: 2, x: 0, y: 1)
+            .shadow(color: shadowColor, radius: prominent ? 10 : 6, x: 0, y: prominent ? 4 : 2)
     }
 }
 
@@ -93,45 +107,35 @@ struct StudyOSGlassCardModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let baseShadow = colorScheme == .dark ? Color.black.opacity(0.34) : Color.black.opacity(0.09)
-        let contactShadow = colorScheme == .dark ? Color.black.opacity(0.20) : Color.black.opacity(0.04)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.07)
 
         content
             .background {
-                ZStack {
-                    shape.fill(prominent ? .thinMaterial : .ultraThinMaterial)
-                    if let tint {
-                        shape.fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                shape
+                    .fill(prominent ? .thinMaterial : .ultraThinMaterial)
+                    .overlay {
+                        if let tint {
+                            shape.fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                        }
                     }
-                    shape.fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.09 : 0.28),
-                                Color.clear
-                            ],
-                            startPoint: .top,
-                            endPoint: .center
-                        )
-                    )
-                }
             }
             .overlay {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: colorScheme == .dark
-                            ? [Color.white.opacity(0.26), Color.white.opacity(0.06), Color.white.opacity(0.12)]
-                            : [Color.white.opacity(0.85), Color.black.opacity(0.07), Color.white.opacity(0.40)],
+                            ? [Color.white.opacity(0.22), Color.white.opacity(0.07)]
+                            : [Color.white.opacity(0.82), Color.black.opacity(0.06)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 0.75
                 )
             }
-            .shadow(color: baseShadow, radius: prominent ? 16 : 10, x: 0, y: prominent ? 6 : 3)
-            .shadow(color: contactShadow, radius: 2, x: 0, y: 1)
+            .shadow(color: shadowColor, radius: prominent ? 10 : 6, x: 0, y: prominent ? 4 : 2)
     }
 }
 
+/// Zero-blur selection highlight for scrolling list rows (keeps sidebar scrolling at 120Hz).
 struct StudyOSGlassSelectionModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     var isSelected: Bool
@@ -143,15 +147,24 @@ struct StudyOSGlassSelectionModifier: ViewModifier {
             .background {
                 if isSelected {
                     shape
-                        .fill(.ultraThinMaterial)
+                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.13))
                         .overlay(
-                            shape.fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
-                        )
-                        .overlay(
-                            shape.strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                            shape.strokeBorder(
+                                Color.accentColor.opacity(colorScheme == .dark ? 0.40 : 0.26),
+                                lineWidth: 0.75
+                            )
                         )
                 }
             }
+    }
+}
+
+struct StudyOSGlassSheetStyleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .background(StudyOSGlassCanvasBackground())
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
     }
 }
 
@@ -170,6 +183,10 @@ extension View {
 
     func studyOSGlassSelection(isSelected: Bool, cornerRadius: CGFloat = StudyOSGlassMetrics.chipRadius) -> some View {
         modifier(StudyOSGlassSelectionModifier(isSelected: isSelected, cornerRadius: cornerRadius))
+    }
+
+    func studyOSGlassSheetStyle() -> some View {
+        modifier(StudyOSGlassSheetStyleModifier())
     }
 }
 

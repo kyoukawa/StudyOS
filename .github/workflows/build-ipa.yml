@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -19,7 +19,12 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -e
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          sudo mv /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -62,3 +67,167 @@ jobs:
           name: StudyOS-unsigned-ipa
           path: StudyOS-unsigned.ipa
           retention-days: 30
+
+  simulator-smoke-test:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          set -e
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          sudo mv /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Select available iPad Simulator and pre-boot
+        id: sim
+        run: |
+          xcrun simctl list devices available | grep -i "iPad" || true
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt:
+                  continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPad' in d.get('name', ''):
+                      candidates.append((rt, d['name'], d['udid']))
+          candidates.sort(key=lambda x: (x[0], 'mini' in x[1].lower() or 'air' in x[1].lower(), '10th' in x[1].lower()), reverse=True)
+          if candidates:
+              print(candidates[0][2])
+          ")
+          if [ -z "$SIM_UDID" ]; then
+            echo "No available iPad Simulator found"
+            exit 1
+          fi
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+          echo "Selected simulator UDID: $SIM_UDID"
+          date -u +"%H:%M:%S Pre-booting simulator..."
+          xcrun simctl boot "$SIM_UDID" || true
+
+      - name: Build StudyOS & StudyOSTests for iPadOS Simulator
+        run: |
+          set -o pipefail
+          date -u +"%H:%M:%S Building for testing..."
+          xcodebuild \
+            -project StudyOS.xcodeproj \
+            -scheme StudyOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing 2>&1 | tee xcodebuild-sim.log
+          date -u +"%H:%M:%S Build for testing finished."
+
+      - name: Wait for boot, run StudyOSTests & capture rendered verification boards
+        run: |
+          set -o pipefail
+          SIM_UDID="${{ steps.sim.outputs.udid }}"
+          SHOT_DIR="/tmp/studyos-sim-screenshots"
+          mkdir -p "$SHOT_DIR" sim-screenshots
+          rm -f "$SHOT_DIR"/*.png sim-screenshots/*.png
+
+          date -u +"%H:%M:%S Waiting for simulator bootstatus..."
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          date -u +"%H:%M:%S Simulator booted!"
+
+          date -u +"%H:%M:%S Running StudyOSTests..."
+          TEST_RUNNER_STUDYOS_SHOT_DIR="$SHOT_DIR" \
+          xcodebuild \
+            -project StudyOS.xcodeproj \
+            -scheme StudyOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build-sim \
+            -resultBundlePath StudyOSTests.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            test-without-building 2>&1 | tee xcodebuild-test.log
+
+          echo "=== Test-generated screenshots ==="
+          cp -f "$SHOT_DIR"/*.png sim-screenshots/ 2>/dev/null || true
+          ls -lh sim-screenshots/
+
+      - name: Capture live iPadOS Simulator app screenshots across scenarios
+        run: |
+          set -e
+          SIM_UDID="${{ steps.sim.outputs.udid }}"
+          APP_PATH="build-sim/Build/Products/Debug-iphonesimulator/StudyOS.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Simulator app not found at $APP_PATH"
+            exit 1
+          fi
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+
+          capture_scenario() {
+            local out="$1"
+            shift
+            local wait_sec="${1:-6}"
+            shift || true
+            xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" 2>/dev/null || true
+            sleep 1
+            date -u +"%H:%M:%S Launching $out ($*)..."
+            xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" "$@"
+            sleep "$wait_sec"
+            xcrun simctl io "$SIM_UDID" screenshot "sim-screenshots/$out"
+            ls -lh "sim-screenshots/$out"
+          }
+
+          capture_scenario "01-empty-launch.png" 6
+          capture_scenario "02-sidebar-open.png" 5 --debug-open-sidebar
+          capture_scenario "03-pdf-reader-toolbar.png" 7 --debug-open-sample-pdf
+          capture_scenario "08-classroom-dual-column.png" 6 --debug-open-classroom
+
+          echo "=== All captured screenshots ==="
+          ls -lh sim-screenshots/
+
+      - name: Collect test screenshots
+        if: always()
+        run: |
+          mkdir -p sim-screenshots
+          cp -f /tmp/studyos-sim-screenshots/*.png sim-screenshots/ 2>/dev/null || true
+          ls -lh sim-screenshots/ || true
+
+      - name: Shutdown simulator cleanly
+        if: always()
+        run: |
+          xcrun simctl shutdown all || true
+
+      - name: Upload simulator screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOS-sim-screenshots
+          path: sim-screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload build/test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOS-sim-logs
+          path: xcodebuild-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload xcresult bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOS-xcresult
+          path: StudyOSTests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7

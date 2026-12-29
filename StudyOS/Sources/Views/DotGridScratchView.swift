@@ -109,31 +109,11 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
     }
 
     private static func applyCrispRendering(to canvas: PKCanvasView) {
-        let scale = canvas.window?.screen.scale ?? max(2.0, canvas.traitCollection.displayScale)
-        func applyLayer(_ layer: CALayer) {
-            layer.shouldRasterize = false
-            layer.drawsAsynchronously = false
-            if abs(layer.contentsScale - scale) > 0.02 {
-                layer.contentsScale = scale
-                layer.setNeedsDisplay()
-            }
-            if let sublayers = layer.sublayers {
-                for sublayer in sublayers {
-                    applyLayer(sublayer)
-                }
-            }
+        let scale = min(3.0, max(2.0, canvas.window?.screen.scale ?? canvas.traitCollection.displayScale))
+        canvas.layer.shouldRasterize = false
+        if abs(canvas.contentScaleFactor - scale) > 0.05 {
+            canvas.contentScaleFactor = scale
         }
-        func apply(_ view: UIView) {
-            if abs(view.contentScaleFactor - scale) > 0.02 {
-                view.contentScaleFactor = scale
-                view.setNeedsDisplay()
-            }
-            applyLayer(view.layer)
-            for subview in view.subviews {
-                apply(subview)
-            }
-        }
-        apply(canvas)
     }
 
     static func dismantleUIView(_ canvas: PKCanvasView, coordinator: Coordinator) {

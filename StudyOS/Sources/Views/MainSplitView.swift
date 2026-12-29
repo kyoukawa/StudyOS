@@ -31,6 +31,7 @@ struct MainSplitView: View {
     @State private var showOutlineSheet: Bool = false
     @State private var showThumbnailGridSheet: Bool = false
     @State private var showThumbnailBar: Bool = false
+    @State private var showSplitStudy: Bool = false
     @State private var showShiftPopover: Bool = false
     @State private var showFolderImporter: Bool = false
     @State private var showFileImporter: Bool = false
@@ -44,11 +45,10 @@ struct MainSplitView: View {
     @State private var editingBookmark: BookmarkItem?
     @State private var bookmarkNoteDraft: String = ""
     @State private var toastMessage: String?
+#if DEBUG
+    @State private var didApplyDebugScenario: Bool = false
+#endif
 
-    // Compact Pomodoro state in sidebar
-    @State private var pomodoroMinutes: Int = 25
-    @State private var secondsRemaining: Int = 25 * 60
-    @State private var timerRunning: Bool = false
 
     init(pencilOnlyDefault: Bool) {
         _pencilOnly = State(initialValue: pencilOnlyDefault)
@@ -91,12 +91,7 @@ struct MainSplitView: View {
                                     .padding(.trailing, 8)
                             }
                             .padding(.horizontal, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-                            )
-                            .shadow(color: Color.black.opacity(0.12), radius: 8, y: 3)
+                            .studyOSGlassCard(cornerRadius: 16, prominent: true)
                             .padding(.horizontal, 16)
                             .padding(.bottom, 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -125,8 +120,6 @@ struct MainSplitView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .studyOSGlassCapsule()
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                            .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
                             .padding(.bottom, 16)
                             .transition(.opacity)
                         }
@@ -195,6 +188,17 @@ struct MainSplitView: View {
                                         }
                                         .accessibilityLabel("打开目录")
 
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                showSplitStudy = true
+                                            }
+                                        } label: {
+                                            Image(systemName: "book.pages")
+                                                .font(.callout.weight(.medium))
+                                                .frame(width: 32, height: 32)
+                                        }
+                                        .accessibilityLabel("双栏对照模式")
+
                                         Divider().frame(height: 16)
                                         fixedInkColorPresetsBar
                                     }
@@ -220,25 +224,6 @@ struct MainSplitView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.top, 10)
-                            Spacer()
-                        }
-                    }
-                    if false {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        isChromeHidden = false
-                                    }
-                                } label: {
-                                    Image(systemName: "chevron.down.circle.fill")
-                                        .font(.title3)
-                                        .symbolRenderingMode(.hierarchical)
-                                        .foregroundStyle(.secondary)
-                                        .padding(14)
-                                }
-                            }
                             Spacer()
                         }
                     }
@@ -296,6 +281,15 @@ struct MainSplitView: View {
                                     Image(systemName: twoColumnDraft ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
                                 }
                                 .help("切换单页 / 双栏草稿")
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showSplitStudy = true
+                                    }
+                                } label: {
+                                    Image(systemName: "book.pages")
+                                }
+                                .help("双栏上课复盘（左原文 / 右题答+笔记 · 热更）")
                             }
 
                             Button {
@@ -350,6 +344,15 @@ struct MainSplitView: View {
                     showOutlineSheet = false
                 }
             )
+        }
+        .fullScreenCover(isPresented: $showSplitStudy) {
+            StudyUIClassroomView(
+                pencilOnly: $pencilOnly,
+                mountedRootURL: workspaceStore.mountedFolderURL,
+                onExit: { showSplitStudy = false }
+            )
+            .environmentObject(googleDriveAuth)
+            .environmentObject(googleDriveSync)
         }
         .sheet(isPresented: $showThumbnailGridSheet) {
             PDFThumbnailGridSheet(
@@ -437,6 +440,9 @@ struct MainSplitView: View {
                     )
                 }
             }
+#if DEBUG
+            applyDebugLaunchScenarioIfNeeded()
+#endif
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -482,20 +488,6 @@ struct MainSplitView: View {
             showPairedTeXSource = false
             loadPairedTeXIfNeeded()
             columnVisibility = .detailOnly
-        }
-        .task(id: timerRunning) {
-            guard timerRunning else { return }
-            while timerRunning && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard timerRunning && !Task.isCancelled else { break }
-                if secondsRemaining > 0 {
-                    secondsRemaining -= 1
-                }
-                if secondsRemaining == 0 {
-                    timerRunning = false
-                    break
-                }
-            }
         }
     }
 
@@ -708,168 +700,88 @@ struct MainSplitView: View {
 
     // MARK: - Native Sidebar (List .sidebar + .searchable + .refreshable)
 
+    private var sidebarAlertBanner: (icon: String, color: Color, text: String, dismiss: (() -> Void)?)? {
+        if let err = workspaceStore.errorBanner {
+            return ("exclamationmark.triangle.fill", .orange, err, { workspaceStore.errorBanner = nil })
+        }
+        if let err = googleDriveAuth.authError {
+            return ("person.crop.circle.badge.exclamationmark", .red, err, { googleDriveAuth.authError = nil })
+        }
+        if let err = googleDriveSync.errorMessage {
+            return ("exclamationmark.triangle.fill", .red, err, { googleDriveSync.errorMessage = nil })
+        }
+        if let err = kbSyncService.errorMessage {
+            return ("exclamationmark.triangle.fill", .red, err, { kbSyncService.errorMessage = nil })
+        }
+        return nil
+    }
+
     private var sidebarContent: some View {
         List {
-            if let errorBanner = workspaceStore.errorBanner {
+            if let alert = sidebarAlertBanner {
                 Section {
                     HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(errorBanner)
+                        Image(systemName: alert.icon)
+                            .font(.caption)
+                            .foregroundStyle(alert.color)
+                        Text(alert.text)
                             .font(.caption)
                             .foregroundStyle(.primary)
+                            .lineLimit(2)
                         Spacer(minLength: 4)
-                        Button {
-                            workspaceStore.errorBanner = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            if let authError = googleDriveAuth.authError {
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "person.crop.circle.badge.exclamationmark")
-                            .foregroundStyle(.red)
-                        Text(authError)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        Button {
-                            googleDriveAuth.authError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            if let gdriveError = googleDriveSync.errorMessage {
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text(gdriveError)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        Button {
-                            googleDriveSync.errorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            if let gdriveStatus = googleDriveSync.statusMessage {
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: googleDriveSync.isSyncing ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
-                            .foregroundStyle(googleDriveSync.isSyncing ? Color.accentColor : Color.green)
-                        Text(gdriveStatus)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        if !googleDriveSync.isSyncing {
-                            Button {
-                                googleDriveSync.statusMessage = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
+                        if let dismiss = alert.dismiss {
+                            Button(action: dismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("关闭提示")
                         }
                     }
                     .padding(.vertical, 2)
                 }
-            }
-
-            if let syncError = kbSyncService.errorMessage {
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text(syncError)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        Button {
-                            kbSyncService.errorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            if let syncStatus = kbSyncService.statusMessage {
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: kbSyncService.isSyncing ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
-                            .foregroundStyle(kbSyncService.isSyncing ? Color.accentColor : Color.green)
-                        Text(syncStatus)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        if !kbSyncService.isSyncing {
-                            Button {
-                                kbSyncService.statusMessage = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
+                .listRowBackground(StudyOSGlassListRowSurface())
             }
 
             Section {
                 HStack(spacing: 8) {
                     Label(workspaceStore.mountedFolderName, systemImage: "folder")
+                        .font(.subheadline.weight(.medium))
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 6)
                     Button {
-                        Task {
-                            await triggerOneClickSync()
-                        }
+                        Task { await triggerOneClickSync() }
                     } label: {
                         if isAnySyncing {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Text("同步")
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.callout.weight(.medium))
                         }
                     }
-                    .controlSize(.small)
                     .buttonStyle(.borderless)
                     .disabled(isAnySyncing)
-                    Button("导入文件") {
+                    .accessibilityLabel("立即同步")
+
+                    Button {
                         showFileImporter = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.callout.weight(.medium))
                     }
-                    .controlSize(.small)
                     .buttonStyle(.borderless)
-                    Button("挂载") {
+                    .accessibilityLabel("导入文件")
+
+                    Button {
                         showFolderImporter = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.callout.weight(.medium))
                     }
-                    .controlSize(.small)
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("挂载文件夹")
                 }
 
                 Picker("视图", selection: $sidebarTab) {
@@ -881,35 +793,7 @@ struct MainSplitView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
             }
-
-            Section("专注计时") {
-                VStack(spacing: 8) {
-                    Picker("时长", selection: $pomodoroMinutes) {
-                        Text("25m").tag(25)
-                        Text("45m").tag(45)
-                        Text("55m").tag(55)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .onChange(of: pomodoroMinutes) { _, newValue in
-                        secondsRemaining = newValue * 60
-                        timerRunning = false
-                    }
-
-                    HStack {
-                        Text(formattedTimer)
-                            .font(.subheadline.monospacedDigit())
-                        Spacer()
-                        Button {
-                            if secondsRemaining == 0 { secondsRemaining = pomodoroMinutes * 60 }
-                            timerRunning.toggle()
-                        } label: {
-                            Image(systemName: timerRunning ? "pause.circle.fill" : "play.circle.fill")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
+            .listRowBackground(StudyOSGlassListRowSurface())
 
             if sidebarTab == .bookmarks {
                 bookmarksSection
@@ -918,6 +802,7 @@ struct MainSplitView: View {
             }
         }
         .listStyle(.sidebar)
+        .studyOSGlassSheetStyle()
         .refreshable {
             workspaceStore.rescanWorkspace()
         }
@@ -973,6 +858,7 @@ struct MainSplitView: View {
                         }
                         .tint(.blue)
                     }
+                    .listRowBackground(Color.clear)
                 }
             }
         }
@@ -988,13 +874,17 @@ struct MainSplitView: View {
                     } label: {
                         HStack {
                             Label(entry.name, systemImage: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
+                                .font(.subheadline)
                                 .lineLimit(1)
                             Spacer()
-                            Text("P.\(entry.lastPageIndex + 1)")
+                            Text("\(entry.lastPageIndex + 1)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        .padding(.vertical, 2)
                     }
+                    .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
                 }
             }
         }
@@ -1008,13 +898,16 @@ struct MainSplitView: View {
                         Label(node.name, systemImage: "folder")
                             .font(.subheadline)
                     } else {
+                        let isSelected = workspaceStore.selectedDocument?.id == node.id
                         Button {
                             workspaceStore.openDocument(node)
                         } label: {
                             HStack(spacing: 6) {
                                 Label(node.name, systemImage: node.kind.iconName)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                                     .lineLimit(1)
-                                Spacer()
+                                Spacer(minLength: 4)
                                 let normPath = node.relativePath.precomposedStringWithCanonicalMapping
                                 if googleDriveSync.uploadingDocumentPaths.contains(normPath) {
                                     Circle()
@@ -1026,19 +919,20 @@ struct MainSplitView: View {
                                         .fill(Color.orange.opacity(0.85))
                                         .frame(width: 6, height: 6)
                                         .accessibilityLabel("待补传")
-                                }
-                                if node.isRecentlyUpdated {
+                                } else if node.isRecentlyUpdated {
                                     Circle()
-                                        .fill(Color.green)
-                                        .frame(width: 7, height: 7)
-                                }
-                                if node.hasPairedTeX {
-                                    Text("tex")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .fill(Color.green.opacity(0.85))
+                                        .frame(width: 6, height: 6)
+                                        .accessibilityLabel("最近更新")
                                 }
                             }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .studyOSGlassSelection(isSelected: isSelected, cornerRadius: 10)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
                     }
                 }
             }
@@ -1094,15 +988,18 @@ struct MainSplitView: View {
             }
         } else {
             ContentUnavailableView {
-                Label("选择一份学习资料", systemImage: "books.vertical")
+                Label("选择讲义", systemImage: "books.vertical")
             } description: {
-                Text("挂载 Google Drive 的「StudyOS_Library」即可开始批注，笔记自动同步至 .studyos-ink/。")
+                Text("挂载资料库即可开始极简笔纸批注。")
             } actions: {
                 Button("挂载资料库") {
                     showFolderImporter = true
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(StudyOSGlassCanvasBackground())
         }
     }
 
@@ -1389,15 +1286,39 @@ struct MainSplitView: View {
             }
 
             Button {
-                pdfController.toggleEraser()
+                pdfController.toggleLasso()
             } label: {
-                Image(systemName: "eraser")
+                Image(systemName: "lasso")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(pdfController.isLassoActive ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
+                    .background(pdfController.isLassoActive ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
+            }
+            .accessibilityLabel(pdfController.isLassoActive ? "切回画笔" : "套索工具")
+
+            Menu {
+                Button {
+                    pdfController.setEraserMode(.vector)
+                    if !pdfController.isEraserActive { pdfController.toggleEraser() }
+                } label: {
+                    Label("整笔擦", systemImage: pdfController.eraserMode == .vector ? "checkmark" : "eraser")
+                }
+                Button {
+                    pdfController.setEraserMode(.bitmap)
+                    if !pdfController.isEraserActive { pdfController.toggleEraser() }
+                } label: {
+                    Label("局部像素擦", systemImage: pdfController.eraserMode == .bitmap ? "checkmark" : "eraser.line.dashed")
+                }
+            } label: {
+                Image(systemName: pdfController.isEraserActive ? "eraser.fill" : "eraser")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(pdfController.isEraserActive ? .primary : .secondary)
                     .frame(width: 24, height: 24)
                     .background(pdfController.isEraserActive ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
+            } primaryAction: {
+                pdfController.toggleEraser()
             }
-            .accessibilityLabel(pdfController.isEraserActive ? "切回画笔" : "切换橡皮")
+            .accessibilityLabel(pdfController.isEraserActive ? "切回画笔（长按切换擦除模式）" : "切换橡皮（长按切换整笔/局部）")
         }
     }
 
@@ -1445,14 +1366,62 @@ struct MainSplitView: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .studyOSGlassCapsule()
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
-    private var formattedTimer: String {
-        String(format: "%02d:%02d", secondsRemaining / 60, secondsRemaining % 60)
+#if DEBUG
+    private func applyDebugLaunchScenarioIfNeeded() {
+        guard !didApplyDebugScenario else { return }
+        didApplyDebugScenario = true
+        guard let scenario = DebugLaunchScenario.active else { return }
+
+        if DebugLaunchScenario.showTopToolbar {
+            isChromeHidden = false
+        }
+
+        switch scenario {
+        case .openSidebar:
+            withAnimation(.none) {
+                columnVisibility = .all
+            }
+        case .openClassroom:
+            withAnimation(.none) {
+                showSplitStudy = true
+            }
+        case .openSamplePDF:
+            Task { @MainActor in
+                let pdfURL = StudyOSDebugFixtures.ensureSamplePDF()
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: pdfURL.path)[.size] as? Int64) ?? 0
+                let node = DocumentNode(
+                    id: "debug-sample-\(StudyOSDebugFixtures.sampleFileName)",
+                    name: StudyOSDebugFixtures.sampleFileName,
+                    url: pdfURL,
+                    relativePath: StudyOSDebugFixtures.sampleFileName,
+                    logicalKey: StableKeyBuilder.logicalKey(for: StudyOSDebugFixtures.sampleFileName),
+                    kind: .pdf,
+                    subject: .math,
+                    fileSize: fileSize,
+                    modifiedAt: Date(),
+                    pairedTeXURL: nil,
+                    isRecentlyUpdated: false,
+                    children: nil
+                )
+                let sampleDrawing = StudyOSDebugFixtures.makeSampleOverlayDrawing()
+                DrawingStore.shared.saveDrawing(
+                    sampleDrawing,
+                    documentKey: node.logicalKey,
+                    pageIndex: 0,
+                    pdfURL: pdfURL
+                )
+                workspaceStore.openDocument(node, atPage: 0)
+            }
+        }
     }
+#endif
 }
 
 private struct FolderDocumentPicker: UIViewControllerRepresentable {
@@ -1585,7 +1554,8 @@ private struct BookmarkNoteSheet: View {
                         .lineLimit(2...5)
                 }
             }
-            .navigationTitle("编辑书签备注")
+            .studyOSGlassSheetStyle()
+            .navigationTitle("书签备注")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

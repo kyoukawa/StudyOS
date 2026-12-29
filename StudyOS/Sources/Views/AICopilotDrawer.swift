@@ -15,18 +15,17 @@ struct AICopilotDrawer: View {
     @State private var showOptionalAPI: Bool = false
 
     private let quickChips: [(title: String, prompt: String)] = [
-        ("提炼本页思路", "请提炼本页内容的核心解题思路与知识框架，控制在 5 点以内。"),
-        ("排查易错点", "请结合本页内容，列出最容易丢分的 3 个审题/计算/概念易错点及规避方法。"),
-        ("生成2道变式", "请基于本页核心考点生成 2 道高考难度的变式训练题，并附简要解题方向。")
+        ("思路", "请提炼本页内容的核心解题思路与知识框架，控制在 5 点以内。"),
+        ("易错", "请结合本页内容，列出最容易丢分的 3 个审题/计算/概念易错点及规避方法。"),
+        ("变式", "请基于本页核心考点生成 2 道高考难度的变式训练题，并附简要解题方向。")
     ]
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     contextCard
                     geminiSplitViewCard
                     optionalAPISection
@@ -34,21 +33,23 @@ struct AICopilotDrawer: View {
                 .padding(12)
             }
         }
-        .background(Color(.secondarySystemBackground))
+        .background(StudyOSGlassCanvasBackground())
     }
 
     private var headerBar: some View {
         HStack {
-            Label("Gemini 分屏工作台", systemImage: "sparkles")
-                .font(.headline)
+            Label("Gemini", systemImage: "sparkles")
+                .font(.subheadline.weight(.semibold))
             Spacer()
-            Button {
-                onClose()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title3)
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .studyOSGlassCapsule()
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -58,18 +59,15 @@ struct AICopilotDrawer: View {
         let ctx = workspaceStore.activeContext
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "link")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
                 Text(ctx.documentTitle)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
                 Text(ctx.pageLabel)
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .studyOSGlassCapsule(tint: .accentColor)
                     .foregroundStyle(Color.accentColor)
             }
 
@@ -80,94 +78,80 @@ struct AICopilotDrawer: View {
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
-                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
         .padding(12)
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .studyOSGlassCard(cornerRadius: 16)
     }
 
     private var geminiSplitViewCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Gemini 订阅直用（免 API Key）", systemImage: "rectangle.split.2x1.fill")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-            }
-
-            Text("在 iPad 右侧以 Split View 或 Slide Over 打开 Gemini App，点下方按钮一键复制后直接粘贴提问。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Button {
-                onCopyCurrentPageImage()
-            } label: {
-                Label("复制当前页图（含手写批注）", systemImage: "doc.on.doc.fill")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onCopyCurrentPageImage) {
+                Label("复制当前页图", systemImage: "doc.on.doc.fill")
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
 
             HStack(spacing: 8) {
-                Button {
-                    onCopyCurrentPageText()
-                } label: {
-                    Label("复制当前页文字", systemImage: "doc.plaintext")
+                Button(action: onCopyCurrentPageText) {
+                    Label("文字", systemImage: "doc.plaintext")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .studyOSGlassCapsule()
 
-                Button {
-                    onShareCurrentPage()
-                } label: {
-                    Label("打开分享面板", systemImage: "square.and.arrow.up")
+                Button(action: onShareCurrentPage) {
+                    Label("分享", systemImage: "square.and.arrow.up")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .studyOSGlassCapsule()
             }
 
             HStack(spacing: 8) {
-                Button {
-                    onCopyPromptTemplate()
-                } label: {
-                    Label("复制提问模板", systemImage: "text.quote")
+                Button(action: onCopyPromptTemplate) {
+                    Label("模板", systemImage: "text.quote")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .studyOSGlassCapsule()
 
-                Button {
-                    onJumpToBookmarks()
-                } label: {
-                    Label("错题书签 (\(workspaceStore.bookmarks.count))", systemImage: "bookmark.fill")
+                Button(action: onJumpToBookmarks) {
+                    Label("书签 \(workspaceStore.bookmarks.count)", systemImage: "bookmark")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .studyOSGlassCapsule()
             }
         }
         .padding(12)
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .studyOSGlassCard(cornerRadius: 16)
     }
 
     private var optionalAPISection: some View {
         DisclosureGroup(isExpanded: $showOptionalAPI) {
             VStack(alignment: .leading, spacing: 10) {
                 if !aiClient.hasAPIKey {
-                    Text("无需填写也可正常使用上方 Gemini 分屏直用工作流。若想在抽屉内直连 DeepSeek / OpenAI 兼容接口，可前往设置保存密钥（仅存于本机 Keychain）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("前往设置配置 API Key") {
+                    Button("配置 API Key") {
                         onOpenSettings()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .studyOSGlassCapsule()
                 } else {
                     HStack {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -180,9 +164,10 @@ struct AICopilotDrawer: View {
                                             .font(.caption.weight(.medium))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
-                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                            .studyOSGlassCapsule(tint: .accentColor)
                                             .foregroundStyle(Color.accentColor)
                                     }
+                                    .buttonStyle(.plain)
                                     .disabled(aiClient.isStreaming)
                                 }
                             }
@@ -193,7 +178,9 @@ struct AICopilotDrawer: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
 
@@ -208,12 +195,12 @@ struct AICopilotDrawer: View {
                     }
 
                     HStack(alignment: .bottom, spacing: 6) {
-                        TextField("直连追问…", text: $draftInput, axis: .vertical)
+                        TextField("追问…", text: $draftInput, axis: .vertical)
                             .lineLimit(1...4)
                             .textFieldStyle(.plain)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         Button {
                             let text = draftInput
@@ -234,12 +221,12 @@ struct AICopilotDrawer: View {
             }
             .padding(.top, 8)
         } label: {
-            Label("可选：直连 API Key", systemImage: "key")
-                .font(.caption.weight(.semibold))
+            Label("直连 API", systemImage: "key")
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
         }
         .padding(12)
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .studyOSGlassCard(cornerRadius: 16)
     }
 
     private func send(prompt: String) {
@@ -269,10 +256,15 @@ private struct ChatBubbleView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                message.role == .user ? Color.accentColor : Color(.tertiarySystemBackground),
-                in: RoundedRectangle(cornerRadius: 10)
-            )
+            .background {
+                if message.role == .user {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor)
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                }
+            }
             .foregroundStyle(message.role == .user ? .white : .primary)
             if message.role != .user { Spacer(minLength: 16) }
         }

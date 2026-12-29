@@ -65,9 +65,9 @@ final class GoogleDriveAuthService: NSObject, ObservableObject, ASWebAuthenticat
     // Note on Sideloadly: when sideloading with a free Apple ID, Sideloadly may append a
     // Team ID suffix to the Bundle ID. ASWebAuthenticationSession matches the registered
     // CFBundleURLSchemes callback URL scheme directly, so OAuth redirect still works.
-    static let clientID = "YOUR_IOS_OAUTH_CLIENT_ID.apps.googleusercontent.com"
-    static let callbackScheme = "com.googleusercontent.apps.YOUR_IOS_OAUTH_CLIENT_ID"
-    static let redirectURI = "com.googleusercontent.apps.YOUR_IOS_OAUTH_CLIENT_ID:/oauth2redirect/google"
+    static let clientID = "614399012113-vmao7kvoslo438t6sp30r09uq7i6inrt.apps.googleusercontent.com"
+    static let callbackScheme = "com.googleusercontent.apps.614399012113-vmao7kvoslo438t6sp30r09uq7i6inrt"
+    static let redirectURI = "com.googleusercontent.apps.614399012113-vmao7kvoslo438t6sp30r09uq7i6inrt:/oauth2redirect/google"
     static let scopes = [
         "https://www.googleapis.com/auth/drive.readonly",
         "https://www.googleapis.com/auth/drive.file"

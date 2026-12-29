@@ -1,0 +1,209 @@
+#if DEBUG
+import CoreGraphics
+import Foundation
+import PDFKit
+@preconcurrency import PencilKit
+import UIKit
+
+enum DebugLaunchScenario: String {
+    case openSidebar = "--debug-open-sidebar"
+    case openSamplePDF = "--debug-open-sample-pdf"
+    case openClassroom = "--debug-open-classroom"
+
+    static var active: DebugLaunchScenario? {
+        let args = Set(ProcessInfo.processInfo.arguments)
+        for scenario in [openClassroom, openSamplePDF, openSidebar] {
+            if args.contains(scenario.rawValue) {
+                return scenario
+            }
+        }
+        return nil
+    }
+
+    static var showTopToolbar: Bool {
+        ProcessInfo.processInfo.arguments.contains("--debug-show-toolbar")
+    }
+}
+
+enum StudyOSDebugFixtures {
+    static let sampleFileName = "StudyOS_Demo_Handout.pdf"
+
+    static func samplePDFURL() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("DebugSamples", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent(sampleFileName)
+    }
+
+    /// Generates a crisp vector multi-page test PDF with clear black text and a dot-grid writing zone.
+    @discardableResult
+    static func ensureSamplePDF(at url: URL? = nil) -> URL {
+        let targetURL = url ?? samplePDFURL()
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842) // A4 points
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+
+        let data = renderer.pdfData { ctx in
+            // Page 1: Handout with crisp vector black text + dot grid
+            ctx.beginPage()
+            let cg = ctx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(pageRect)
+
+            // Header bar accent
+            cg.setFillColor(UIColor(red: 0.12, green: 0.28, blue: 0.54, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: 36, y: 36, width: 523, height: 4))
+
+            drawText("StudyOS · 极简测试讲义", at: CGPoint(x: 36, y: 50), size: 22, weight: .bold, color: .black)
+            drawText("高三数学专题：导数单调性与极值点偏移 · 第 1 页 / 共 2 页", at: CGPoint(x: 36, y: 80), size: 12, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
+
+            // Subtle divider
+            cg.setStrokeColor(UIColor(white: 0.85, alpha: 1.0).cgColor)
+            cg.setLineWidth(0.75)
+            cg.move(to: CGPoint(x: 36, y: 104))
+            cg.addLine(to: CGPoint(x: 559, y: 104))
+            cg.strokePath()
+
+            // Crisp body text lines (vector fonts)
+            drawText("例题 1：已知函数 f(x) = ln x - ax + 1 (a > 0)。", at: CGPoint(x: 36, y: 120), size: 14, weight: .semibold, color: .black)
+            drawText("(1) 讨论函数 f(x) 的单调区间与极值；", at: CGPoint(x: 48, y: 148), size: 13, weight: .regular, color: .black)
+            drawText("(2) 若 f(x) 有两个不同的零点 x₁, x₂，证明：x₁ · x₂ > e² / a²。", at: CGPoint(x: 48, y: 174), size: 13, weight: .regular, color: .black)
+
+            drawText("关键结论：Highlight Behind Ink 渲染验证区", at: CGPoint(x: 36, y: 214), size: 13, weight: .semibold, color: UIColor(red: 0.12, green: 0.28, blue: 0.54, alpha: 1.0))
+            drawText("求导得 f'(x) = 1/x - a = (1 - ax) / x，驻点 x₀ = 1/a。", at: CGPoint(x: 36, y: 242), size: 13, weight: .regular, color: .black)
+            drawText("当 0 < x < 1/a 时，f'(x) > 0；当 x > 1/a 时，f'(x) < 0。", at: CGPoint(x: 36, y: 268), size: 13, weight: .regular, color: .black)
+            drawText("因此 f(x) 在 (0, 1/a) 单调递增，在 (1/a, +∞) 单调递减。", at: CGPoint(x: 36, y: 294), size: 13, weight: .regular, color: .black)
+
+            // Vector dot-grid handwriting area
+            let gridRect = CGRect(x: 36, y: 340, width: 523, height: 456)
+            cg.setFillColor(UIColor(white: 0.985, alpha: 1.0).cgColor)
+            cg.fill(gridRect)
+            cg.setStrokeColor(UIColor(white: 0.86, alpha: 1.0).cgColor)
+            cg.setLineWidth(0.75)
+            cg.stroke(gridRect)
+
+            drawText("手写演算点阵区（CATiledLayer 矢量笔迹层 · 2x/4x 缩放刀锋清晰）", at: CGPoint(x: 48, y: 350), size: 10, weight: .medium, color: UIColor(white: 0.52, alpha: 1.0))
+
+            cg.setFillColor(UIColor(white: 0.78, alpha: 1.0).cgColor)
+            let spacing: CGFloat = 18
+            var y = gridRect.minY + 36
+            while y < gridRect.maxY - 12 {
+                var x = gridRect.minX + 18
+                while x < gridRect.maxX - 12 {
+                    cg.fillEllipse(in: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8))
+                    x += spacing
+                }
+                y += spacing
+            }
+
+            // Page 2: Zoom reference page
+            ctx.beginPage()
+            let cg2 = ctx.cgContext
+            cg2.setFillColor(UIColor.white.cgColor)
+            cg2.fill(pageRect)
+            drawText("StudyOS · 第 2 页：双层渲染基准", at: CGPoint(x: 36, y: 50), size: 20, weight: .bold, color: .black)
+            drawText("CATiledLayer (512×512) + Live PKCanvasView", at: CGPoint(x: 36, y: 86), size: 13, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
+        }
+
+        try? data.write(to: targetURL, options: .atomic)
+        return targetURL
+    }
+
+    static func makeSampleStroke(
+        points: [CGPoint],
+        color: UIColor,
+        inkType: PKInkingTool.InkType = .pen,
+        width: CGFloat = 2.4,
+        holdEndSeconds: TimeInterval = 0.0
+    ) -> PKStroke {
+        let ink = PKInk(inkType, color: color)
+        let size = CGSize(width: width, height: width)
+        var controlPoints: [PKStrokePoint] = []
+        for (i, pt) in points.enumerated() {
+            controlPoints.append(
+                PKStrokePoint(
+                    location: pt,
+                    timeOffset: TimeInterval(i) * 0.012,
+                    size: size,
+                    opacity: 1.0,
+                    force: 1.0,
+                    azimuth: 0.0,
+                    altitude: .pi * 0.5
+                )
+            )
+        }
+        if holdEndSeconds > 0, let last = points.last {
+            let baseTime = TimeInterval(points.count) * 0.012
+            for step in 1...6 {
+                controlPoints.append(
+                    PKStrokePoint(
+                        location: CGPoint(x: last.x + CGFloat(step % 2) * 0.4, y: last.y),
+                        timeOffset: baseTime + holdEndSeconds * Double(step) / 6.0,
+                        size: size,
+                        opacity: 1.0,
+                        force: 1.0,
+                        azimuth: 0.0,
+                        altitude: .pi * 0.5
+                    )
+                )
+            }
+        }
+        let path = PKStrokePath(controlPoints: controlPoints, creationDate: Date())
+        return PKStroke(ink: ink, path: path)
+    }
+
+    /// Creates a rich demonstration drawing for page 0 of the sample PDF.
+    /// Deliberately appends the yellow highlighter AFTER the black pen stroke to prove Highlight Behind Ink.
+    static func makeSampleOverlayDrawing() -> PKDrawing {
+        var strokes: [PKStroke] = []
+
+        // Crisp black pen note over the conclusion line
+        let blackTextLine: [CGPoint] = (0...24).map { i in
+            let t = CGFloat(i) / 24.0
+            return CGPoint(x: 42 + t * 280, y: 250 + sin(t * .pi * 6) * 2.5)
+        }
+        strokes.append(makeSampleStroke(points: blackTextLine, color: .black, inkType: .pen, width: 2.6))
+
+        // Red underline under x₀ = 1/a
+        let redLine = [CGPoint(x: 280, y: 262), CGPoint(x: 342, y: 262)]
+        strokes.append(makeSampleStroke(points: redLine, color: .systemRed, inkType: .pen, width: 2.4))
+
+        // Blue snapped rectangle in dot-grid area
+        let rectPts: [CGPoint] = [
+            CGPoint(x: 68, y: 400),
+            CGPoint(x: 220, y: 400),
+            CGPoint(x: 220, y: 490),
+            CGPoint(x: 68, y: 490),
+            CGPoint(x: 68, y: 400)
+        ]
+        strokes.append(makeSampleStroke(points: rectPts, color: .systemBlue, inkType: .pen, width: 2.5))
+
+        // Yellow highlighter stroke appended LAST -> still rendered BELOW black/red/blue ink!
+        let highlightPts = [CGPoint(x: 38, y: 248), CGPoint(x: 350, y: 248)]
+        strokes.append(makeSampleStroke(points: highlightPts, color: UIColor.systemYellow.withAlphaComponent(0.55), inkType: .marker, width: 18))
+
+        // Black diagonal arrow in dot-grid area
+        let shaft = [CGPoint(x: 260, y: 470), CGPoint(x: 390, y: 420)]
+        strokes.append(makeSampleStroke(points: shaft, color: .black, inkType: .pen, width: 2.5))
+        let head = [CGPoint(x: 374, y: 416), CGPoint(x: 390, y: 420), CGPoint(x: 380, y: 433)]
+        strokes.append(makeSampleStroke(points: head, color: .black, inkType: .pen, width: 2.5))
+
+        return PKDrawing(strokes: strokes)
+    }
+
+    private static func drawText(
+        _ text: String,
+        at point: CGPoint,
+        size: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor
+    ) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: size, weight: weight),
+            .foregroundColor: color
+        ]
+        (text as NSString).draw(at: point, withAttributes: attrs)
+    }
+}
+#endif

@@ -1,51 +1,26 @@
-# macOS / Windows
+# Xcode / XcodeGen generated
+*.xcodeproj
+build/
+DerivedData/
+Payload/
+*.ipa
+*.xcarchive
+
+# Secrets & signing material (never commit!)
+*.p12
+*.p8
+*.mobileprovision
+*.cer
+.env
+.env.*
+
+# macOS / Windows junk
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Xcode / iOS
-*.xcodeproj/
-*.xcworkspace/
-xcuserdata/
-DerivedData/
-build/
-dist/
-*.ipa
-*.dSYM.zip
-*.dSYM
-
-# Android / Gradle
-android/.gradle/
-android/.kotlin/
-android/.idea/
-android/build/
-android/app/build/
-android/local.properties
-*.apk
-*.aab
-*.iml
-
-# Signing & Secrets
-*.jks
-*.keystore
-*.p12
-*.mobileprovision
-*.pem
-.env
-.env.*
-secrets.*
-credentials.json
-client_secret*.json
-
-# Python
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.venv/
-venv/
-
-# Temporary / Local patches
-_patch_*.py
+# Backups & Python cache
+.bak/
 *.bak
-*.tmp
-*.log
+__pycache__/
+*.pyc

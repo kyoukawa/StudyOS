@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import PDFKit
-import PencilKit
+@preconcurrency import PencilKit
 import UIKit
 
 struct ScratchPageMeta: Codable, Identifiable, Hashable {
@@ -1295,7 +1295,7 @@ final class DrawingStore {
         return result
     }
 
-    private static func coordinatedAtomicWrite(data: Data, to destination: URL) {
+    private nonisolated static func coordinatedAtomicWrite(data: Data, to destination: URL) {
         let fm = FileManager.default
         let dir = destination.deletingLastPathComponent()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -24,7 +24,7 @@ import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
-DEFAULT_ROOT = r"G:\我的云端硬盘\StudyOS_Library"
+DEFAULT_ROOT = os.path.expanduser("~/StudyOS_Library")
 DEFAULT_ANNOTATED_SUBDIR = "00_StudyOS笔迹回传"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765

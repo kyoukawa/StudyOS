@@ -101,6 +101,7 @@ enum StudySyncBackend: String, CaseIterable, Identifiable {
 }
 
 private enum GoogleDriveSyncError: LocalizedError {
+    case rootFolderNotSelected
     case rootFolderNotFound(String)
     case documentsDirectoryUnavailable
     case invalidURL
@@ -116,6 +117,8 @@ private enum GoogleDriveSyncError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .rootFolderNotSelected:
+            return "请先在「设置 → 资料库根目录」中选择一个 Google Drive 文件夹。"
         case .rootFolderNotFound(let name):
             return "未在 Google Drive 中找到「\(name)」文件夹，请确认该文件夹存在且当前账号有访问权限。"
         case .documentsDirectoryUnavailable:
@@ -181,9 +184,14 @@ private struct RemoteSyncItem {
     let metadata: DriveFileMetadata
 }
 
+struct DriveFolderOption: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
 @MainActor
 final class GoogleDriveSyncService: ObservableObject {
-    static let rootFolderName = "StudyOS_Library"
+    static let suggestedRootFolderName = "StudyOS_Library"
     static let uploadFolderName = "00_StudyOS笔迹回传"
     static let excludedFolderNames: Set<String> = Set(
         ["99_待清理旧版", "GoodNotes", "00_StudyOS笔迹回传", "tex源码"]
@@ -194,6 +202,7 @@ final class GoogleDriveSyncService: ObservableObject {
     private static let syncCacheDefaultsKey = "studyos.gdriveFileSyncCache"
     private static let lastSyncDefaultsKey = "studyos.gdriveLastSyncAt"
     private static let rootFolderIDDefaultsKey = "studyos.gdriveRootFolderID"
+    private static let rootFolderNameDefaultsKey = "studyos.gdriveRootFolderName"
     private static let folderMimeType = "application/vnd.google-apps.folder"
     private static let maxRecursionDepth = 6
     private static let maxConcurrentDownloads = 6
@@ -218,6 +227,12 @@ final class GoogleDriveSyncService: ObservableObject {
     @Published var errorMessage: String?
     @Published var lastSyncAt: Date?
     @Published var lastSyncDurationSeconds: TimeInterval?
+    @Published private(set) var selectedRootFolderID: String = ""
+    @Published private(set) var selectedRootFolderName: String = ""
+
+    var hasSelectedRootFolder: Bool {
+        !selectedRootFolderID.isEmpty
+    }
     var includeFlattenedPreviewPDF: Bool = true
     private var activeAccessToken: String = ""
 
@@ -226,6 +241,63 @@ final class GoogleDriveSyncService: ObservableObject {
         if ts > 0 {
             lastSyncAt = Date(timeIntervalSince1970: ts)
         }
+        selectedRootFolderID = UserDefaults.standard.string(forKey: Self.rootFolderIDDefaultsKey) ?? ""
+        selectedRootFolderName = UserDefaults.standard.string(forKey: Self.rootFolderNameDefaultsKey) ?? ""
+    }
+
+    func setRootFolder(id: String, name: String) {
+        let changed = id != selectedRootFolderID
+        selectedRootFolderID = id
+        selectedRootFolderName = name
+        UserDefaults.standard.set(id, forKey: Self.rootFolderIDDefaultsKey)
+        UserDefaults.standard.set(name, forKey: Self.rootFolderNameDefaultsKey)
+        if changed {
+            UserDefaults.standard.removeObject(forKey: Self.syncCacheDefaultsKey)
+            errorMessage = nil
+        }
+    }
+
+    func clearRootFolderAndCache() {
+        selectedRootFolderID = ""
+        selectedRootFolderName = ""
+        UserDefaults.standard.removeObject(forKey: Self.rootFolderIDDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.rootFolderNameDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.syncCacheDefaultsKey)
+        errorMessage = nil
+        statusMessage = nil
+    }
+
+    func listFolders(parentID: String, authService: GoogleDriveAuthService) async throws -> [DriveFolderOption] {
+        activeAccessToken = try await authService.validAccessToken()
+        defer { activeAccessToken = "" }
+        let escapedParent = escapeDriveQueryValue(parentID)
+        let query = [
+            "mimeType = '\(Self.folderMimeType)'",
+            "'\(escapedParent)' in parents",
+            "trashed = false"
+        ].joined(separator: " and ")
+        let files = try await listFiles(
+            query: query,
+            pageSize: 100,
+            authService: authService,
+            session: Self.sharedSession
+        )
+        return files
+            .map { DriveFolderOption(id: $0.id, name: $0.name) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func createSubfolder(named name: String, parentID: String, authService: GoogleDriveAuthService) async throws -> DriveFolderOption {
+        activeAccessToken = try await authService.validAccessToken()
+        defer { activeAccessToken = "" }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = try await createFolder(
+            named: trimmed.isEmpty ? Self.suggestedRootFolderName : trimmed,
+            parentID: parentID == "root" ? nil : parentID,
+            authService: authService,
+            session: Self.sharedSession
+        )
+        return DriveFolderOption(id: folder.id, name: folder.name)
     }
 
     func sync(authService: GoogleDriveAuthService, workspaceStore: WorkspaceStore, isManual: Bool = false) async {
@@ -246,48 +318,21 @@ final class GoogleDriveSyncService: ObservableObject {
         do {
             activeAccessToken = try await authService.validAccessToken()
 
-            // Step 1: Resolve root folder "StudyOS_Library" using cached ID when available
-            let rootFolderID: String
-            if let cachedRootID = UserDefaults.standard.string(forKey: Self.rootFolderIDDefaultsKey),
-               !cachedRootID.isEmpty {
-                rootFolderID = cachedRootID
-            } else {
-                statusMessage = "正在查找「\(Self.rootFolderName)」…"
-                guard let rootFolder = try await findFolder(
-                    named: Self.rootFolderName,
-                    parentID: nil,
-                    authService: authService,
-                    session: session
-                ) else {
-                    throw GoogleDriveSyncError.rootFolderNotFound(Self.rootFolderName)
-                }
-                rootFolderID = rootFolder.id
-                UserDefaults.standard.set(rootFolderID, forKey: Self.rootFolderIDDefaultsKey)
+            // Step 1: Require user-selected Google Drive root folder (no hardcoded personal folder)
+            let rootFolderID = selectedRootFolderID.isEmpty
+                ? (UserDefaults.standard.string(forKey: Self.rootFolderIDDefaultsKey) ?? "")
+                : selectedRootFolderID
+            guard !rootFolderID.isEmpty else {
+                throw GoogleDriveSyncError.rootFolderNotSelected
             }
 
             // Step 2: Single flat batch query + in-memory tree traversal (eliminates N serial folder requests)
             statusMessage = "正在快速扫描 Google Drive 资料目录…"
-            var remoteItems = try await collectRemoteFilesFlat(
+            let remoteItems = try await collectRemoteFilesFlat(
                 rootFolderID: rootFolderID,
                 authService: authService,
                 session: session
             )
-            // If cached rootFolderID yielded zero items, re-verify root folder once in case it was replaced/renamed
-            if remoteItems.isEmpty,
-               let refreshedRoot = try await findFolder(
-                   named: Self.rootFolderName,
-                   parentID: nil,
-                   authService: authService,
-                   session: session
-               ),
-               refreshedRoot.id != rootFolderID {
-                UserDefaults.standard.set(refreshedRoot.id, forKey: Self.rootFolderIDDefaultsKey)
-                remoteItems = try await collectRemoteFilesFlat(
-                    rootFolderID: refreshedRoot.id,
-                    authService: authService,
-                    session: session
-                )
-            }
 
             // Step 3: Resolve local sync root and perform incremental pull
             guard let syncRoot = workspaceStore.mountedFolderURL
@@ -723,16 +768,14 @@ final class GoogleDriveSyncService: ObservableObject {
 
         do {
             activeAccessToken = try await authService.validAccessToken()
-            guard let rootFolder = try await findFolder(
-                named: Self.rootFolderName,
-                parentID: nil,
-                authService: authService,
-                session: session
-            ) else {
-                throw GoogleDriveSyncError.rootFolderNotFound(Self.rootFolderName)
+            let rootFolderID = selectedRootFolderID.isEmpty
+                ? (UserDefaults.standard.string(forKey: Self.rootFolderIDDefaultsKey) ?? "")
+                : selectedRootFolderID
+            guard !rootFolderID.isEmpty else {
+                throw GoogleDriveSyncError.rootFolderNotSelected
             }
             let resolved = try await ensureUploadFolder(
-                underRootID: rootFolder.id,
+                underRootID: rootFolderID,
                 authService: authService,
                 session: session
             )
@@ -776,6 +819,70 @@ final class GoogleDriveSyncService: ObservableObject {
             print("[GoogleDriveSync] Single-doc ink upload failed for \(normalizedDocBaseName): \(error.localizedDescription)")
             return .failed
         }
+    }
+
+    /// Hot-updates declarative `.studyui.json` classroom cards from Google Drive into local cache.
+    /// Validates JSON decoding as `StudyUINode` before atomically replacing cached copies.
+    func refreshStudyUICards(authService: GoogleDriveAuthService) async throws -> Int {
+        guard authService.isSignedIn else { return 0 }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        activeAccessToken = try await authService.validAccessToken()
+        let query = "name contains '.studyui.json' and trashed = false"
+        let files = try await listFiles(
+            query: query,
+            pageSize: 100,
+            authService: authService,
+            session: session
+        )
+
+        let cacheDir = StudyUICardStore.cacheDirectoryURL
+        let defaultsKey = "studyos.studyuiCardModifiedTimes"
+        var knownModified = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+        var updatedCount = 0
+
+        for file in files where file.trashed != true {
+            let safeName = file.name.precomposedStringWithCanonicalMapping
+            guard safeName.lowercased().hasSuffix(".studyui.json") else { continue }
+            let targetURL = cacheDir.appendingPathComponent(safeName)
+            let remoteModified = file.modifiedTime ?? ""
+
+            if !remoteModified.isEmpty,
+               knownModified[file.id] == remoteModified,
+               FileManager.default.fileExists(atPath: targetURL.path) {
+                continue
+            }
+
+            let data = try await downloadFile(
+                fileID: file.id,
+                context: safeName,
+                authService: authService,
+                session: session
+            )
+            // Validate before replacing so a broken JSON never overwrites a working card.
+            guard StudyUIParser.validate(data: data) != nil else {
+                print("[GoogleDriveSync] Skipped invalid StudyUI JSON: \(safeName)")
+                continue
+            }
+            let tmpURL = cacheDir.appendingPathComponent(".tmp_\(UUID().uuidString)_\(safeName)")
+            try data.write(to: tmpURL, options: .atomic)
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: targetURL)
+            }
+            if !remoteModified.isEmpty {
+                knownModified[file.id] = remoteModified
+            }
+            updatedCount += 1
+        }
+
+        UserDefaults.standard.set(knownModified, forKey: defaultsKey)
+        return updatedCount
     }
 
     func drainOfflineQueue(authService: GoogleDriveAuthService, workspaceStore: WorkspaceStore) async {
@@ -957,7 +1064,7 @@ final class GoogleDriveSyncService: ObservableObject {
                             )
                             return (entry.name, entry.hash, entry.data.count, nil)
                         } catch GoogleDriveSyncError.conflict {
-                            let fallbackName = makeConflictName(for: entry.name)
+                            let fallbackName = await makeConflictName(for: entry.name)
                             do {
                                 try await self.upsertFileWithRetry(
                                     name: fallbackName,
