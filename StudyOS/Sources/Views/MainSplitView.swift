@@ -21,7 +21,8 @@ struct MainSplitView: View {
     @StateObject private var pdfController = PDFReaderController()
     @StateObject private var htmlSnapshotController = HTMLSnapshotController()
 
-    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    @State private var isSidebarPresented: Bool = false
+    @State private var companionSplitRatio: CGFloat = 0.56
     @State private var pencilOnly: Bool
     @State private var twoColumnDraft: Bool = false
     @State private var showToolPicker: Bool = true
@@ -55,19 +56,7 @@ struct MainSplitView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarContent
-                .navigationTitle("StudyOS")
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                        }
-                    }
-                }
-        } detail: {
+        ZStack(alignment: .leading) {
             NavigationStack {
                 ZStack(alignment: .bottom) {
                     detailReader
@@ -163,7 +152,9 @@ struct MainSplitView: View {
                                 HStack(spacing: 4) {
                                     Button {
                                         withAnimation(.easeInOut(duration: 0.2)) {
-                                            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+                                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                                isSidebarPresented.toggle()
+                                            }
                                         }
                                     } label: {
                                         Image(systemName: "sidebar.left")
@@ -189,8 +180,8 @@ struct MainSplitView: View {
                                         .accessibilityLabel("打开目录")
 
                                         Button {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                showSplitStudy = true
+                                            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                                showSplitStudy.toggle()
                                             }
                                         } label: {
                                             Image(systemName: "book.pages")
@@ -283,8 +274,8 @@ struct MainSplitView: View {
                                 .help("切换单页 / 双栏草稿")
 
                                 Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showSplitStudy = true
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                        showSplitStudy.toggle()
                                     }
                                 } label: {
                                     Image(systemName: "book.pages")
@@ -321,6 +312,54 @@ struct MainSplitView: View {
                 }
             }
             .statusBarHidden(isChromeHidden)
+
+            // Floating Liquid Glass Sidebar Overlay (never resizes or reflows the PDF canvas)
+            if isSidebarPresented {
+                Color.black.opacity(0.14)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                            isSidebarPresented = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(40)
+
+                NavigationStack {
+                    sidebarContent
+                        .navigationTitle("StudyOS")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                                        isSidebarPresented = false
+                                    }
+                                } label: {
+                                    Image(systemName: "sidebar.left")
+                                        .frame(minWidth: 36, minHeight: 36)
+                                }
+                                .accessibilityLabel("收起侧边栏")
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button {
+                                    showSettings = true
+                                } label: {
+                                    Image(systemName: "gearshape")
+                                        .frame(minWidth: 36, minHeight: 36)
+                                }
+                                .accessibilityLabel("设置")
+                            }
+                        }
+                }
+                .frame(width: 320)
+                .clipShape(RoundedRectangle(cornerRadius: StudyOSGlassMetrics.panelRadius, style: .continuous))
+                .studyOSGlassCard(cornerRadius: StudyOSGlassMetrics.panelRadius, prominent: true)
+                .padding(.leading, 12)
+                .padding(.vertical, 12)
+                .transition(.move(edge: .leading).combined(with: .opacity))
+                .zIndex(41)
+            }
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
@@ -344,15 +383,6 @@ struct MainSplitView: View {
                     showOutlineSheet = false
                 }
             )
-        }
-        .fullScreenCover(isPresented: $showSplitStudy) {
-            StudyUIClassroomView(
-                pencilOnly: $pencilOnly,
-                mountedRootURL: workspaceStore.mountedFolderURL,
-                onExit: { showSplitStudy = false }
-            )
-            .environmentObject(googleDriveAuth)
-            .environmentObject(googleDriveSync)
         }
         .sheet(isPresented: $showThumbnailGridSheet) {
             PDFThumbnailGridSheet(
@@ -487,7 +517,7 @@ struct MainSplitView: View {
         .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
             showPairedTeXSource = false
             loadPairedTeXIfNeeded()
-            columnVisibility = .detailOnly
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) { isSidebarPresented = false }
         }
     }
 
@@ -955,20 +985,64 @@ struct MainSplitView: View {
             } else {
                 switch doc.kind {
                 case .pdf:
-                    PDFAnnotatorView(
-                        documentNode: doc,
-                        controller: pdfController,
-                        pencilOnly: $pencilOnly,
-                        twoColumnDraft: $twoColumnDraft,
-                        showToolPicker: $showToolPicker,
-                        onPDFUpdated: { realignedCount in
-                            if realignedCount > 0 {
-                                showToast("已更新至新版 PDF · 批注已自动对齐")
-                            } else {
-                                showToast("已加载新版 PDF")
+                    GeometryReader { geo in
+                        let canSplit = geo.size.width >= 680
+                        let showInlineCompanion = showSplitStudy && canSplit
+                        HStack(spacing: 0) {
+                            PDFAnnotatorView(
+                                documentNode: doc,
+                                controller: pdfController,
+                                pencilOnly: $pencilOnly,
+                                twoColumnDraft: $twoColumnDraft,
+                                showToolPicker: $showToolPicker,
+                                onPDFUpdated: { realignedCount in
+                                    if realignedCount > 0 {
+                                        showToast("已更新至新版 PDF · 批注已自动对齐")
+                                    } else {
+                                        showToast("已加载新版 PDF")
+                                    }
+                                }
+                            )
+                            .frame(
+                                width: showInlineCompanion ? geo.size.width * companionSplitRatio : nil,
+                                maxWidth: showInlineCompanion ? nil : .infinity,
+                                maxHeight: .infinity
+                            )
+
+                            if showInlineCompanion {
+                                // Minimal draggable hairline divider
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.09))
+                                    .frame(width: 1)
+                                    .frame(maxHeight: .infinity)
+                                    .padding(.horizontal, 5)
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 2)
+                                            .onChanged { value in
+                                                let proposed = (geo.size.width * companionSplitRatio + value.translation.width) / max(1, geo.size.width)
+                                                companionSplitRatio = min(0.74, max(0.38, proposed))
+                                            }
+                                    )
+
+                                StudyUIInlineCompanionView(
+                                    documentNode: doc,
+                                    pageIndex: workspaceStore.activeContext.pageIndex,
+                                    pencilOnly: pencilOnly,
+                                    showToolPicker: showToolPicker,
+                                    sharedToolPicker: pdfController.sharedToolPicker,
+                                    mountedRootURL: workspaceStore.mountedFolderURL,
+                                    onClose: {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                                            showSplitStudy = false
+                                        }
+                                    }
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                             }
                         }
-                    )
+                    }
                 case .html:
                     HTMLReaderView(fileURL: doc.url, snapshotController: htmlSnapshotController) { extractedText in
                         workspaceStore.updateContext(pageIndex: 0, totalPages: 1, pageTextSnippet: extractedText)
@@ -1386,7 +1460,7 @@ struct MainSplitView: View {
         switch scenario {
         case .openSidebar:
             withAnimation(.none) {
-                columnVisibility = .all
+                isSidebarPresented = true
             }
         case .openClassroom:
             withAnimation(.none) {

@@ -3,6 +3,18 @@ import Foundation
 import SwiftUI
 import UIKit
 
+private struct StudyUISharedToolPickerKey: EnvironmentKey {
+    static let defaultValue: PKToolPicker? = nil
+}
+
+extension EnvironmentValues {
+    var studyUISharedToolPicker: PKToolPicker? {
+        get { self[StudyUISharedToolPickerKey.self] }
+        set { self[StudyUISharedToolPickerKey.self] = newValue }
+    }
+}
+
+
 // MARK: - Declarative Generative UI Protocol (StudyUI v1)
 
 enum StudyUITextStyle: String, Codable, Sendable {
@@ -685,6 +697,31 @@ final class StudyUICardStore: ObservableObject {
         }
     }
 
+    /// Strictly matches a `.studyui.json` descriptor to the active PDF document.
+    /// Returns `nil` when no companion card exists for this document (never falls back to demo cards).
+    func matchingDescriptor(for documentNode: DocumentNode) -> StudyUICardDescriptor? {
+        let baseName = documentNode.url.deletingPathExtension().lastPathComponent
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseName.isEmpty else { return nil }
+        return cards.first { descriptor in
+            let cardStem = descriptor.url.lastPathComponent
+                .replacingOccurrences(of: ".studyui.json", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: ".json", with: "", options: .caseInsensitive)
+                .precomposedStringWithCanonicalMapping
+                .lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cardID = descriptor.id.precomposedStringWithCanonicalMapping.lowercased()
+            let cardTitle = descriptor.title.precomposedStringWithCanonicalMapping.lowercased()
+            return cardStem == baseName
+                || cardID == baseName
+                || cardTitle == baseName
+                || cardStem.hasPrefix(baseName + "_")
+                || cardStem.hasPrefix(baseName + "-")
+        }
+    }
+
     func loadNode(for descriptor: StudyUICardDescriptor) -> StudyUINode {
         guard let data = try? Data(contentsOf: descriptor.url) else {
             return StudyUIParser.parse(json: "{\"id\":\"err\",\"type\":\"text\",\"text\":\"无法读取卡片文件\"}")
@@ -759,6 +796,7 @@ private struct StudyUINoteCanvasView: View {
     let pencilOnly: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.studyUISharedToolPicker) private var sharedToolPicker
     @State private var canvasRef: PKCanvasView?
     @State private var hasDrawing: Bool = false
 
@@ -825,6 +863,7 @@ private struct StudyUINoteCanvasView: View {
                 StudyUIPencilCanvasRepresentable(
                     storageKey: storageKey,
                     pencilOnly: pencilOnly,
+                    sharedToolPicker: sharedToolPicker,
                     onCanvasReady: { canvas in canvasRef = canvas },
                     onDrawingChanged: { nonEmpty in
                         if hasDrawing != nonEmpty { hasDrawing = nonEmpty }
@@ -873,11 +912,12 @@ private struct StudyUILightDotGrid: View {
 private struct StudyUIPencilCanvasRepresentable: UIViewRepresentable {
     let storageKey: String
     let pencilOnly: Bool
+    let sharedToolPicker: PKToolPicker?
     let onCanvasReady: (PKCanvasView) -> Void
     let onDrawingChanged: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(storageKey: storageKey, onDrawingChanged: onDrawingChanged)
+        Coordinator(storageKey: storageKey, sharedToolPicker: sharedToolPicker, onDrawingChanged: onDrawingChanged)
     }
 
     func makeUIView(context: Context) -> PKCanvasView {
@@ -889,7 +929,11 @@ private struct StudyUIPencilCanvasRepresentable: UIViewRepresentable {
         canvas.bouncesZoom = false
         canvas.delaysContentTouches = false
         canvas.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
-        canvas.tool = PKInkingTool(.pen, color: .label, width: 2.0)
+        canvas.tool = sharedToolPicker?.selectedTool ?? PKInkingTool(.pen, color: .label, width: 2.0)
+        if let picker = sharedToolPicker {
+            picker.addObserver(canvas)
+            picker.setVisible(true, forFirstResponder: canvas)
+        }
         canvas.delegate = context.coordinator
 
         let scale = min(3.0, max(2.0, UIScreen.main.scale))
@@ -926,19 +970,35 @@ private struct StudyUIPencilCanvasRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ canvas: PKCanvasView, coordinator: Coordinator) {
         coordinator.flushPendingSave(canvas: canvas)
+        if let picker = coordinator.sharedToolPicker {
+            picker.setVisible(false, forFirstResponder: canvas)
+            picker.removeObserver(canvas)
+        }
     }
 
     final class Coordinator: NSObject, PKCanvasViewDelegate {
         var storageKey: String
+        weak var sharedToolPicker: PKToolPicker?
         var isLoading: Bool = false
         let onDrawingChanged: (Bool) -> Void
         private var pendingSave: DispatchWorkItem?
-        private var hasPendingSave: Bool = false
 
-        init(storageKey: String, onDrawingChanged: @escaping (Bool) -> Void) {
+        init(storageKey: String, sharedToolPicker: PKToolPicker?, onDrawingChanged: @escaping (Bool) -> Void) {
             self.storageKey = storageKey
+            self.sharedToolPicker = sharedToolPicker
             self.onDrawingChanged = onDrawingChanged
         }
+
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            if let picker = sharedToolPicker {
+                picker.setVisible(true, forFirstResponder: canvasView)
+                if !canvasView.isFirstResponder && canvasView.window != nil {
+                    canvasView.becomeFirstResponder()
+                }
+            }
+        }
+        private var hasPendingSave: Bool = false
+
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isLoading else { return }
@@ -2377,6 +2437,178 @@ struct StudyUIClassroomView: View {
             rootNode = loaded
             pageState = StudyUIPageStateStore(docID: active.id, defaults: loaded.state ?? [:])
         }
+        showToast(msg)
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.snappy(duration: 0.2)) { toastText = text }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if toastText == text {
+                withAnimation(.easeOut(duration: 0.2)) { toastText = nil }
+            }
+        }
+    }
+}
+
+
+// MARK: - Seamless Inline Generative UI Companion (Unified Reader Entry Point)
+
+struct StudyUIInlineCompanionView: View {
+    let documentNode: DocumentNode
+    let pageIndex: Int
+    let pencilOnly: Bool
+    let showToolPicker: Bool
+    let sharedToolPicker: PKToolPicker
+    let mountedRootURL: URL?
+    let onClose: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
+    @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    @StateObject private var cardStore = StudyUICardStore.shared
+
+    @State private var matchedDescriptor: StudyUICardDescriptor?
+    @State private var rootNode: StudyUINode?
+    @State private var pageState: StudyUIPageStateStore?
+    @State private var activeAnchor: String?
+    @State private var toastText: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Minimal hairline header matching reader chrome
+            HStack(spacing: 8) {
+                Image(systemName: matchedDescriptor != nil ? "sparkles" : "square.and.pencil")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text(matchedDescriptor?.title ?? "第 \(pageIndex + 1) 页 · 伴学笔记")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    Task { await performHotRefresh() }
+                } label: {
+                    if cardStore.isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 34, height: 34)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                            .frame(width: 34, height: 34)
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("刷新伴学卡片")
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起伴学栏")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            Divider()
+                .opacity(0.6)
+
+            // Body: matched document-scoped .studyui.json OR clean page-scoped dot-grid PencilKit notes
+            Group {
+                if let rootNode, let descriptor = matchedDescriptor {
+                    ScrollView {
+                        DynamicNodeView(
+                            node: rootNode,
+                            activeAnchor: $activeAnchor,
+                            docID: "\(descriptor.id)__p\(pageIndex)",
+                            pencilOnly: pencilOnly,
+                            expandAllTrigger: nil,
+                            pageState: pageState,
+                            onActionToast: { showToast($0) }
+                        )
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                    }
+                    .environment(\.studyUISharedToolPicker, showToolPicker ? sharedToolPicker : nil)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("当前页暂无配套 .studyui.json 交互卡片，可直接在此记录本页笔记，或点击右上角刷新同步。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+
+                        StudyUINoteCanvasView(
+                            docID: documentNode.logicalKey,
+                            nodeID: "page_\(pageIndex)",
+                            title: "第 \(pageIndex + 1) 页随手笔记",
+                            placeholder: "用 Apple Pencil 在此处书写推理或批注…",
+                            height: 460,
+                            pencilOnly: pencilOnly
+                        )
+                        .environment(\.studyUISharedToolPicker, showToolPicker ? sharedToolPicker : nil)
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(18)
+                }
+            }
+        }
+        .background(
+            colorScheme == .dark
+                ? Color(.secondarySystemBackground)
+                : Color(uiColor: UIColor(white: 0.985, alpha: 1.0))
+        )
+        .overlay(alignment: .bottom) {
+            if let toastText {
+                Text(toastText)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .studyOSGlassCapsule(prominent: true)
+                    .padding(.bottom, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onAppear {
+            reloadMatch()
+        }
+        .onChange(of: documentNode.logicalKey) { _, _ in
+            reloadMatch()
+        }
+        .onChange(of: pageIndex) { _, _ in
+            activeAnchor = nil
+        }
+    }
+
+    private func reloadMatch() {
+        cardStore.reload(mountedRootURL: mountedRootURL)
+        if let found = cardStore.matchingDescriptor(for: documentNode) {
+            matchedDescriptor = found
+            let loaded = cardStore.loadNode(for: found)
+            rootNode = loaded
+            pageState = StudyUIPageStateStore(docID: found.id, defaults: loaded.state ?? [:])
+        } else {
+            matchedDescriptor = nil
+            rootNode = nil
+            pageState = nil
+        }
+    }
+
+    private func performHotRefresh() async {
+        let msg = await cardStore.hotRefresh(
+            authService: googleDriveAuth,
+            syncService: googleDriveSync,
+            mountedRootURL: mountedRootURL
+        )
+        reloadMatch()
         showToast(msg)
     }
 

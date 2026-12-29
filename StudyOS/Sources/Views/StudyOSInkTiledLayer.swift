@@ -132,6 +132,7 @@ final class StudyOSPageOverlayView: UIView {
 
     private(set) var committedDrawing: PKDrawing = PKDrawing()
     private(set) var isErasingSession: Bool = false
+    private(set) var isInteractiveEditMode: Bool = false
     private(set) var isMutatingCanvasProgrammatically: Bool = false
 
     private var undoStack: [PKDrawing] = []
@@ -175,7 +176,7 @@ final class StudyOSPageOverlayView: UIView {
         liveCanvas.minimumZoomScale = 1.0
         liveCanvas.maximumZoomScale = 1.0
         liveCanvas.delaysContentTouches = false
-        liveCanvas.canCancelContentTouches = false
+        liveCanvas.canCancelContentTouches = true
         liveCanvas.isMultipleTouchEnabled = true
         liveCanvas.panGestureRecognizer.isEnabled = false
         liveCanvas.pinchGestureRecognizer?.isEnabled = false
@@ -205,13 +206,31 @@ final class StudyOSPageOverlayView: UIView {
     }
 
     func loadCommittedDrawing(_ drawing: PKDrawing) {
-        isErasingSession = false
         undoStack.removeAll()
         redoStack.removeAll()
         committedDrawing = drawing
-        tiledView.isHidden = false
         tiledView.updateDrawing(drawing, invalidateRect: nil)
-        setLiveCanvasDrawing(PKDrawing())
+        if isInteractiveEditMode {
+            isErasingSession = true
+            tiledView.isHidden = true
+            setLiveCanvasDrawing(drawing)
+        } else {
+            isErasingSession = false
+            tiledView.isHidden = false
+            setLiveCanvasDrawing(PKDrawing())
+        }
+    }
+
+    /// Eagerly syncs committed strokes into `liveCanvas` while Eraser or Lasso is active
+    /// so PencilKit hit-testing works on the very first touch across consecutive strokes.
+    func setInteractiveEditMode(_ enabled: Bool) {
+        guard isInteractiveEditMode != enabled else { return }
+        isInteractiveEditMode = enabled
+        if enabled {
+            beginErasingSession()
+        } else {
+            _ = finalizeErasingSession()
+        }
     }
 
     func beginErasingSession() {
@@ -231,20 +250,40 @@ final class StudyOSPageOverlayView: UIView {
     /// Commits any pending live strokes (or eraser session edits) into `committedDrawing`
     /// and returns the dirty bounding rect that needs tile invalidation, or `nil` if nothing changed.
     @discardableResult
+    func finalizeErasingSession() -> CGRect? {
+        guard isErasingSession else { return nil }
+        let updated = liveCanvas.drawing
+        let dirtyRect = committedDrawing.bounds.union(updated.bounds)
+        let didChange = updated.strokes.count != committedDrawing.strokes.count || updated.bounds != committedDrawing.bounds
+        if didChange {
+            pushUndoSnapshot(committedDrawing)
+            committedDrawing = updated
+        }
+        isErasingSession = false
+        tiledView.isHidden = false
+        tiledView.updateDrawing(committedDrawing, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
+        setLiveCanvasDrawing(PKDrawing())
+        return didChange ? dirtyRect : nil
+    }
+
+    @discardableResult
     func commitPendingEdits() -> CGRect? {
         if isErasingSession {
-            let updated = liveCanvas.drawing
-            let dirtyRect = committedDrawing.bounds.union(updated.bounds)
-            let didChange = updated.strokes.count != committedDrawing.strokes.count || updated.bounds != committedDrawing.bounds
-            if didChange {
-                pushUndoSnapshot(committedDrawing)
-                committedDrawing = updated
+            // While Eraser/Lasso remains selected, snapshot edits into committedDrawing
+            // WITHOUT clearing liveCanvas so consecutive erase/lasso drags keep working.
+            if isInteractiveEditMode {
+                let updated = liveCanvas.drawing
+                let dirtyRect = committedDrawing.bounds.union(updated.bounds)
+                let didChange = updated.strokes.count != committedDrawing.strokes.count || updated.bounds != committedDrawing.bounds
+                if didChange {
+                    pushUndoSnapshot(committedDrawing)
+                    committedDrawing = updated
+                    tiledView.updateDrawing(committedDrawing, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
+                    return dirtyRect
+                }
+                return nil
             }
-            isErasingSession = false
-            tiledView.isHidden = false
-            tiledView.updateDrawing(committedDrawing, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
-            setLiveCanvasDrawing(PKDrawing())
-            return didChange ? dirtyRect : nil
+            return finalizeErasingSession()
         }
 
         var liveStrokes = liveCanvas.drawing.strokes
@@ -276,8 +315,14 @@ final class StudyOSPageOverlayView: UIView {
         redoStack.append(committedDrawing)
         let dirtyRect = committedDrawing.bounds.union(previous.bounds)
         committedDrawing = previous
-        tiledView.isHidden = false
         tiledView.updateDrawing(previous, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
+        if isInteractiveEditMode {
+            isErasingSession = true
+            tiledView.isHidden = true
+            setLiveCanvasDrawing(previous)
+        } else {
+            tiledView.isHidden = false
+        }
         return true
     }
 
@@ -288,8 +333,14 @@ final class StudyOSPageOverlayView: UIView {
         undoStack.append(committedDrawing)
         let dirtyRect = committedDrawing.bounds.union(next.bounds)
         committedDrawing = next
-        tiledView.isHidden = false
         tiledView.updateDrawing(next, invalidateRect: dirtyRect.isNull ? nil : dirtyRect)
+        if isInteractiveEditMode {
+            isErasingSession = true
+            tiledView.isHidden = true
+            setLiveCanvasDrawing(next)
+        } else {
+            tiledView.isHidden = false
+        }
         return true
     }
 

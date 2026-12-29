@@ -81,10 +81,11 @@ struct PDFOutlineSheetView: View {
                     List {
                         OutlineGroup(outlineNodes, children: \.children) { node in
                             outlineRow(for: node)
-                                .listRowBackground(Color.clear)
+                                .listRowBackground(StudyOSGlassListRowSurface())
                         }
                     }
-                    .listStyle(.sidebar)
+                    .listStyle(.insetGrouped)
+                    .listRowSeparatorTint(Color.primary.opacity(0.08))
                     .studyOSGlassSheetStyle()
                 } else if !texOutline.isEmpty {
                     List(texOutline) { item in
@@ -112,9 +113,10 @@ struct PDFOutlineSheetView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(Color.clear)
+                        .listRowBackground(StudyOSGlassListRowSurface())
                     }
-                    .listStyle(.sidebar)
+                    .listStyle(.insetGrouped)
+                    .listRowSeparatorTint(Color.primary.opacity(0.08))
                     .studyOSGlassSheetStyle()
                 } else {
                     ContentUnavailableView(
@@ -293,8 +295,7 @@ struct PDFThumbnailGridSheet: View {
                     )
                 }
             }
-            .background(StudyOSGlassCanvasBackground())
-            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .studyOSGlassSheetStyle()
             .navigationTitle("缩略图")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

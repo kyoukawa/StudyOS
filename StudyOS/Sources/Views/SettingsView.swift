@@ -228,6 +228,8 @@ struct SettingsView: View {
                 }
                 .listRowBackground(StudyOSGlassListRowSurface())
             }
+            .listStyle(.insetGrouped)
+            .listRowSeparatorTint(Color.primary.opacity(0.08))
             .studyOSGlassSheetStyle()
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -358,9 +360,13 @@ private struct GoogleDriveFolderPickerView: View {
                             .buttonBorderShape(.capsule)
                             .controlSize(.small)
                         }
+                        .listRowBackground(StudyOSGlassListRowSurface())
                     }
                 }
             }
+            .listStyle(.insetGrouped)
+            .listRowSeparatorTint(Color.primary.opacity(0.08))
+            .studyOSGlassSheetStyle()
             .navigationTitle(currentFolder.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -1,35 +1,37 @@
 import SwiftUI
 
-/// Compile-safe Liquid Glass design primitives for StudyOS.
-/// Tuned for 120Hz iPadOS gestures: blur materials are reserved strictly for small
-/// floating capsules/toolbars, never full-screen backgrounds or scrolling list rows.
+/// Unified Apple Liquid Glass + X iOS minimalist rounded design primitives for StudyOS.
+/// Tuned for 120Hz iPadOS gestures: clean frosted materials for floating panels, sheets,
+/// capsules, and toolbars with crisp hairline rims and generous >=44pt touch targets.
 enum StudyOSGlassMetrics {
-    static let cardRadius: CGFloat = 18
+    static let panelRadius: CGFloat = 24
+    static let cardRadius: CGFloat = 16
+    static let rowRadius: CGFloat = 14
     static let chipRadius: CGFloat = 12
     static let barHorizontalPadding: CGFloat = 12
     static let barVerticalPadding: CGFloat = 7
+    static let minTapTarget: CGFloat = 44
 }
 
-/// Lightweight ambient backdrop for sidebars, drawers, sheets, and empty canvases.
-/// Uses an opaque/tinted system background gradient instead of full-screen blur sampling
-/// so scrolling, zooming, and Apple Pencil inking stay locked at 120Hz.
+/// Frosted Liquid Glass backdrop for sheets, directories, settings, and sidebars.
 struct StudyOSGlassCanvasBackground: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            Color(.systemGroupedBackground)
+            Rectangle()
+                .fill(.regularMaterial)
 
             LinearGradient(
                 colors: colorScheme == .dark
                     ? [
-                        Color.white.opacity(0.03),
+                        Color.white.opacity(0.05),
                         Color.clear,
-                        Color.black.opacity(0.10)
+                        Color.black.opacity(0.14)
                     ]
                     : [
-                        Color.white.opacity(0.55),
-                        Color.clear,
+                        Color.white.opacity(0.45),
+                        Color.white.opacity(0.16),
                         Color.accentColor.opacity(0.03)
                     ],
                 startPoint: .topLeading,
@@ -40,24 +42,28 @@ struct StudyOSGlassCanvasBackground: View {
     }
 }
 
-/// Clean translucent card surface for grouped List / Form rows over a canvas.
+/// Clean translucent rounded row/card surface for grouped List / Form rows over a glass backdrop.
 struct StudyOSGlassListRowSurface: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
+        RoundedRectangle(cornerRadius: StudyOSGlassMetrics.rowRadius, style: .continuous)
             .fill(
                 colorScheme == .dark
-                    ? Color(.secondarySystemGroupedBackground)
-                    : Color.white.opacity(0.92)
+                    ? Color.white.opacity(0.07)
+                    : Color.white.opacity(0.62)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: StudyOSGlassMetrics.rowRadius, style: .continuous)
                     .strokeBorder(
-                        colorScheme == .dark
-                            ? Color.white.opacity(0.08)
-                            : Color.black.opacity(0.05),
-                        lineWidth: 0.5
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color.white.opacity(0.16), Color.white.opacity(0.05)]
+                                : [Color.white.opacity(0.90), Color.black.opacity(0.06)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.6
                     )
             )
     }
@@ -87,15 +93,15 @@ struct StudyOSGlassCapsuleModifier: ViewModifier {
                     .strokeBorder(
                         LinearGradient(
                             colors: colorScheme == .dark
-                                ? [Color.white.opacity(0.26), Color.white.opacity(0.08)]
-                                : [Color.white.opacity(0.85), Color.black.opacity(0.07)],
+                                ? [Color.white.opacity(0.28), Color.white.opacity(0.09)]
+                                : [Color.white.opacity(0.90), Color.black.opacity(0.08)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
                         lineWidth: 0.75
                     )
             }
-            .shadow(color: shadowColor, radius: prominent ? 10 : 6, x: 0, y: prominent ? 4 : 2)
+            .shadow(color: shadowColor, radius: prominent ? 12 : 6, x: 0, y: prominent ? 5 : 2)
     }
 }
 
@@ -107,12 +113,12 @@ struct StudyOSGlassCardModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.07)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.34) : Color.black.opacity(0.10)
 
         content
             .background {
                 shape
-                    .fill(prominent ? .thinMaterial : .ultraThinMaterial)
+                    .fill(prominent ? .regularMaterial : .thinMaterial)
                     .overlay {
                         if let tint {
                             shape.fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
@@ -123,15 +129,15 @@ struct StudyOSGlassCardModifier: ViewModifier {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: colorScheme == .dark
-                            ? [Color.white.opacity(0.22), Color.white.opacity(0.07)]
-                            : [Color.white.opacity(0.82), Color.black.opacity(0.06)],
+                            ? [Color.white.opacity(0.24), Color.white.opacity(0.08)]
+                            : [Color.white.opacity(0.88), Color.black.opacity(0.07)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 0.75
                 )
             }
-            .shadow(color: shadowColor, radius: prominent ? 10 : 6, x: 0, y: prominent ? 4 : 2)
+            .shadow(color: shadowColor, radius: prominent ? 18 : 8, x: 0, y: prominent ? 8 : 3)
     }
 }
 
@@ -147,7 +153,7 @@ struct StudyOSGlassSelectionModifier: ViewModifier {
             .background {
                 if isSelected {
                     shape
-                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.13))
+                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.12))
                         .overlay(
                             shape.strokeBorder(
                                 Color.accentColor.opacity(colorScheme == .dark ? 0.40 : 0.26),
@@ -159,12 +165,16 @@ struct StudyOSGlassSelectionModifier: ViewModifier {
     }
 }
 
+/// Unified floating Liquid Glass style for every sheet, settings screen, and directory overlay.
 struct StudyOSGlassSheetStyleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(.hidden)
             .background(StudyOSGlassCanvasBackground())
+            .presentationBackground(.regularMaterial)
+            .presentationCornerRadius(StudyOSGlassMetrics.panelRadius)
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
     }
 }
 
@@ -220,7 +230,7 @@ struct StudyOSSyncHUD: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭同步提示")
