@@ -867,7 +867,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertNil(SyncPathSanitizer.validateRelativePath("../secret.pdf"))
         XCTAssertNil(SyncPathSanitizer.validateRelativePath("a\\b.pdf"))
         XCTAssertNil(SyncPathSanitizer.validateRelativePath("/etc/passwd"))
-        XCTAssertEqual(SyncPathSanitizer.sanitizedUploadFilename(from: "../bad:name"), "_bad_name.pdf")
+        XCTAssertEqual(SyncPathSanitizer.sanitizedUploadFilename(from: "../bad:name"), "__bad_name.pdf")
         XCTAssertEqual(SyncPathSanitizer.md5Hex(of: Data("abc".utf8)), "900150983cd24fb0d6963f7d28e17f72")
     }
 

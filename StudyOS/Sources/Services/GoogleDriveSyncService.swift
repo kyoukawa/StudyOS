@@ -742,7 +742,7 @@ final class GoogleDriveSyncService: ObservableObject {
     private func collectRemoteFilesFlat(
         rootFolderID: String,
         accessToken: String,
-        refreshToken: @Sendable () async throws -> String
+        refreshToken: @escaping @Sendable () async throws -> String
     ) async throws -> [RemoteSyncItem] {
         let fMime = GoogleDriveAPIClient.folderMimeType
         let query = "trashed = false and (mimeType = '\(fMime)' or mimeType = 'application/pdf' or name contains '.html' or name contains '.htm' or name contains '.md' or name contains '.tex')"
@@ -782,7 +782,7 @@ final class GoogleDriveSyncService: ObservableObject {
     private func ensureUploadFolder(
         underRootID rootFolderID: String,
         accessToken: String,
-        refreshToken: @Sendable () async throws -> String
+        refreshToken: @escaping @Sendable () async throws -> String
     ) async throws -> (folderID: String, usedDriveRootFallback: Bool, createdAppOwnedAtRoot: Bool) {
         if let existing = try await api.findFolder(named: Self.uploadFolderName, parentID: rootFolderID, accessToken: accessToken, refreshToken: refreshToken) {
             return (existing.id, false, false)
