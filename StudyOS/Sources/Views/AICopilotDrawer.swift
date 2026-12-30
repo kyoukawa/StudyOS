@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct AICopilotDrawer: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var aiClient: AIClient
     var showsHeader: Bool = true
@@ -21,57 +22,69 @@ struct AICopilotDrawer: View {
         ("变式", "请基于本页核心考点生成 2 道高考难度的变式训练题，并附简要解题方向。")
     ]
 
+    private var accentColor: Color {
+        StudyDesign.accent(colorScheme)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if showsHeader {
                 headerBar
+                Rectangle()
+                    .fill(StudyDesign.hairline(colorScheme))
+                    .frame(height: StudyDesign.hairlineWidth)
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
                     contextCard
                     geminiSplitViewCard
                     optionalAPISection
                 }
-                .padding(12)
+                .padding(StudyDesign.spacingM)
             }
         }
         .background(StudyOSGlassCanvasBackground())
     }
 
     private var headerBar: some View {
-        HStack {
-            Label("Gemini", systemImage: "sparkles")
+        HStack(spacing: StudyDesign.spacingS) {
+            Label("AI 助教", systemImage: "sparkles")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
             Spacer()
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 26)
-                    .studyOSGlassCapsule()
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭")
+            StudyIconButton(
+                systemImage: "xmark",
+                accessibilityLabel: "关闭",
+                action: onClose
+            )
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, StudyDesign.spacingL)
+        .padding(.vertical, StudyDesign.spacingXS)
     }
 
     private var contextCard: some View {
         let ctx = workspaceStore.activeContext
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+            HStack(spacing: StudyDesign.spacingS) {
                 Text(ctx.documentTitle)
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: StudyDesign.spacingXS)
                 Text(ctx.pageLabel)
-                    .font(.caption2.monospacedDigit())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .studyOSGlassCapsule(tint: .accentColor)
-                    .foregroundStyle(Color.accentColor)
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, StudyDesign.spacingS)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(accentColor)
+                    .background(
+                        accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10),
+                        in: Capsule(style: .continuous)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(accentColor.opacity(0.28), lineWidth: StudyDesign.hairlineWidth)
+                    )
             }
 
             if !ctx.effectiveSnippet.isEmpty {
@@ -80,156 +93,220 @@ struct AICopilotDrawer: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(StudyDesign.spacingS)
+                    .background(
+                        StudyDesign.mutedFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                    )
             }
         }
-        .padding(12)
-        .studyOSGlassCard(cornerRadius: 16)
+        .padding(StudyDesign.spacingM)
+        .background(
+            StudyDesign.elevatedSurface(colorScheme),
+            in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 
     private var geminiSplitViewCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
             Button(action: onCopyCurrentPageImage) {
                 Label("复制当前页图", systemImage: "doc.on.doc.fill")
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 4)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget, alignment: .center)
+                    .background(accentColor, in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
+            .buttonStyle(.plain)
 
-            HStack(spacing: 8) {
-                Button(action: onCopyCurrentPageText) {
-                    Label("文字", systemImage: "doc.plaintext")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .studyOSGlassCapsule()
-
-                Button(action: onShareCurrentPage) {
-                    Label("分享", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .studyOSGlassCapsule()
+            HStack(spacing: StudyDesign.spacingS) {
+                secondaryActionButton(title: "文字", systemImage: "doc.plaintext", action: onCopyCurrentPageText)
+                secondaryActionButton(title: "分享", systemImage: "square.and.arrow.up", action: onShareCurrentPage)
             }
 
-            HStack(spacing: 8) {
-                Button(action: onCopyPromptTemplate) {
-                    Label("模板", systemImage: "text.quote")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .studyOSGlassCapsule()
-
-                Button(action: onJumpToBookmarks) {
-                    Label("书签 \(workspaceStore.bookmarks.count)", systemImage: "bookmark")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .studyOSGlassCapsule()
+            HStack(spacing: StudyDesign.spacingS) {
+                secondaryActionButton(title: "模板", systemImage: "text.quote", action: onCopyPromptTemplate)
+                secondaryActionButton(
+                    title: "书签 \(workspaceStore.bookmarks.count)",
+                    systemImage: "bookmark",
+                    action: onJumpToBookmarks
+                )
             }
         }
-        .padding(12)
-        .studyOSGlassCard(cornerRadius: 16)
+        .padding(StudyDesign.spacingM)
+        .background(
+            StudyDesign.elevatedSurface(colorScheme),
+            in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
+    }
+
+    private func secondaryActionButton(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                .background(
+                    StudyDesign.mutedFill(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var optionalAPISection: some View {
-        DisclosureGroup(isExpanded: $showOptionalAPI) {
-            VStack(alignment: .leading, spacing: 10) {
+        let canSend = !draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !aiClient.isStreaming
+
+        return DisclosureGroup(isExpanded: $showOptionalAPI) {
+            VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
                 if !aiClient.hasAPIKey {
-                    Button("配置 API Key") {
-                        onOpenSettings()
+                    Button(action: onOpenSettings) {
+                        Label("配置 API Key", systemImage: "gearshape")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, StudyDesign.spacingM)
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .background(
+                                accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                                in: Capsule(style: .continuous)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(accentColor.opacity(0.32), lineWidth: StudyDesign.hairlineWidth)
+                            )
                     }
-                    .font(.caption.weight(.medium))
                     .buttonStyle(.plain)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .studyOSGlassCapsule()
                 } else {
-                    HStack {
+                    HStack(spacing: StudyDesign.spacingXS) {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: StudyDesign.spacingS - 2) {
                                 ForEach(quickChips, id: \.title) { chip in
                                     Button {
                                         send(prompt: chip.prompt)
                                     } label: {
                                         Text(chip.title)
-                                            .font(.caption.weight(.medium))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .studyOSGlassCapsule(tint: .accentColor)
-                                            .foregroundStyle(Color.accentColor)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(accentColor)
+                                            .padding(.horizontal, StudyDesign.spacingM)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10),
+                                                in: Capsule(style: .continuous)
+                                            )
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .strokeBorder(accentColor.opacity(0.30), lineWidth: StudyDesign.hairlineWidth)
+                                            )
+                                            .frame(minHeight: StudyDesign.minTapTarget)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(aiClient.isStreaming)
                                 }
                             }
                         }
+
                         if !aiClient.messages.isEmpty {
-                            Button {
+                            StudyIconButton(
+                                systemImage: "trash",
+                                isDestructive: true,
+                                accessibilityLabel: "清空对话",
+                                size: 32
+                            ) {
                                 aiClient.clearConversation()
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
 
                     ForEach(aiClient.messages) { msg in
-                        ChatBubbleView(message: msg)
+                        ChatBubbleView(message: msg, accentColor: accentColor)
                     }
 
                     if let err = aiClient.lastError {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
+                        HStack(spacing: StudyDesign.spacingS) {
+                            StudyStatusDot(state: .error, size: 6)
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(StudyDesign.danger)
+                        }
                     }
 
-                    HStack(alignment: .bottom, spacing: 6) {
+                    HStack(alignment: .bottom, spacing: StudyDesign.spacingS) {
                         TextField("追问…", text: $draftInput, axis: .vertical)
                             .lineLimit(1...4)
                             .textFieldStyle(.plain)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .font(.subheadline)
+                            .padding(.horizontal, StudyDesign.spacingM)
+                            .padding(.vertical, StudyDesign.spacingS)
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .background(
+                                StudyDesign.mutedFill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                    .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                            )
 
-                        Button {
-                            let text = draftInput
-                            draftInput = ""
-                            send(prompt: text)
-                        } label: {
-                            if aiClient.isStreaming {
-                                ProgressView()
-                                    .frame(width: 28, height: 28)
-                            } else {
-                                Image(systemName: "arrow.up.circle.fill")
-                                    .font(.system(size: 26))
+                        if aiClient.isStreaming {
+                            ProgressView()
+                                .frame(width: StudyDesign.minTapTarget, height: StudyDesign.minTapTarget)
+                        } else {
+                            StudyIconButton(
+                                systemImage: "arrow.up",
+                                isActive: canSend,
+                                activeColor: accentColor,
+                                accessibilityLabel: "发送追问",
+                                size: 36
+                            ) {
+                                guard canSend else { return }
+                                let text = draftInput
+                                draftInput = ""
+                                send(prompt: text)
                             }
+                            .disabled(!canSend)
+                            .opacity(canSend ? 1.0 : 0.45)
                         }
-                        .disabled(draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || aiClient.isStreaming)
                     }
                 }
             }
-            .padding(.top, 8)
+            .padding(.top, StudyDesign.spacingS)
         } label: {
             Label("直连 API", systemImage: "key")
-                .font(.caption.weight(.medium))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .frame(minHeight: 36)
         }
-        .padding(12)
-        .studyOSGlassCard(cornerRadius: 16)
+        .padding(StudyDesign.spacingM)
+        .background(
+            StudyDesign.elevatedSurface(colorScheme),
+            in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 
     private func send(prompt: String) {
@@ -241,35 +318,41 @@ struct AICopilotDrawer: View {
 }
 
 private struct ChatBubbleView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let message: ChatMessage
+    let accentColor: Color
 
     var body: some View {
         HStack {
-            if message.role == .user { Spacer(minLength: 20) }
-            VStack(alignment: .leading, spacing: 4) {
+            if message.role == .user { Spacer(minLength: StudyDesign.spacingL + 4) }
+            VStack(alignment: .leading, spacing: StudyDesign.spacingXS) {
                 if let anchor = message.anchorLabel, message.role == .user {
                     Text(anchor)
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(.white.opacity(0.82))
                         .lineLimit(1)
                 }
                 Text(message.content.isEmpty ? "思考中…" : message.content)
                     .font(.caption)
                     .textSelection(.enabled)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, StudyDesign.spacingM)
+            .padding(.vertical, StudyDesign.spacingS)
             .background {
                 if message.role == .user {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor)
+                    RoundedRectangle(cornerRadius: StudyDesign.cardRadius - 2, style: .continuous)
+                        .fill(accentColor)
                 } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: StudyDesign.cardRadius - 2, style: .continuous)
+                        .fill(StudyDesign.mutedFill(colorScheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudyDesign.cardRadius - 2, style: .continuous)
+                                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                        )
                 }
             }
             .foregroundStyle(message.role == .user ? .white : .primary)
-            if message.role != .user { Spacer(minLength: 16) }
+            if message.role != .user { Spacer(minLength: StudyDesign.spacingL) }
         }
     }
 }

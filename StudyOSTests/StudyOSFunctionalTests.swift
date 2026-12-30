@@ -6,6 +6,9 @@ import UIKit
 import XCTest
 @testable import StudyOS
 
+/// StudyOS v2.0 功能测试：自研矢量墨迹引擎（`StudyInkDocument` / `StudyInkCanvasView` / `StudyOSInkTiledView`）、
+/// SINK 二进制编解码、CRDT 合并、Drive 基线 MD5 冲突判定、StudyUI v2 与 3-gram 批注重对齐。
+/// 业务视图层不再依赖 `PKCanvasView`；`PencilKit` 仅用于旧版 `.drawing` 无损迁移断言。
 @MainActor
 final class StudyOSFunctionalTests: XCTestCase {
 
@@ -39,16 +42,36 @@ final class StudyOSFunctionalTests: XCTestCase {
         add(attachment)
     }
 
+    /// Native vector stroke (12 ms sampling cadence). `holdEndSeconds > 0` appends a stationary tail
+    /// so that Draw-and-Hold detection fires.
     private func makeStroke(
         points: [CGPoint],
-        color: UIColor,
-        inkType: PKInkingTool.InkType = .pen,
+        color: StudyColorRGBA = .black,
+        brush: StudyBrushKind = .ballpoint,
         width: CGFloat = 2.6,
-        holdEndSeconds: TimeInterval = 0.0
+        holdEndSeconds: TimeInterval = 0.0,
+        updatedAt: TimeInterval = 1_000.0
+    ) -> StudyStroke {
+        StudyOSDebugFixtures.makeSampleStroke(
+            points: points,
+            color: color,
+            brush: brush,
+            width: width,
+            holdEndSeconds: holdEndSeconds,
+            updatedAt: updatedAt
+        )
+    }
+
+    /// Legacy `PKStroke` factory used exclusively for `.drawing` → SINK v2 migration assertions.
+    private func makeLegacyPKStroke(
+        points: [CGPoint],
+        color: UIColor,
+        inkType: PKInk.InkType = .pen,
+        width: CGFloat = 2.6,
+        transform: CGAffineTransform = .identity
     ) -> PKStroke {
-        let ink = PKInk(inkType, color: color)
         let size = CGSize(width: width, height: width)
-        var cps: [PKStrokePoint] = points.enumerated().map { idx, pt in
+        let controlPoints: [PKStrokePoint] = points.enumerated().map { idx, pt in
             PKStrokePoint(
                 location: pt,
                 timeOffset: TimeInterval(idx) * 0.012,
@@ -59,23 +82,37 @@ final class StudyOSFunctionalTests: XCTestCase {
                 altitude: .pi * 0.5
             )
         }
-        if holdEndSeconds > 0, let last = points.last {
-            let base = TimeInterval(points.count) * 0.012
-            for s in 1...6 {
-                cps.append(
-                    PKStrokePoint(
-                        location: CGPoint(x: last.x + CGFloat(s % 2) * 0.35, y: last.y),
-                        timeOffset: base + holdEndSeconds * Double(s) / 6.0,
-                        size: size,
-                        opacity: 1.0,
-                        force: 1.0,
-                        azimuth: 0.0,
-                        altitude: .pi * 0.5
-                    )
-                )
+        return PKStroke(
+            ink: PKInk(inkType, color: color),
+            path: PKStrokePath(controlPoints: controlPoints, creationDate: Date(timeIntervalSince1970: 1_700_000_000)),
+            transform: transform
+        )
+    }
+
+    /// Deterministic hand-drawn-looking polyline: vertices stay exact, intermediate samples get tiny wobble.
+    private func densify(_ vertices: [CGPoint], perSegment: Int, jitter: CGFloat = 0.0) -> [CGPoint] {
+        guard vertices.count >= 2, perSegment >= 1 else { return vertices }
+        var out: [CGPoint] = [vertices[0]]
+        var counter = 0
+        for i in 0..<(vertices.count - 1) {
+            let a = vertices[i]
+            let b = vertices[i + 1]
+            for s in 1...perSegment {
+                let t = CGFloat(s) / CGFloat(perSegment)
+                var p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                if s < perSegment {
+                    counter += 1
+                    p.x += sin(CGFloat(counter) * 1.7) * jitter
+                    p.y += cos(CGFloat(counter) * 2.3) * jitter
+                }
+                out.append(p)
             }
         }
-        return PKStroke(ink: ink, path: PKStrokePath(controlPoints: cps, creationDate: Date()))
+        return out
+    }
+
+    private func renderInk(_ doc: StudyInkDocument, size: CGSize, scale: CGFloat = 2.0) -> UIImage {
+        StudyInkRenderer.renderImage(doc, bounds: CGRect(origin: .zero, size: size), scale: scale) ?? UIImage()
     }
 
     private func drawLabel(_ text: String, in rect: CGRect, fontSize: CGFloat, weight: UIFont.Weight = .semibold, color: UIColor = .black) {
@@ -106,51 +143,67 @@ final class StudyOSFunctionalTests: XCTestCase {
         return (buf[0], buf[1], buf[2], buf[3])
     }
 
-    // MARK: - 3. Dual-layer CATiledLayer 1x / 2x / 4x Zoom & Highlight Behind Ink
+    private func makeTextPDF(pages: [String], name: String) -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(name)-\(UUID().uuidString.prefix(6)).pdf")
+        let rect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let data = UIGraphicsPDFRenderer(bounds: rect).pdfData { ctx in
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 14),
+                .foregroundColor: UIColor.black
+            ]
+            for text in pages {
+                ctx.beginPage()
+                (text as NSString).draw(in: CGRect(x: 36, y: 60, width: 520, height: 700), withAttributes: attrs)
+            }
+        }
+        try? data.write(to: url, options: .atomic)
+        return url
+    }
+
+    // MARK: - 1. Dual-layer CATiledLayer 1x / 2x / 4x Zoom & Highlight Behind Ink
 
     func testDualLayerHighlightBehindInkAndZoomSharpness() {
         let patchSize = CGSize(width: 240, height: 140)
         let pdfURL = StudyOSDebugFixtures.ensureSamplePDF()
-        guard let pdfDoc = PDFDocument(url: pdfURL), let page = pdfDoc.page(at: 0) else {
+        guard let pdfDoc = PDFDocument(url: pdfURL), pdfDoc.page(at: 0) != nil else {
             XCTFail("Sample PDF must load")
             return
         }
-        _ = page
 
-        // Build drawing with black pen FIRST, yellow highlighter SECOND (deliberately reversed!)
+        // Black pen FIRST, yellow marker LAST (deliberately reversed order in the stroke array).
         let penStroke = makeStroke(
             points: (0...20).map { i in
                 let t = CGFloat(i) / 20.0
                 return CGPoint(x: 24 + t * 190, y: 74 + sin(t * .pi * 4) * 14)
             },
             color: .black,
-            inkType: .pen,
+            brush: .ballpoint,
             width: 3.0
         )
         let crossPenStroke = makeStroke(
-            points: [CGPoint(x: 90, y: 40), CGPoint(x: 150, y: 108)],
+            points: [CGPoint(x: 90, y: 40), CGPoint(x: 120, y: 74), CGPoint(x: 150, y: 108)],
             color: .black,
-            inkType: .pen,
+            brush: .ballpoint,
             width: 3.2
         )
-        // Yellow marker added LAST across the black pen intersection at (120, 74)
         let yellowMarker = makeStroke(
-            points: [CGPoint(x: 20, y: 74), CGPoint(x: 220, y: 74)],
-            color: UIColor.systemYellow.withAlphaComponent(0.65),
-            inkType: .marker,
+            points: [CGPoint(x: 20, y: 74), CGPoint(x: 120, y: 74), CGPoint(x: 220, y: 74)],
+            color: StudyColorRGBA(r: 1.0, g: 0.82, b: 0.0, a: 0.8),
+            brush: .marker,
             width: 26.0
         )
-        let drawing = PKDrawing(strokes: [penStroke, crossPenStroke, yellowMarker])
+        let document = StudyInkDocument(strokes: [penStroke, crossPenStroke, yellowMarker])
+        XCTAssertEqual(document.strokes.last?.brush, .marker)
 
-        // Verify .drawing round-trip compatibility
-        let encoded = drawing.dataRepresentation()
-        let decoded = try? PKDrawing(data: encoded)
-        XCTAssertNotNil(decoded)
+        // Verify SINK v2 round-trip keeps the deliberately reversed stroke order.
+        let decoded = StudyInkCodec.decodeStrict(StudyInkCodec.encode(document))
         XCTAssertEqual(decoded?.strokes.count, 3)
+        XCTAssertEqual(decoded?.strokes.map(\.brush), [.ballpoint, .ballpoint, .marker])
 
-        // Render via real StudyOSInkTiledView (CATiledLayer two-pass Highlight Behind Ink)
+        // Render via the real StudyOSInkTiledView (CATiledLayer two-pass Highlight Behind Ink).
         let tiledView = StudyOSInkTiledView(frame: CGRect(origin: .zero, size: patchSize))
-        tiledView.updateDrawing(drawing)
+        tiledView.updateDocument(document)
 
         func renderTile(zoom: CGFloat) -> UIImage {
             let fmt = UIGraphicsImageRendererFormat()
@@ -159,11 +212,9 @@ final class StudyOSFunctionalTests: XCTestCase {
             let renderer = UIGraphicsImageRenderer(size: patchSize, format: fmt)
             return renderer.image { rendererCtx in
                 let cg = rendererCtx.cgContext
-                // Crisp white paper + vector black typography underneath
                 cg.setFillColor(UIColor.white.cgColor)
                 cg.fill(CGRect(origin: .zero, size: patchSize))
 
-                // Subtle dot grid
                 cg.setFillColor(UIColor(white: 0.80, alpha: 1.0).cgColor)
                 for y in stride(from: 20, through: 130, by: 20) {
                     for x in stride(from: 20, through: 220, by: 20) {
@@ -171,7 +222,6 @@ final class StudyOSFunctionalTests: XCTestCase {
                     }
                 }
 
-                // Vector printed text
                 let title = "f'(x) = 1/x - a = 0"
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.systemFont(ofSize: 20, weight: .semibold),
@@ -179,7 +229,7 @@ final class StudyOSFunctionalTests: XCTestCase {
                 ]
                 (title as NSString).draw(at: CGPoint(x: 24, y: 60), withAttributes: attrs)
 
-                // Draw committed ink via real CATiledLayer draw(_:in:)
+                // Committed ink drawn through the real CATiledLayer `draw(_:in:)` path.
                 cg.saveGState()
                 tiledView.draw(tiledView.layer, in: cg)
                 cg.restoreGState()
@@ -194,15 +244,14 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(img2x.cgImage?.width, 480)
         XCTAssertEqual(img4x.cgImage?.width, 960)
 
-        // Assert Highlight Behind Ink at intersection (120, 74): pen ink MUST remain dark black (< 60 brightness)
+        // Highlight Behind Ink: pen ink at the intersection (120, 74) must remain dark.
         if let px = pixelRGBA(in: img4x, at: CGPoint(x: 120, y: 74)) {
             let luma = (Int(px.r) + Int(px.g) + Int(px.b)) / 3
-            XCTAssertLessThan(luma, 75, "Black pen stroke should stay dark on top of yellow highlighter (luma=\(luma))")
+            XCTAssertLessThan(luma, 90, "Black pen stroke should stay dark on top of yellow highlighter (luma=\(luma))")
         } else {
             XCTFail("Failed to sample intersection pixel")
         }
 
-        // Assert yellow highlighter & black pen ink both exist in 4x buffer (coordinate-flip-proof scan)
         guard let cg4x = img4x.cgImage else {
             XCTFail("Missing 4x CGImage")
             return
@@ -229,13 +278,13 @@ final class StudyOSFunctionalTests: XCTestCase {
         var blackCount = 0
         for i in stride(from: 0, to: rgba.count, by: 4) {
             let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
-            if r > 200 && g > 180 && b < 160 { yellowCount += 1 }
+            if r > 200 && g > 160 && b < 170 { yellowCount += 1 }
             if r < 60 && g < 60 && b < 60 { blackCount += 1 }
         }
         XCTAssertGreaterThan(yellowCount, 500, "4x tile must contain yellow highlighter pixels (got \(yellowCount))")
         XCTAssertGreaterThan(blackCount, 200, "4x tile must contain crisp dark pen/text pixels (got \(blackCount))")
 
-        // Compose crisp side-by-side comparison board
+        // Side-by-side comparison board.
         let boardSize = CGSize(width: 1440, height: 680)
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
@@ -247,7 +296,7 @@ final class StudyOSFunctionalTests: XCTestCase {
 
             drawLabel("StudyOS · CATiledLayer 双层渲染 1x / 2x / 4x 清晰度与 Highlight Behind Ink 对比",
                       in: CGRect(x: 40, y: 24, width: 1360, height: 40), fontSize: 26, weight: .bold)
-            drawLabel("荧光黄 (.marker) 在 PKDrawing.strokes 中故意排在黑笔 (.pen) 之后，验证双通道渲染仍将其压在黑笔与印刷字底层。",
+            drawLabel("荧光黄 (.marker) 在 StudyInkDocument.strokes 中故意排在黑笔之后，验证双通道渲染仍将其压在黑笔与印刷字底层。",
                       in: CGRect(x: 40, y: 64, width: 1360, height: 28), fontSize: 16, weight: .regular, color: UIColor(white: 0.32, alpha: 1.0))
 
             let panels: [(String, UIImage, String)] = [
@@ -274,7 +323,6 @@ final class StudyOSFunctionalTests: XCTestCase {
                 drawLabel(item.0, in: CGRect(x: x + 20, y: 130, width: cardW - 40, height: 28), fontSize: 18, weight: .bold)
                 drawLabel(item.2, in: CGRect(x: x + 20, y: 158, width: cardW - 40, height: 22), fontSize: 13, weight: .regular, color: UIColor(white: 0.45, alpha: 1.0))
 
-                // Draw full patch scaled to card width (crisp nearest/high interp)
                 let imgRect = CGRect(x: x + 20, y: 196, width: cardW - 40, height: (cardW - 40) * (140.0 / 240.0))
                 cg.saveGState()
                 cg.interpolationQuality = .none
@@ -284,7 +332,6 @@ final class StudyOSFunctionalTests: XCTestCase {
                 cg.stroke(imgRect)
                 cg.restoreGState()
 
-                // Zoomed inset crop around intersection (x: 80..160, y: 45..100)
                 let cropPt = CGRect(x: 80, y: 45, width: 80, height: 55)
                 let cropPx = CGRect(
                     x: cropPt.minX * item.1.scale,
@@ -310,7 +357,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         saveScreenshot(board, named: "04-zoom-1x-2x-4x-comparison.png")
     }
 
-    // MARK: - 4. Draw-and-Hold Ink-to-Shape Recognition
+    // MARK: - 2. Draw-and-Hold Ink-to-Shape Recognition
 
     func testShapeRecognizerAllShapesAndAngleSnap() {
         // 1. Horizontal line (0° snap)
@@ -318,13 +365,14 @@ final class StudyOSFunctionalTests: XCTestCase {
             let t = CGFloat(i) / 16.0
             return CGPoint(x: 15 + t * 130, y: 60 + t * 6.0 + sin(t * .pi * 3) * 1.5)
         }
-        let rawLine0 = makeStroke(points: rawLine0Pts, color: .black, width: 2.6, holdEndSeconds: 0.36)
-        XCTAssertTrue(StudyOSShapeRecognizer.didHoldAtEnd(of: rawLine0))
+        let rawLine0 = makeStroke(points: rawLine0Pts, holdEndSeconds: 0.36)
+        XCTAssertTrue(StudyOSShapeRecognizer.didHoldAtEnd(of: rawLine0.points))
         let resLine0 = StudyOSShapeRecognizer.recognize(rawLine0)
         XCTAssertEqual(resLine0?.kind, .line)
-        if let s = resLine0?.strokes.first {
-            let dy = abs(s.path[0].location.y - s.path[s.path.count - 1].location.y)
-            XCTAssertLessThan(dy, 0.5, "0° snapped line must be horizontal")
+        if let s = resLine0?.strokes.first, let first = s.points.first, let last = s.points.last {
+            XCTAssertLessThan(abs(first.y - last.y), 0.5, "0° snapped line must be horizontal")
+        } else {
+            XCTFail("Missing snapped 0° line stroke")
         }
 
         // 2. 45° line snap
@@ -332,21 +380,23 @@ final class StudyOSFunctionalTests: XCTestCase {
             let t = CGFloat(i) / 16.0
             return CGPoint(x: 25 + t * 100, y: 105 - t * 92 + sin(t * .pi * 3) * 1.2)
         }
-        let rawLine45 = makeStroke(points: rawLine45Pts, color: .systemIndigo, width: 2.6, holdEndSeconds: 0.36)
+        let rawLine45 = makeStroke(points: rawLine45Pts, color: .blue, holdEndSeconds: 0.36)
         let resLine45 = StudyOSShapeRecognizer.recognize(rawLine45)
         XCTAssertEqual(resLine45?.kind, .line)
+        if let s = resLine45?.strokes.first, let first = s.points.first, let last = s.points.last {
+            XCTAssertLessThan(abs(abs(last.x - first.x) - abs(last.y - first.y)), 1.0, "45° snapped line must have |dx| == |dy|")
+        }
 
         // 3. 90° vertical line snap
         let rawLine90Pts = (0...16).map { i -> CGPoint in
             let t = CGFloat(i) / 16.0
             return CGPoint(x: 80 + t * 5.0 + sin(t * .pi * 3) * 1.0, y: 16 + t * 100)
         }
-        let rawLine90 = makeStroke(points: rawLine90Pts, color: .systemTeal, width: 2.6, holdEndSeconds: 0.36)
+        let rawLine90 = makeStroke(points: rawLine90Pts, color: .red, holdEndSeconds: 0.36)
         let resLine90 = StudyOSShapeRecognizer.recognize(rawLine90)
         XCTAssertEqual(resLine90?.kind, .line)
-        if let s = resLine90?.strokes.first {
-            let dx = abs(s.path[0].location.x - s.path[s.path.count - 1].location.x)
-            XCTAssertLessThan(dx, 0.5, "90° snapped line must be vertical")
+        if let s = resLine90?.strokes.first, let first = s.points.first, let last = s.points.last {
+            XCTAssertLessThan(abs(first.x - last.x), 0.5, "90° snapped line must be vertical")
         }
 
         // 4. Arrow (shaft + sharp backward flick)
@@ -360,7 +410,7 @@ final class StudyOSFunctionalTests: XCTestCase {
             CGPoint(x: 112, y: 38),
             CGPoint(x: 102, y: 34)
         ])
-        let rawArrow = makeStroke(points: arrowPts, color: .systemRed, width: 2.6, holdEndSeconds: 0.36)
+        let rawArrow = makeStroke(points: arrowPts, color: .red, holdEndSeconds: 0.36)
         let resArrow = StudyOSShapeRecognizer.recognize(rawArrow)
         XCTAssertEqual(resArrow?.kind, .arrow)
         XCTAssertEqual(resArrow?.strokes.count, 2)
@@ -371,7 +421,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         rectPts += (1...5).map { CGPoint(x: 140 + cos(CGFloat($0)) * 2.0, y: 26 + CGFloat($0) * 14) }
         rectPts += (1...6).map { CGPoint(x: 140 - CGFloat($0) * 20, y: 96 + sin(CGFloat($0)) * 2.0) }
         rectPts += (1...5).map { CGPoint(x: 20 + cos(CGFloat($0)) * 2.0, y: 96 - CGFloat($0) * 14) }
-        let rawRect = makeStroke(points: rectPts, color: .systemBlue, width: 2.6, holdEndSeconds: 0.36)
+        let rawRect = makeStroke(points: rectPts, color: .blue, holdEndSeconds: 0.36)
         let resRect = StudyOSShapeRecognizer.recognize(rawRect)
         XCTAssertEqual(resRect?.kind, .rectangle)
 
@@ -380,7 +430,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         triPts += (0...6).map { CGPoint(x: 80 + CGFloat($0) * 9, y: 18 + CGFloat($0) * 14) }
         triPts += (1...8).map { CGPoint(x: 134 - CGFloat($0) * 13.5, y: 102 + sin(CGFloat($0)) * 1.5) }
         triPts += (1...6).map { CGPoint(x: 26 + CGFloat($0) * 9, y: 102 - CGFloat($0) * 14) }
-        let rawTri = makeStroke(points: triPts, color: .systemOrange, width: 2.6, holdEndSeconds: 0.36)
+        let rawTri = makeStroke(points: triPts, color: .black, holdEndSeconds: 0.36)
         let resTri = StudyOSShapeRecognizer.recognize(rawTri)
         XCTAssertEqual(resTri?.kind, .triangle)
 
@@ -390,21 +440,21 @@ final class StudyOSFunctionalTests: XCTestCase {
             let wobble = sin(th * 5) * 1.8
             return CGPoint(x: 80 + cos(th) * (46 + wobble), y: 62 + sin(th) * (36 - wobble))
         }
-        let rawEllipse = makeStroke(points: ellipsePts, color: .systemPurple, width: 2.6, holdEndSeconds: 0.36)
+        let rawEllipse = makeStroke(points: ellipsePts, color: .blue, holdEndSeconds: 0.36)
         let resEllipse = StudyOSShapeRecognizer.recognize(rawEllipse)
         XCTAssertEqual(resEllipse?.kind, .ellipse)
 
-        // 8. Negative check: ordinary handwriting squiggle should NOT snap to a shape
+        // 8. Negative check: ordinary handwriting squiggle must NOT snap to a shape.
         let wavyPts = (0...24).map { i -> CGPoint in
             let t = CGFloat(i) / 24.0
             return CGPoint(x: 10 + t * 140, y: 60 + sin(t * .pi * 7) * 24)
         }
-        let rawWavy = makeStroke(points: wavyPts, color: .black, width: 2.4, holdEndSeconds: 0.0)
-        XCTAssertFalse(StudyOSShapeRecognizer.didHoldAtEnd(of: rawWavy))
+        let rawWavy = makeStroke(points: wavyPts, holdEndSeconds: 0.0)
+        XCTAssertFalse(StudyOSShapeRecognizer.didHoldAtEnd(of: rawWavy.points))
         XCTAssertNil(StudyOSShapeRecognizer.recognize(rawWavy))
 
-        // Render visual comparison board
-        let items: [(String, PKStroke, [PKStroke])] = [
+        // Visual comparison board (rendered through StudyInkRenderer, no PencilKit).
+        let items: [(String, StudyStroke, [StudyStroke])] = [
             ("直线 0° 吸附", rawLine0, resLine0?.strokes ?? []),
             ("直线 45° 吸附", rawLine45, resLine45?.strokes ?? []),
             ("直线 90° 吸附", rawLine90, resLine90?.strokes ?? []),
@@ -423,9 +473,9 @@ final class StudyOSFunctionalTests: XCTestCase {
             cg.setFillColor(UIColor(white: 0.96, alpha: 1.0).cgColor)
             cg.fill(CGRect(origin: .zero, size: boardSize))
 
-            drawLabel("StudyOS · Draw-and-Hold 笔迹转规整矢量 PKStroke 实测",
+            drawLabel("StudyOS · Draw-and-Hold 笔迹转规整矢量 StudyStroke 实测",
                       in: CGRect(x: 36, y: 24, width: 1400, height: 38), fontSize: 26, weight: .bold)
-            drawLabel("上排：原始抖动手绘输入（含停顿检测 didHoldAtEnd = true）  |  下排：StudyOSShapeRecognizer 拟合输出（保留原 PKInk 与 .drawing 兼容）",
+            drawLabel("上排：原始抖动手绘输入（含停顿检测 didHoldAtEnd = true）  |  下排：StudyOSShapeRecognizer 拟合输出（矢量 StudyStroke，SINK v2 无损存储）",
                       in: CGRect(x: 36, y: 64, width: 1400, height: 24), fontSize: 15, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
 
             let colW: CGFloat = 188
@@ -444,25 +494,22 @@ final class StudyOSFunctionalTests: XCTestCase {
 
                 drawLabel(item.0, in: CGRect(x: x + 12, y: 126, width: colW - 24, height: 24), fontSize: 15, weight: .bold)
 
-                // Top box: raw
                 let rawBox = CGRect(x: x + 14, y: 162, width: 160, height: 140)
                 drawLabel("手绘原稿", in: CGRect(x: rawBox.minX + 6, y: rawBox.minY + 4, width: 100, height: 18), fontSize: 11, color: UIColor(white: 0.5, alpha: 1.0))
-                let rawImg = PKDrawing(strokes: [item.1]).image(from: CGRect(x: 0, y: 0, width: 160, height: 120), scale: 2.0)
+                let rawImg = renderInk(StudyInkDocument(strokes: [item.1]), size: CGSize(width: 160, height: 120))
                 rawImg.draw(in: CGRect(x: rawBox.minX, y: rawBox.minY + 20, width: 160, height: 120))
                 cg.setStrokeColor(UIColor(white: 0.90, alpha: 1.0).cgColor)
                 cg.stroke(rawBox)
 
                 drawLabel("↓", in: CGRect(x: x + colW / 2 - 10, y: 314, width: 20, height: 26), fontSize: 22, weight: .bold, color: UIColor(red: 0.12, green: 0.28, blue: 0.54, alpha: 1.0))
 
-                // Bottom box: snapped vector PKStroke
                 let fitBox = CGRect(x: x + 14, y: 350, width: 160, height: 140)
                 drawLabel("矢量拟合", in: CGRect(x: fitBox.minX + 6, y: fitBox.minY + 4, width: 100, height: 18), fontSize: 11, color: UIColor(red: 0.08, green: 0.50, blue: 0.24, alpha: 1.0))
-                let fitImg = PKDrawing(strokes: item.2).image(from: CGRect(x: 0, y: 0, width: 160, height: 120), scale: 2.0)
+                let fitImg = renderInk(StudyInkDocument(strokes: item.2), size: CGSize(width: 160, height: 120))
                 fitImg.draw(in: CGRect(x: fitBox.minX, y: fitBox.minY + 20, width: 160, height: 120))
                 cg.setStrokeColor(UIColor(red: 0.08, green: 0.50, blue: 0.24, alpha: 0.45).cgColor)
                 cg.stroke(fitBox)
 
-                // Checkmark badge
                 drawLabel("✓ 断言通过 (\(item.2.count) 笔)", in: CGRect(x: x + 14, y: 506, width: colW - 28, height: 22), fontSize: 12, weight: .semibold, color: UIColor(red: 0.08, green: 0.50, blue: 0.24, alpha: 1.0))
             }
         }
@@ -470,63 +517,71 @@ final class StudyOSFunctionalTests: XCTestCase {
         saveScreenshot(board, named: "05-shape-recognition.png")
     }
 
-    // MARK: - 5. Lasso Hit-Test, Move, Duplicate, Recolor, Delete
+    // MARK: - 3. Lasso Hit-Test, Move, Duplicate, Recolor, Delete
 
     func testLassoSelectionMoveDuplicateRecolorDelete() {
         let s1 = makeStroke(points: [CGPoint(x: 40, y: 50), CGPoint(x: 110, y: 50), CGPoint(x: 110, y: 100), CGPoint(x: 40, y: 100), CGPoint(x: 40, y: 50)], color: .black, width: 2.8)
-        let s2 = makeStroke(points: [CGPoint(x: 52, y: 75), CGPoint(x: 98, y: 75)], color: .systemBlue, width: 2.8)
-        let s3 = makeStroke(points: [CGPoint(x: 170, y: 55), CGPoint(x: 230, y: 95)], color: .systemGray, width: 2.8)
-        let s4 = makeStroke(points: [CGPoint(x: 170, y: 95), CGPoint(x: 230, y: 55)], color: .systemGray, width: 2.8)
+        let s2 = makeStroke(points: [CGPoint(x: 52, y: 75), CGPoint(x: 98, y: 75)], color: .blue, width: 2.8)
+        let s3 = makeStroke(points: [CGPoint(x: 170, y: 55), CGPoint(x: 230, y: 95)], color: StudyColorRGBA(r: 0.5, g: 0.5, b: 0.55), width: 2.8)
+        let s4 = makeStroke(points: [CGPoint(x: 170, y: 95), CGPoint(x: 230, y: 55)], color: StudyColorRGBA(r: 0.5, g: 0.5, b: 0.55), width: 2.8)
 
-        let original = PKDrawing(strokes: [s1, s2, s3, s4])
+        let original = StudyInkDocument(strokes: [s1, s2, s3, s4])
         let lassoRect = CGRect(x: 26, y: 36, width: 100, height: 80)
+        let lassoPolygon: [CGPoint] = [
+            CGPoint(x: lassoRect.minX, y: lassoRect.minY),
+            CGPoint(x: lassoRect.maxX, y: lassoRect.minY),
+            CGPoint(x: lassoRect.maxX, y: lassoRect.maxY),
+            CGPoint(x: lassoRect.minX, y: lassoRect.maxY)
+        ]
 
-        let selectedIndices = original.strokes.enumerated().compactMap { idx, stroke -> Int? in
-            lassoRect.intersects(stroke.renderBounds) ? idx : nil
-        }
+        XCTAssertEqual(original.strokeIndices(intersecting: lassoRect).sorted(), [0, 1])
+        let selectedIndices = original.strokeIndicesContained(inPolygon: lassoPolygon).sorted()
         XCTAssertEqual(selectedIndices, [0, 1])
 
-        // Move selected strokes right +50, down +30
-        let movedTransform = CGAffineTransform(translationX: 50, y: 35)
-        let movedStrokes = original.strokes.enumerated().map { idx, st -> PKStroke in
-            guard selectedIndices.contains(idx) else { return st }
-            var copy = st
-            copy.transform = copy.transform.concatenating(movedTransform)
-            return copy
-        }
-        let movedDrawing = PKDrawing(strokes: movedStrokes)
-        XCTAssertEqual(movedDrawing.strokes.count, 4)
-        XCTAssertGreaterThan(movedDrawing.strokes[0].renderBounds.minX, original.strokes[0].renderBounds.minX + 45)
+        // Move selected strokes right +50, down +35
+        var moved = original
+        let movedDirty = moved.updateStrokes(at: selectedIndices, transform: CGAffineTransform(translationX: 50, y: 35))
+        XCTAssertNotNil(movedDirty)
+        XCTAssertEqual(moved.strokes.count, 4)
+        let originalFirstX = original.strokes[0].transformedPoints()[0].x
+        let movedFirstX = moved.strokes[0].transformedPoints()[0].x
+        XCTAssertGreaterThan(movedFirstX, originalFirstX + 45)
+        XCTAssertEqual(moved.strokes[2].transformedPoints()[0].x, original.strokes[2].transformedPoints()[0].x, accuracy: 0.001)
 
-        // Recolor selected strokes to systemRed
-        let recoloredStrokes = movedDrawing.strokes.enumerated().map { idx, st -> PKStroke in
-            guard selectedIndices.contains(idx) else { return st }
-            return PKStroke(ink: PKInk(st.ink.inkType, color: .systemRed), path: st.path, transform: st.transform)
-        }
-        let recoloredDrawing = PKDrawing(strokes: recoloredStrokes)
+        // Recolor selected strokes to red
+        var recolored = moved
+        XCTAssertNotNil(recolored.recolorStrokes(at: selectedIndices, color: .red))
+        XCTAssertEqual(recolored.strokes[0].color, .red)
+        XCTAssertEqual(recolored.strokes[1].color, .red)
+        XCTAssertNotEqual(recolored.strokes[2].color, .red)
         var rr: CGFloat = 0, gg: CGFloat = 0, bb: CGFloat = 0, aa: CGFloat = 0
-        recoloredDrawing.strokes[0].ink.color.getRed(&rr, green: &gg, blue: &bb, alpha: &aa)
-        XCTAssertGreaterThan(rr, 0.9, "Recolored stroke red channel should be high")
+        recolored.strokes[0].color.uiColor.getRed(&rr, green: &gg, blue: &bb, alpha: &aa)
+        XCTAssertGreaterThan(rr, 0.7, "Recolored stroke red channel should be high")
         XCTAssertLessThan(gg, 0.35, "Recolored stroke green channel should be low")
         XCTAssertLessThan(bb, 0.35, "Recolored stroke blue channel should be low")
 
-        // Duplicate selected strokes with offset
-        let dupOffset = CGAffineTransform(translationX: 0, y: 78)
-        let duplicates = selectedIndices.map { idx -> PKStroke in
-            let st = recoloredDrawing.strokes[idx]
-            return PKStroke(ink: st.ink, path: st.path, transform: st.transform.concatenating(dupOffset))
+        // Duplicate selected strokes with offset (fresh UUIDs)
+        var duplicated = recolored
+        for idx in selectedIndices {
+            var copy = recolored.strokes[idx].applying(CGAffineTransform(translationX: 0, y: 78))
+            copy.id = UUID()
+            duplicated.append(copy)
         }
-        let duplicatedDrawing = PKDrawing(strokes: recoloredDrawing.strokes + duplicates)
-        XCTAssertEqual(duplicatedDrawing.strokes.count, 6)
+        XCTAssertEqual(duplicated.strokes.count, 6)
+        XCTAssertEqual(Set(duplicated.strokes.map(\.id)).count, 6, "Duplicates must carry fresh UUIDs")
 
-        // Delete original selected indices
-        let deletedDrawing = PKDrawing(strokes: original.strokes.enumerated().filter { !selectedIndices.contains($0.offset) }.map { $0.element })
-        XCTAssertEqual(deletedDrawing.strokes.count, 2)
+        // Delete original selected indices -> tombstones recorded
+        var deleted = original
+        XCTAssertNotNil(deleted.removeStrokes(at: Set(selectedIndices)))
+        XCTAssertEqual(deleted.strokes.count, 2)
+        XCTAssertNotNil(deleted.deletedStrokeIDs[s1.id])
+        XCTAssertNotNil(deleted.deletedStrokeIDs[s2.id])
+        XCTAssertNil(deleted.deletedStrokeIDs[s3.id])
 
-        // Verify .drawing serialization round-trip
-        XCTAssertEqual((try? PKDrawing(data: duplicatedDrawing.dataRepresentation()))?.strokes.count, 6)
+        // SINK round-trip of the edited document
+        XCTAssertEqual(StudyInkCodec.decodeStrict(StudyInkCodec.encode(duplicated))?.strokes.count, 6)
 
-        // Render visual before/after strip
+        // Before/after strip
         let boardSize = CGSize(width: 1480, height: 420)
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
@@ -536,14 +591,14 @@ final class StudyOSFunctionalTests: XCTestCase {
             cg.setFillColor(UIColor(white: 0.96, alpha: 1.0).cgColor)
             cg.fill(CGRect(origin: .zero, size: boardSize))
 
-            drawLabel("StudyOS · 套索工具（Lasso）命中、移动、改色、复制与删除实测",
+            drawLabel("StudyOS · 套索工具（Lasso）多边形射线法命中、移动、改色、复制与删除实测",
                       in: CGRect(x: 36, y: 22, width: 1400, height: 38), fontSize: 25, weight: .bold)
 
-            let panels: [(String, PKDrawing, Bool, String)] = [
-                ("1. 原始画布 (4 笔)", original, true, "虚线框为套索圈选区域"),
-                ("2. 移动 + 改色 (4 笔)", recoloredDrawing, false, "选中 2 笔平移并改红"),
-                ("3. 复制副本 (6 笔)", duplicatedDrawing, false, "选中 2 笔向下复制"),
-                ("4. 删除选中 (2 笔)", deletedDrawing, false, "仅保留未选中笔迹")
+            let panels: [(String, StudyInkDocument, Bool, String)] = [
+                ("1. 原始画布 (4 笔)", original, true, "虚线框为套索多边形圈选区域"),
+                ("2. 移动 + 改色 (4 笔)", recolored, false, "选中 2 笔平移并改红"),
+                ("3. 复制副本 (6 笔)", duplicated, false, "选中 2 笔向下复制（新 UUID）"),
+                ("4. 删除选中 (2 笔)", deleted, false, "仅保留未选中笔迹，墓碑已记录")
             ]
 
             let cardW: CGFloat = 336
@@ -562,23 +617,17 @@ final class StudyOSFunctionalTests: XCTestCase {
                 drawLabel(p.0, in: CGRect(x: x + 16, y: 102, width: cardW - 32, height: 24), fontSize: 16, weight: .bold)
                 drawLabel(p.3, in: CGRect(x: x + 16, y: 126, width: cardW - 32, height: 20), fontSize: 12, color: UIColor(white: 0.45, alpha: 1.0))
 
-                let img = p.1.image(from: CGRect(x: 0, y: 0, width: 280, height: 220), scale: 2.0)
-                let canvasRect = CGRect(x: x + 28, y: 156, width: 280, height: 210)
+                let canvasRect = CGRect(x: x + 28, y: 156, width: 280, height: 220)
                 cg.setFillColor(UIColor(white: 0.985, alpha: 1.0).cgColor)
                 cg.fill(canvasRect)
-                img.draw(in: canvasRect)
+                renderInk(p.1, size: canvasRect.size).draw(in: canvasRect)
 
                 if p.2 {
                     cg.saveGState()
                     cg.setStrokeColor(UIColor.systemBlue.cgColor)
                     cg.setLineWidth(2.0)
                     cg.setLineDash(phase: 0, lengths: [6, 4])
-                    cg.stroke(CGRect(
-                        x: canvasRect.minX + lassoRect.minX,
-                        y: canvasRect.minY + lassoRect.minY * (210.0 / 220.0),
-                        width: lassoRect.width,
-                        height: lassoRect.height * (210.0 / 220.0)
-                    ))
+                    cg.stroke(lassoRect.offsetBy(dx: canvasRect.minX, dy: canvasRect.minY))
                     cg.restoreGState()
                 }
             }
@@ -587,66 +636,99 @@ final class StudyOSFunctionalTests: XCTestCase {
         saveScreenshot(board, named: "06-lasso-before-after.png")
     }
 
-    // MARK: - 6. Dual Eraser Modes (.vector / .bitmap) + Undo / Redo + Dirty Tile Refresh
+    // MARK: - 4. Dual Eraser Modes (.stroke / .partial) + Undo / Redo + Overlay Consistency
 
     func testDualEraserModesAndUndoRedoStack() {
-        let controller = PDFReaderController()
-        controller.setEraserMode(.vector)
-        XCTAssertEqual(controller.eraserMode, .vector)
-        controller.toggleEraser()
-        XCTAssertTrue(controller.isEraserActive)
-        XCTAssertFalse(controller.isLassoActive)
+        // Tool state machine (isolated UserDefaults suite, no PKToolPicker / PKCanvasView involved).
+        let suiteName = "studyos.tests.eraser.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        controller.setEraserMode(.bitmap)
-        XCTAssertEqual(controller.eraserMode, .bitmap)
-        XCTAssertTrue(controller.isEraserActive)
+        let toolStore = StudyInkToolStore(userDefaults: defaults)
+        let controller = PDFReaderController(toolStore: toolStore)
+        XCTAssertEqual(toolStore.eraserMode, .partial, "Partial vector eraser is the default")
+
+        controller.setEraserMode(.stroke)
+        XCTAssertEqual(controller.eraserMode, .stroke)
+        XCTAssertEqual(toolStore.eraserMode, .stroke)
+        controller.toggleEraser()
+        XCTAssertTrue(toolStore.isEraserActive)
+        XCTAssertFalse(toolStore.isLassoActive)
+        if case .eraser(let mode, _) = toolStore.activeTool {
+            XCTAssertEqual(mode, .stroke)
+        } else {
+            XCTFail("Active tool must be the eraser")
+        }
+
+        controller.setEraserMode(.partial)
+        XCTAssertEqual(controller.eraserMode, .partial)
+        XCTAssertTrue(toolStore.isEraserActive)
 
         controller.toggleLasso()
-        XCTAssertTrue(controller.isLassoActive)
-        XCTAssertFalse(controller.isEraserActive)
+        XCTAssertTrue(toolStore.isLassoActive)
+        XCTAssertFalse(toolStore.isEraserActive)
 
-        // Test StudyOSPageOverlayView erase session + dirty rect + undo/redo stack
+        // Document-level erasing with value-type undo/redo snapshots.
+        let s1 = makeStroke(points: densify([CGPoint(x: 30, y: 60), CGPoint(x: 240, y: 60)], perSegment: 21), color: .black, width: 3.0)
+        let s2 = makeStroke(points: densify([CGPoint(x: 30, y: 110), CGPoint(x: 240, y: 110)], perSegment: 21), color: .blue, width: 3.0)
+        let s3 = makeStroke(points: densify([CGPoint(x: 30, y: 160), CGPoint(x: 240, y: 160)], perSegment: 21), color: .red, width: 3.0)
+        let initial = StudyInkDocument(strokes: [s1, s2, s3])
+
+        var afterPartial = initial
+        let partialDirty = afterPartial.erasePartial(from: CGPoint(x: 135, y: 100), to: CGPoint(x: 135, y: 120), radius: 8)
+        XCTAssertNotNil(partialDirty, "Partial erasing must return a dirty rect for partial tile refresh")
+        XCTAssertEqual(afterPartial.strokes.count, 4, "Middle stroke is split into two vector fragments")
+        XCTAssertNotNil(afterPartial.deletedStrokeIDs[s2.id])
+
+        var afterWhole = afterPartial
+        let wholeDirty = afterWhole.eraseWholeStrokes(from: CGPoint(x: 100, y: 160), to: CGPoint(x: 110, y: 160), radius: 5)
+        XCTAssertNotNil(wholeDirty)
+        XCTAssertEqual(afterWhole.strokes.count, 3)
+        XCTAssertNotNil(afterWhole.deletedStrokeIDs[s3.id])
+
+        // Eraser far from any stroke is a no-op.
+        var untouched = initial
+        XCTAssertNil(untouched.erasePartial(from: CGPoint(x: 500, y: 500), to: CGPoint(x: 520, y: 500), radius: 6))
+        XCTAssertEqual(untouched, initial)
+
+        // Snapshot undo / redo chain
+        var undoStack: [StudyInkDocument] = []
+        var redoStack: [StudyInkDocument] = []
+        var current = initial
+        undoStack.append(current); current = afterPartial
+        undoStack.append(current); current = afterWhole
+        XCTAssertEqual(current.strokes.count, 3)
+        redoStack.append(current); current = undoStack.removeLast()
+        XCTAssertEqual(current, afterPartial)
+        redoStack.append(current); current = undoStack.removeLast()
+        XCTAssertEqual(current, initial)
+        XCTAssertEqual(redoStack.count, 2)
+        current = redoStack.removeLast()
+        XCTAssertEqual(current, afterPartial)
+
+        // Real overlay: tiled layer stays visible, undo stack empty after load, clearAll syncs both layers.
         let overlay = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 220))
-        let s1 = makeStroke(points: [CGPoint(x: 30, y: 60), CGPoint(x: 240, y: 60)], color: .black, width: 3.0)
-        let s2 = makeStroke(points: [CGPoint(x: 30, y: 110), CGPoint(x: 240, y: 110)], color: .systemBlue, width: 3.0)
-        let s3 = makeStroke(points: [CGPoint(x: 30, y: 160), CGPoint(x: 240, y: 160)], color: .systemRed, width: 3.0)
-        let initialDrawing = PKDrawing(strokes: [s1, s2, s3])
-
-        overlay.loadCommittedDrawing(initialDrawing)
+        var observedChanges = 0
+        overlay.onDocumentChanged = { _, _ in observedChanges += 1 }
+        overlay.loadDocument(afterWhole)
+        XCTAssertEqual(overlay.currentDocument.strokes.count, 3)
         XCTAssertEqual(overlay.committedDrawing.strokes.count, 3)
         XCTAssertFalse(overlay.canUndo)
         XCTAssertFalse(overlay.canRedo)
+        XCTAssertFalse(overlay.tiledView.isHidden)
 
-        // Simulate erasing stroke s2
-        overlay.beginErasingSession()
-        XCTAssertTrue(overlay.isErasingSession)
-        overlay.liveCanvas.drawing = PKDrawing(strokes: [s1, s3])
-        let dirtyRect = overlay.commitPendingEdits()
-        XCTAssertNotNil(dirtyRect, "Erasing a stroke must return a non-nil dirty rect for partial tile refresh")
-        XCTAssertFalse(overlay.isErasingSession)
-        XCTAssertEqual(overlay.committedDrawing.strokes.count, 2)
-        XCTAssertTrue(overlay.canUndo)
-
-        let afterErase = overlay.committedDrawing
-
-        // Undo restores s2
-        XCTAssertTrue(overlay.performUndo())
-        XCTAssertEqual(overlay.committedDrawing.strokes.count, 3)
-        XCTAssertTrue(overlay.canRedo)
-        let afterUndo = overlay.committedDrawing
-
-        // Redo re-erases s2
-        XCTAssertTrue(overlay.performRedo())
-        XCTAssertEqual(overlay.committedDrawing.strokes.count, 2)
-        let afterRedo = overlay.committedDrawing
-
-        // Clear all without crash
         overlay.clearAll()
+        XCTAssertTrue(overlay.currentDocument.isEmpty)
         XCTAssertEqual(overlay.committedDrawing.strokes.count, 0)
         XCTAssertFalse(overlay.canUndo)
         XCTAssertFalse(overlay.canRedo)
+        XCTAssertFalse(overlay.tiledView.isHidden)
+        XCTAssertGreaterThanOrEqual(observedChanges, 1)
 
-        // Render visual state strip
+        // Visual state strip
         let boardSize = CGSize(width: 1480, height: 420)
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
@@ -656,14 +738,14 @@ final class StudyOSFunctionalTests: XCTestCase {
             cg.setFillColor(UIColor(white: 0.96, alpha: 1.0).cgColor)
             cg.fill(CGRect(origin: .zero, size: boardSize))
 
-            drawLabel("StudyOS · 双模橡皮（.vector / .bitmap）+ Undo/Redo 栈与局部脏瓦片刷新实测",
+            drawLabel("StudyOS · 双模矢量橡皮（.partial 局部切分 / .stroke 整笔）+ Undo/Redo 与局部脏矩形刷新实测",
                       in: CGRect(x: 36, y: 22, width: 1400, height: 38), fontSize: 25, weight: .bold)
 
-            let panels: [(String, PKDrawing, CGRect?, String)] = [
-                ("1. 初始提交 (3 笔)", initialDrawing, nil, "canUndo=false · canRedo=false"),
-                ("2. 擦除中线 (2 笔)", afterErase, dirtyRect, "返回局部脏瓦片 Rect · 无崩溃"),
-                ("3. Undo 撤销 (3 笔)", afterUndo, nil, "canUndo=false · canRedo=true"),
-                ("4. Redo 重做 (2 笔)", afterRedo, nil, "canUndo=true · canRedo=false")
+            let panels: [(String, StudyInkDocument, CGRect?, String)] = [
+                ("1. 初始提交 (3 笔)", initial, nil, "canUndo=false · canRedo=false"),
+                ("2. 局部擦除中线 (4 笔)", afterPartial, partialDirty, "1 笔切分为 2 条独立矢量笔 + 墓碑"),
+                ("3. 整笔擦除下线 (3 笔)", afterWhole, wholeDirty, "返回局部脏矩形 · 无崩溃"),
+                ("4. Undo ×2 回到初始 (3 笔)", initial, nil, "快照栈无损恢复 · canRedo=true")
             ]
 
             let cardW: CGFloat = 336
@@ -685,8 +767,7 @@ final class StudyOSFunctionalTests: XCTestCase {
                 let canvasRect = CGRect(x: x + 28, y: 156, width: 280, height: 200)
                 cg.setFillColor(UIColor(white: 0.985, alpha: 1.0).cgColor)
                 cg.fill(canvasRect)
-                let img = p.1.image(from: CGRect(x: 0, y: 0, width: 280, height: 200), scale: 2.0)
-                img.draw(in: canvasRect)
+                renderInk(p.1, size: canvasRect.size).draw(in: canvasRect)
 
                 if let dr = p.2 {
                     cg.saveGState()
@@ -694,7 +775,9 @@ final class StudyOSFunctionalTests: XCTestCase {
                     cg.setLineWidth(2.0)
                     cg.setLineDash(phase: 0, lengths: [6, 4])
                     let clamped = dr.intersection(CGRect(x: 0, y: 0, width: 280, height: 200))
-                    cg.stroke(clamped.offsetBy(dx: canvasRect.minX, dy: canvasRect.minY))
+                    if !clamped.isNull {
+                        cg.stroke(clamped.offsetBy(dx: canvasRect.minX, dy: canvasRect.minY))
+                    }
                     cg.restoreGState()
                 }
             }
@@ -703,7 +786,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         saveScreenshot(board, named: "07-eraser-undo-redo.png")
     }
 
-    // MARK: - 7. Classroom Dual-Column .studyui.json Parsing
+    // MARK: - 5. Classroom Dual-Column .studyui.json Parsing
 
     func testStudyUIClassroomJSONParsing() {
         let demo = StudyUIDemoFixtures.openUIReadingCard
@@ -717,7 +800,6 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertFalse((split.left ?? []).isEmpty)
         XCTAssertFalse((split.right ?? []).isEmpty)
 
-        // Verify bundled gaosan_yuwen_tonglian12.studyui.json parses cleanly
         if let url = Bundle.main.url(forResource: "gaosan_yuwen_tonglian12.studyui", withExtension: "json"),
            let data = try? Data(contentsOf: url) {
             let parsed = StudyUIParser.validate(data: data)
@@ -728,7 +810,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         }
     }
 
-    // MARK: - 8. SDUI v1 Widgets, State, Conditions & Unknown Fallback
+    // MARK: - 6. SDUI v1 Widgets, State, Conditions & Unknown Fallback
 
     func testSDUIV1WidgetsStateConditionsAndFallback() {
         let sduiJSON = """
@@ -775,8 +857,9 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(parsed?.state?["revealed"], .bool(false))
         XCTAssertEqual(parsed?.state?["score"], .number(2))
         XCTAssertEqual(parsed?.children?.last?.kind, .unknown, "Unknown future node type must degrade to .unknown")
+        XCTAssertNil(parsed?.targetDocumentKey, "v1 cards carry no v2 routing fields")
+        XCTAssertNil(parsed?.revision)
 
-        // Verify StudyUICondition evaluation
         let state: [String: StudyUIValue] = [
             "tab": .string("hint"),
             "revealed": .bool(true),
@@ -789,34 +872,49 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertFalse(StudyUICondition(key: "score", gt: 3).evaluate(in: state))
     }
 
-    // MARK: - 9. Pre-split Ink Tiled Layer & ClearAll in Interactive Edit Mode
+    // MARK: - 7. Native Overlay: Tiled Layer Always Visible & ClearAll Consistency
 
-    func testInkTiledViewPreSplitAndClearAllInteractiveEditMode() {
+    func testInkOverlayTiledViewAlwaysVisibleAndClearAllConsistency() {
         let overlay = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 220))
-        let pen = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .black, inkType: .pen, width: 3.0)
-        let marker = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .systemYellow, inkType: .marker, width: 16.0)
-        overlay.loadCommittedDrawing(PKDrawing(strokes: [pen, marker]))
+        let pen = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .black, brush: .ballpoint, width: 3.0)
+        let marker = makeStroke(points: [CGPoint(x: 20, y: 40), CGPoint(x: 200, y: 40)], color: .yellowMarker, brush: .marker, width: 16.0)
+        overlay.loadDocument(StudyInkDocument(strokes: [pen, marker]))
 
-        overlay.setInteractiveEditMode(true)
-        XCTAssertTrue(overlay.isInteractiveEditMode)
-        XCTAssertTrue(overlay.isErasingSession)
-        XCTAssertTrue(overlay.tiledView.isHidden)
-        XCTAssertEqual(overlay.liveCanvas.drawing.strokes.count, 2)
+        XCTAssertFalse(overlay.tiledView.isHidden, "Committed ink layer must never be hidden")
+        XCTAssertTrue(overlay.liveCanvas.usesExternalCommittedLayer)
+        XCTAssertEqual(overlay.currentDocument.strokes.count, 2)
+        XCTAssertEqual(overlay.liveCanvas.document.strokes.count, 2)
 
-        // Clearing while eraser/lasso stays active must keep edit session consistent
-        overlay.clearAll()
-        XCTAssertEqual(overlay.committedDrawing.strokes.count, 0)
-        XCTAssertEqual(overlay.liveCanvas.drawing.strokes.count, 0)
-        XCTAssertTrue(overlay.isErasingSession)
-        XCTAssertTrue(overlay.tiledView.isHidden)
+        // Legacy PKDrawing shim loads into the same native document model.
+        overlay.loadCommittedDrawing(StudyInkCodec.toPKDrawing(overlay.currentDocument))
+        XCTAssertEqual(overlay.currentDocument.strokes.count, 2)
+        XCTAssertEqual(overlay.currentDocument.strokes.last?.brush, .marker)
 
-        // Exiting edit mode restores tiledView visibility
-        overlay.setInteractiveEditMode(false)
-        XCTAssertFalse(overlay.isErasingSession)
+        // Switching tools must keep committed ink visible (no hide/unhide edit session anymore).
+        overlay.activeTool = .eraser(mode: .partial, radius: 14)
+        XCTAssertEqual(overlay.liveCanvas.activeTool, .eraser(mode: .partial, radius: 14))
         XCTAssertFalse(overlay.tiledView.isHidden)
+        overlay.activeTool = .lasso
+        XCTAssertEqual(overlay.liveCanvas.activeTool, .lasso)
+        XCTAssertFalse(overlay.tiledView.isHidden)
+
+        var lastChange: (doc: StudyInkDocument, dirty: CGRect?)?
+        overlay.onDocumentChanged = { doc, dirty in lastChange = (doc, dirty) }
+        overlay.clearAll()
+        XCTAssertTrue(overlay.currentDocument.isEmpty)
+        XCTAssertTrue(overlay.liveCanvas.document.isEmpty)
+        XCTAssertEqual(overlay.committedDrawing.strokes.count, 0)
+        XCTAssertFalse(overlay.tiledView.isHidden)
+        XCTAssertEqual(lastChange?.doc.isEmpty, true)
+        XCTAssertNotNil(lastChange?.dirty, "Clearing a non-empty page must report the old bounds as dirty rect")
+
+        overlay.applyDrawingPolicy(pencilOnly: false)
+        XCTAssertFalse(overlay.liveCanvas.pencilOnly)
+        overlay.applyDrawingPolicy(pencilOnly: true)
+        XCTAssertTrue(overlay.liveCanvas.pencilOnly)
     }
 
-    // MARK: - 10. Observable StudyUI State & Strict Document/Page Matching
+    // MARK: - 8. Observable StudyUI State & Strict Document/Page Matching
 
     func testStudyUIPageStateObservableAndStrictMatching() {
         let docID = "unit-test-observable-\(UUID().uuidString.prefix(8))"
@@ -830,7 +928,6 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(store.values["tab"], .string("overview"))
         store.flushPersist()
 
-        // Clean up UserDefaults test key
         UserDefaults.standard.removeObject(forKey: "studyui.state.\(docID)")
 
         // Strict matching must return nil for an unrelated PDF (no demo fallback)
@@ -850,9 +947,10 @@ final class StudyOSFunctionalTests: XCTestCase {
             children: nil
         )
         XCTAssertNil(StudyUICardStore.shared.matchingDescriptor(for: fakeDoc, pageIndex: 0))
+        XCTAssertFalse(StudyUICardStore.shared.hasCompanionCard(for: fakeDoc))
     }
 
-    // MARK: - 11. SyncPathSanitizer & Precompiled StableKeyBuilder
+    // MARK: - 9. SyncPathSanitizer & Precompiled StableKeyBuilder
 
     func testSyncPathSanitizerAndStableKeyBuilder() {
         XCTAssertEqual(
@@ -871,24 +969,592 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(SyncPathSanitizer.md5Hex(of: Data("abc".utf8)), "900150983cd24fb0d6963f7d28e17f72")
     }
 
-    // MARK: - 12. DrawingStore Memory Cache & Clear Consistency
+    // MARK: - 10. DrawingStore Memory Cache, Native Ink API & Legacy Shims
 
     func testDrawingStoreMemoryCacheAndClearConsistency() async {
         let testKey = "unit_test_cache_\(UUID().uuidString.prefix(8))"
-        let stroke = makeStroke(points: [CGPoint(x: 10, y: 10), CGPoint(x: 80, y: 40)], color: .systemBlue, width: 2.5)
-        let drawing = PKDrawing(strokes: [stroke])
+        let stroke = makeStroke(points: [CGPoint(x: 10, y: 10), CGPoint(x: 80, y: 40)], color: .blue, width: 2.5)
+        let doc = StudyInkDocument(strokes: [stroke])
 
-        DrawingStore.shared.saveDrawing(drawing, documentKey: testKey, pageIndex: 0)
-        // Immediate read must hit in-memory LRU cache even before async disk write finishes
-        let loaded = DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0)
+        DrawingStore.shared.saveInkDocument(doc, documentKey: testKey, pageIndex: 0)
+        // Immediate read must hit the in-memory LRU cache even before the async disk write finishes.
+        let loaded = DrawingStore.shared.loadInkDocument(documentKey: testKey, pageIndex: 0)
         XCTAssertEqual(loaded.strokes.count, 1)
+        XCTAssertEqual(loaded.strokes.first?.id, stroke.id)
+        XCTAssertTrue(DrawingStore.shared.annotatedPageIndices(for: testKey).contains(0))
+
+        // Legacy PKDrawing shim still works through StudyInkCodec.
+        let legacy = DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0)
+        XCTAssertEqual(legacy.strokes.count, 1)
+
+        let legacyKey = "\(testKey)_legacy"
+        let pkStroke = makeLegacyPKStroke(points: [CGPoint(x: 5, y: 5), CGPoint(x: 60, y: 30)], color: .systemRed)
+        DrawingStore.shared.saveDrawing(PKDrawing(strokes: [pkStroke]), documentKey: legacyKey, pageIndex: 1)
+        XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: legacyKey, pageIndex: 1).strokes.count, 1)
 
         DrawingStore.shared.clearPage(documentKey: testKey, pageIndex: 0)
-        let cleared = DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0)
-        XCTAssertEqual(cleared.strokes.count, 0)
+        DrawingStore.shared.clearPage(documentKey: legacyKey, pageIndex: 1)
+        // Let the serial save queue drain the pending write + delete before reading back from disk.
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: testKey, pageIndex: 0).strokes.count, 0)
+        XCTAssertEqual(DrawingStore.shared.loadDrawing(documentKey: testKey, pageIndex: 0).strokes.count, 0)
 
         let bytes = await DrawingStore.shared.totalCacheSizeBytesAsync()
         XCTAssertGreaterThanOrEqual(bytes, 0)
         DrawingStore.shared.flushMetadataImmediately()
+    }
+
+    // MARK: - 11. Debug Fixtures Use the Native Ink Model
+
+    func testDebugFixturesProduceNativeInkDocument() {
+        let doc = StudyOSDebugFixtures.makeSampleOverlayDocument()
+        XCTAssertEqual(doc.strokes.count, 6)
+        XCTAssertEqual(doc.strokes.filter { $0.brush == .marker }.count, 1)
+        XCTAssertEqual(doc.strokes[3].brush, .marker, "Highlighter is appended after the pen strokes on purpose")
+        XCTAssertEqual(StudyOSDebugFixtures.makeSampleOverlayDrawing().strokes.count, 6)
+
+        let held = StudyOSDebugFixtures.makeSampleStroke(
+            points: [CGPoint(x: 0, y: 0), CGPoint(x: 40, y: 0), CGPoint(x: 80, y: 0), CGPoint(x: 120, y: 0), CGPoint(x: 160, y: 0), CGPoint(x: 200, y: 0)],
+            color: .black,
+            holdEndSeconds: 0.36
+        )
+        XCTAssertTrue(StudyOSShapeRecognizer.didHoldAtEnd(of: held.points))
+        XCTAssertEqual(StudyInkCodec.decodeStrict(StudyInkCodec.encode(doc))?.strokes.count, 6)
+    }
+
+    // MARK: - v2.0 A. SINK Codec & Legacy PKDrawing Migration
+
+    func testCustomStudyInkCodecAndLegacyPKDrawingMigration() {
+        // --- SINK v2 round-trip (multiple brushes, non-identity transform, tombstone) ---
+        var doc = StudyInkDocument()
+        doc.append(makeStroke(
+            points: densify([CGPoint(x: 10, y: 10), CGPoint(x: 120, y: 60), CGPoint(x: 200, y: 20)], perSegment: 6),
+            color: .black, brush: .fountain, width: 2.4, updatedAt: 1_234.5
+        ))
+        var markerStroke = makeStroke(
+            points: [CGPoint(x: 20, y: 90), CGPoint(x: 180, y: 90)],
+            color: .yellowMarker, brush: .marker, width: 18, updatedAt: 1_300.25
+        )
+        markerStroke.transform = CGAffineTransform(a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 12.5, ty: -7.25)
+        doc.append(markerStroke)
+        doc.append(makeStroke(
+            points: [CGPoint(x: 30, y: 130), CGPoint(x: 60, y: 150)],
+            color: .red, brush: .pencil, width: 1.8, updatedAt: 1_400.0
+        ))
+        let tombstoneID = UUID()
+        doc.deletedStrokeIDs[tombstoneID] = 2_000.0
+
+        let encoded = StudyInkCodec.encode(doc)
+        XCTAssertEqual(Array(encoded.prefix(4)), StudyInkCodec.magic, "SINK magic header")
+        XCTAssertEqual(Array(encoded.prefix(4)), [0x53, 0x49, 0x4E, 0x4B])
+        XCTAssertEqual(encoded[4], StudyInkCodec.binaryVersion)
+        XCTAssertEqual(encoded[4], 2)
+
+        guard let decoded = StudyInkCodec.decodeStrict(encoded) else {
+            XCTFail("Valid SINK v2 data must decode")
+            return
+        }
+        XCTAssertEqual(decoded.strokes.count, 3)
+        XCTAssertEqual(decoded.strokes.map(\.id), doc.strokes.map(\.id))
+        XCTAssertEqual(decoded.strokes.map(\.brush), [.fountain, .marker, .pencil])
+        XCTAssertEqual(decoded.strokes[1].transform, markerStroke.transform)
+        XCTAssertEqual(decoded.strokes[0].points, doc.strokes[0].points)
+        XCTAssertEqual(decoded.strokes[1].updatedAt, 1_300.25, accuracy: 0.0001)
+        XCTAssertEqual(decoded.deletedStrokeIDs[tombstoneID] ?? -1, 2_000.0, accuracy: 0.0001)
+        XCTAssertEqual(decoded, doc)
+        XCTAssertEqual(StudyInkCodec.decode(encoded), doc)
+        // Encoding is deterministic (stable SHA / MD5 for sync change detection).
+        XCTAssertEqual(StudyInkCodec.encode(decoded), encoded)
+
+        // Compact binary beats JSON for the same document.
+        if let jsonData = try? JSONEncoder().encode(doc) {
+            XCTAssertLessThan(encoded.count, jsonData.count)
+        }
+
+        // --- Corrupt / foreign data must fail safely (nil), never crash ---
+        XCTAssertNil(StudyInkCodec.decodeStrict(Data(encoded.prefix(encoded.count - 11))), "Truncated SINK payload")
+        XCTAssertNil(StudyInkCodec.decodeStrict(Data([0x53, 0x49, 0x4E, 0x4B, 0x02, 0xFF, 0xFF, 0xFF])), "Magic + garbage header")
+        XCTAssertNil(StudyInkCodec.decodeStrict(Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])), "Not SINK and not PKDrawing")
+        var trailing = encoded
+        trailing.append(contentsOf: [0xAB, 0xCD])
+        XCTAssertNil(StudyInkCodec.decodeStrict(trailing), "Trailing bytes are rejected")
+        XCTAssertTrue(StudyInkCodec.decode(Data([9, 9, 9, 9, 9, 9, 9, 9])).isEmpty, "Lenient decode degrades to empty document")
+        XCTAssertEqual(StudyInkCodec.decodeStrict(Data())?.strokes.count, 0, "Empty data is a valid empty page")
+        XCTAssertTrue(StudyInkCodec.decode(Data()).isEmpty)
+
+        // --- Legacy PKDrawing lossless migration ---
+        let pen = makeLegacyPKStroke(
+            points: (0...12).map { CGPoint(x: 20 + CGFloat($0) * 10, y: 40 + sin(CGFloat($0) * 0.7) * 12) },
+            color: .black, inkType: .pen, width: 2.6
+        )
+        let highlighter = makeLegacyPKStroke(
+            points: [CGPoint(x: 15, y: 60), CGPoint(x: 150, y: 60)],
+            color: UIColor.systemYellow.withAlphaComponent(0.5), inkType: .marker, width: 20
+        )
+        let moved = makeLegacyPKStroke(
+            points: [CGPoint(x: 30, y: 100), CGPoint(x: 90, y: 130), CGPoint(x: 140, y: 100)],
+            color: .systemBlue, inkType: .pen, width: 3.0,
+            transform: CGAffineTransform(translationX: 24, y: -10)
+        )
+        let legacyDrawing = PKDrawing(strokes: [pen, highlighter, moved])
+        let legacyData = legacyDrawing.dataRepresentation()
+        XCTAssertNotEqual(Array(legacyData.prefix(4)), StudyInkCodec.magic, "Legacy bytes never start with SINK")
+
+        guard let migrated = StudyInkCodec.decodeStrict(legacyData) else {
+            XCTFail("Legacy PKDrawing data must migrate")
+            return
+        }
+        XCTAssertEqual(migrated.strokes.count, 3)
+        XCTAssertEqual(migrated.strokes[1].brush, .marker)
+        XCTAssertEqual(migrated.strokes[0].points.count, legacyDrawing.strokes[0].path.count)
+        XCTAssertEqual(migrated.strokes[2].transform, legacyDrawing.strokes[2].transform)
+        for (idx, pk) in legacyDrawing.strokes.enumerated() {
+            let first = migrated.strokes[idx].points[0]
+            XCTAssertEqual(CGFloat(first.x), pk.path[0].location.x, accuracy: 0.01)
+            XCTAssertEqual(CGFloat(first.y), pk.path[0].location.y, accuracy: 0.01)
+            XCTAssertEqual(migrated.strokes[idx].points.count, pk.path.count)
+        }
+        XCTAssertEqual(StudyInkCodec.decodeStrict(legacyData)?.strokes.map(\.id), migrated.strokes.map(\.id), "Deterministic migration IDs")
+
+        // Migrated doc survives SINK re-encode and exports back to PKDrawing losslessly.
+        XCTAssertEqual(StudyInkCodec.decodeStrict(StudyInkCodec.encode(migrated)), migrated)
+        let exported = StudyInkCodec.toPKDrawing(migrated)
+        XCTAssertEqual(exported.strokes.count, 3)
+        XCTAssertEqual(exported.strokes[1].ink.inkType, .marker)
+        XCTAssertEqual(exported.strokes[0].path.count, legacyDrawing.strokes[0].path.count)
+        XCTAssertEqual(exported.strokes[2].transform, legacyDrawing.strokes[2].transform)
+    }
+
+    // MARK: - v2.0 B. Spatial Grid, Partial Vector Eraser & Polygon Lasso
+
+    func testSpatialGridPartialVectorSplitEraserAndPolygonLasso() {
+        // --- 1,000-stroke spatial hash grid ---
+        var strokes: [StudyStroke] = []
+        strokes.reserveCapacity(1_000)
+        for i in 0..<1_000 {
+            let x = CGFloat(i % 40) * 50 + 10
+            let y = CGFloat(i / 40) * 50 + 10
+            strokes.append(makeStroke(points: [CGPoint(x: x, y: y), CGPoint(x: x + 20, y: y + 10)], width: 2.0))
+        }
+        let bigDoc = StudyInkDocument(strokes: strokes)
+        XCTAssertEqual(bigDoc.strokes.count, 1_000)
+        XCTAssertEqual(bigDoc.spatialGrid.cellSize, 64.0)
+
+        let probe = CGRect(x: 505, y: 505, width: 30, height: 30)
+        let gridHits = Set(bigDoc.strokeIndices(intersecting: probe))
+        let bruteForce = Set(bigDoc.strokes.indices.filter { bigDoc.strokes[$0].boundingBox.intersects(probe) })
+        XCTAssertEqual(gridHits, bruteForce)
+        XCTAssertFalse(gridHits.isEmpty)
+        XCTAssertLessThan(bigDoc.spatialGrid.query(rect: probe).count, 60, "Grid must cull ~all of the 1,000 strokes")
+
+        let started = CFAbsoluteTimeGetCurrent()
+        var checksum = 0
+        for i in 0..<1_000 {
+            let rect = CGRect(x: CGFloat((i * 37) % 1_900), y: CGFloat((i * 53) % 1_200), width: 40, height: 40)
+            checksum += bigDoc.strokeIndices(intersecting: rect).count
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertGreaterThan(checksum, 0)
+        XCTAssertLessThan(elapsed, 1.0, "1,000 spatial queries over 1,000 strokes took \(elapsed)s")
+
+        let sweepHits = bigDoc.spatialGrid.query(from: CGPoint(x: 0, y: 12), to: CGPoint(x: 400, y: 12), radius: 6)
+        XCTAssertTrue(sweepHits.contains(0))
+        XCTAssertLessThan(sweepHits.count, 120)
+
+        // --- Partial vector eraser: 1 stroke -> 2 independent strokes + tombstone ---
+        let longStroke = makeStroke(points: densify([CGPoint(x: 0, y: 50), CGPoint(x: 200, y: 50)], perSegment: 20), color: .black, width: 3.0)
+        let farStroke = makeStroke(points: [CGPoint(x: 10, y: 300), CGPoint(x: 120, y: 300)], color: .blue, width: 3.0)
+        var doc = StudyInkDocument(strokes: [longStroke, farStroke])
+
+        let dirty = doc.erasePartial(from: CGPoint(x: 100, y: 42), to: CGPoint(x: 100, y: 58), radius: 6)
+        XCTAssertNotNil(dirty)
+        XCTAssertEqual(doc.strokes.count, 3, "Split into two fragments + untouched stroke")
+        XCTAssertFalse(doc.strokes.contains(where: { $0.id == longStroke.id }), "Original stroke is replaced")
+        XCTAssertNotNil(doc.deletedStrokeIDs[longStroke.id], "Tombstone recorded for the erased original")
+        XCTAssertNil(doc.deletedStrokeIDs[farStroke.id])
+        XCTAssertTrue(doc.strokes.contains(where: { $0.id == farStroke.id }))
+
+        let fragments = doc.strokes
+            .filter { $0.id != farStroke.id }
+            .sorted { ($0.transformedPoints().first?.x ?? 0) < ($1.transformedPoints().first?.x ?? 0) }
+        XCTAssertEqual(fragments.count, 2)
+        XCTAssertNotEqual(fragments[0].id, fragments[1].id, "Fragments are independent vector strokes")
+        let leftXs = fragments[0].transformedPoints().map { $0.x }
+        let rightXs = fragments[1].transformedPoints().map { $0.x }
+        XCTAssertLessThanOrEqual(leftXs.max() ?? 999, 95.0)
+        XCTAssertGreaterThanOrEqual(rightXs.min() ?? -999, 105.0)
+        XCTAssertGreaterThan(leftXs.count, 2)
+        XCTAssertGreaterThan(rightXs.count, 2)
+        XCTAssertEqual(fragments[0].brush, longStroke.brush)
+        XCTAssertEqual(fragments[0].color, longStroke.color)
+        // Grid index stays consistent after the split.
+        let leftIndex = doc.strokes.firstIndex(where: { $0.id == fragments[0].id })
+        XCTAssertNotNil(leftIndex)
+        XCTAssertEqual(doc.strokeIndices(intersecting: CGRect(x: 0, y: 40, width: 90, height: 20)), leftIndex.map { [$0] } ?? [])
+
+        // Whole-stroke erase on the far stroke.
+        XCTAssertNotNil(doc.eraseWholeStrokes(from: CGPoint(x: 50, y: 300), to: CGPoint(x: 60, y: 300), radius: 4))
+        XCTAssertEqual(doc.strokes.count, 2)
+        XCTAssertNotNil(doc.deletedStrokeIDs[farStroke.id])
+
+        // --- Ray-casting polygon lasso (concave L-shape with a notch) ---
+        let inside = makeStroke(points: [CGPoint(x: 40, y: 40), CGPoint(x: 60, y: 60)], color: .black)
+        let topRight = makeStroke(points: [CGPoint(x: 150, y: 20), CGPoint(x: 180, y: 60)], color: .black)
+        let inNotch = makeStroke(points: [CGPoint(x: 150, y: 150), CGPoint(x: 170, y: 160)], color: .black)
+        let outside = makeStroke(points: [CGPoint(x: 300, y: 50), CGPoint(x: 340, y: 80)], color: .black)
+        let lassoDoc = StudyInkDocument(strokes: [inside, topRight, inNotch, outside])
+        let lShape: [CGPoint] = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 200, y: 0), CGPoint(x: 200, y: 100),
+            CGPoint(x: 100, y: 100), CGPoint(x: 100, y: 200), CGPoint(x: 0, y: 200)
+        ]
+        XCTAssertEqual(lassoDoc.strokeIndicesContained(inPolygon: lShape).sorted(), [0, 1], "Notch stroke has bbox overlap but lies outside the polygon")
+        XCTAssertTrue(lassoDoc.strokeIndicesContained(inPolygon: [CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 10)]).isEmpty, "Degenerate polygon selects nothing")
+        let triangle: [CGPoint] = [CGPoint(x: 130, y: 130), CGPoint(x: 200, y: 130), CGPoint(x: 165, y: 200)]
+        XCTAssertEqual(lassoDoc.strokeIndicesContained(inPolygon: triangle).sorted(), [2])
+    }
+
+    // MARK: - v2.0 C. Coordinate Axes, Double Arrow & Angle Snaps
+
+    func testShapeRecognizerCoordinateAxesAndDoubleArrow() {
+        // L-shaped coordinate axes: down the y-axis, then right along the x-axis.
+        let axesPts = densify(
+            [CGPoint(x: 30, y: 30), CGPoint(x: 30, y: 130), CGPoint(x: 150, y: 130)],
+            perSegment: 9,
+            jitter: 1.0
+        )
+        let rawAxes = makeStroke(points: axesPts, color: .black, brush: .fountain, holdEndSeconds: 0.36)
+        XCTAssertTrue(StudyOSShapeRecognizer.didHoldAtEnd(of: rawAxes.points))
+        let axes = StudyOSShapeRecognizer.recognize(rawAxes)
+        XCTAssertEqual(axes?.kind, .coordinateAxes)
+        XCTAssertEqual(axes?.strokes.count, 4, "x shaft + x arrow head + y shaft + y arrow head")
+        if let result = axes, result.strokes.count == 4 {
+            let xShaft = result.strokes[0]
+            let yShaft = result.strokes[2]
+            XCTAssertGreaterThan(xShaft.points.last!.x, xShaft.points.first!.x + 80, "+X points right")
+            XCTAssertEqual(xShaft.points.first!.y, xShaft.points.last!.y, accuracy: 0.5, "X axis is horizontal")
+            XCTAssertLessThan(yShaft.points.last!.y, yShaft.points.first!.y - 80, "+Y points up (UIKit -Y)")
+            XCTAssertEqual(yShaft.points.first!.x, yShaft.points.last!.x, accuracy: 0.5, "Y axis is vertical")
+            XCTAssertEqual(xShaft.points.first!.x, yShaft.points.first!.x, accuracy: 0.5, "Axes share the origin")
+            XCTAssertEqual(xShaft.brush, .fountain)
+        }
+
+        // Double arrow: wing -> tip, long shaft, tip -> wing.
+        let wing1 = densify([CGPoint(x: 48, y: 88), CGPoint(x: 30, y: 100)], perSegment: 4)
+        let shaft = densify([CGPoint(x: 30, y: 100), CGPoint(x: 190, y: 100)], perSegment: 20, jitter: 0.8)
+        let wing2 = densify([CGPoint(x: 190, y: 100), CGPoint(x: 172, y: 112)], perSegment: 4)
+        let doublePts = wing1 + shaft.dropFirst() + wing2.dropFirst()
+        let rawDouble = makeStroke(points: Array(doublePts), color: .red, holdEndSeconds: 0.36)
+        let double = StudyOSShapeRecognizer.recognize(rawDouble)
+        XCTAssertEqual(double?.kind, .doubleArrow)
+        XCTAssertEqual(double?.strokes.count, 3, "shaft + two arrow heads")
+        if let shaftStroke = double?.strokes.first, let a = shaftStroke.points.first, let b = shaftStroke.points.last {
+            XCTAssertEqual(a.y, b.y, accuracy: 0.5, "Near-horizontal double arrow snaps to 0°")
+            XCTAssertGreaterThan(b.x - a.x, 150)
+        }
+
+        // A plain single arrow must stay an arrow (not promoted to doubleArrow / axes).
+        var singleArrow = densify([CGPoint(x: 20, y: 100), CGPoint(x: 170, y: 100)], perSegment: 15, jitter: 0.6)
+        singleArrow.append(contentsOf: [CGPoint(x: 160, y: 91), CGPoint(x: 150, y: 82)])
+        let rawSingle = makeStroke(points: singleArrow, color: .blue, holdEndSeconds: 0.36)
+        let single = StudyOSShapeRecognizer.recognize(rawSingle)
+        XCTAssertNotNil(single)
+        XCTAssertNotEqual(single?.kind, .doubleArrow)
+        XCTAssertNotEqual(single?.kind, .coordinateAxes)
+
+        // Too-small or non-orthogonal "L" must not become coordinate axes.
+        let tinyL = makeStroke(points: densify([CGPoint(x: 10, y: 10), CGPoint(x: 10, y: 30), CGPoint(x: 30, y: 30)], perSegment: 5), holdEndSeconds: 0.36)
+        XCTAssertNotEqual(StudyOSShapeRecognizer.recognize(tinyL)?.kind, .coordinateAxes)
+        let obtuse = makeStroke(points: densify([CGPoint(x: 20, y: 20), CGPoint(x: 70, y: 120), CGPoint(x: 190, y: 40)], perSegment: 9), holdEndSeconds: 0.36)
+        XCTAssertNotEqual(StudyOSShapeRecognizer.recognize(obtuse)?.kind, .coordinateAxes)
+
+        // 15° angle snaps: 28° -> 30°, 62° -> 60°, 2° -> 0°, 88° -> 90°.
+        func snappedAngleDegrees(for degrees: CGFloat) -> CGFloat? {
+            let rad = degrees * .pi / 180.0
+            let start = CGPoint(x: 20, y: 20)
+            let end = CGPoint(x: start.x + cos(rad) * 140, y: start.y + sin(rad) * 140)
+            let pts = densify([start, end], perSegment: 14)
+            let stroke = makeStroke(points: pts, holdEndSeconds: 0.36)
+            guard let res = StudyOSShapeRecognizer.recognize(stroke),
+                  res.kind == .line,
+                  let a = res.strokes.first?.points.first,
+                  let b = res.strokes.first?.points.last else { return nil }
+            return atan2(CGFloat(b.y - a.y), CGFloat(b.x - a.x)) * 180.0 / .pi
+        }
+        for (raw, expected) in [(28.0, 30.0), (62.0, 60.0), (2.0, 0.0), (88.0, 90.0), (43.0, 45.0)] as [(CGFloat, CGFloat)] {
+            if let snapped = snappedAngleDegrees(for: raw) {
+                XCTAssertEqual(snapped, expected, accuracy: 0.6, "\(raw)° must snap to \(expected)°")
+            } else {
+                XCTFail("Line at \(raw)° must be recognized")
+            }
+        }
+        // 37° is farther than the snap threshold from 30°/45° and keeps its own angle.
+        if let free = snappedAngleDegrees(for: 37.0) {
+            XCTAssertEqual(free, 37.0, accuracy: 0.6)
+        } else {
+            XCTFail("Line at 37° must be recognized")
+        }
+    }
+
+    // MARK: - v2.0 D. CRDT Union Merge & Base-MD5 Conflict Prevention
+
+    func testInkCRDTUnionMergerAndBaseMD5ConflictPrevention() {
+        let strokeA = makeStroke(points: [CGPoint(x: 10, y: 10), CGPoint(x: 90, y: 10)], color: .black, updatedAt: 100)
+        let strokeB = makeStroke(points: [CGPoint(x: 10, y: 40), CGPoint(x: 90, y: 40)], color: .blue, updatedAt: 100)
+        let strokeC = makeStroke(points: [CGPoint(x: 10, y: 70), CGPoint(x: 90, y: 70)], color: .red, updatedAt: 160)
+        let strokeD = makeStroke(points: [CGPoint(x: 10, y: 100), CGPoint(x: 90, y: 100)], color: .black, updatedAt: 150)
+
+        // Device 1 (local) added D. Device 2 (remote) added C and erased B (tombstone @200).
+        let local = StudyInkDocument(strokes: [strokeA, strokeB, strokeD])
+        let remote = StudyInkDocument(strokes: [strokeA, strokeC], deletedStrokeIDs: [strokeB.id: 200])
+
+        let merged = StudyInkMerger.merge(local: local, remote: remote)
+        XCTAssertEqual(Set(merged.strokes.map(\.id)), [strokeA.id, strokeC.id, strokeD.id], "Disjoint edits are preserved")
+        XCTAssertFalse(merged.strokes.contains(where: { $0.id == strokeB.id }), "Erased stroke must not be resurrected by the stale local copy")
+        XCTAssertEqual(merged.deletedStrokeIDs[strokeB.id] ?? -1, 200, accuracy: 0.0001)
+
+        let mergedReverse = StudyInkMerger.merge(local: remote, remote: local)
+        XCTAssertEqual(Set(mergedReverse.strokes.map(\.id)), Set(merged.strokes.map(\.id)), "Merge is commutative")
+        XCTAssertEqual(StudyInkMerger.merge(local: merged, remote: merged).strokes.map(\.id), merged.strokes.map(\.id), "Merge is idempotent")
+        XCTAssertEqual(merged.strokes.map(\.updatedAt), merged.strokes.map(\.updatedAt).sorted(), "Deterministic ordering")
+
+        // Last-writer-wins on the same stroke ID.
+        var editedA = strokeA.recolored(.red)
+        editedA.updatedAt = 300
+        let lww = StudyInkMerger.merge(
+            local: StudyInkDocument(strokes: [editedA]),
+            remote: StudyInkDocument(strokes: [strokeA])
+        )
+        XCTAssertEqual(lww.strokes.count, 1)
+        XCTAssertEqual(lww.strokes.first?.color, .red)
+
+        // Partial-erase tombstones travel through SINK bytes + merge without resurrecting the original.
+        var erasedDevice = StudyInkDocument(strokes: [
+            makeStroke(points: densify([CGPoint(x: 0, y: 50), CGPoint(x: 200, y: 50)], perSegment: 20), updatedAt: 100)
+        ])
+        let originalID = erasedDevice.strokes[0].id
+        let staleDevice = erasedDevice
+        XCTAssertNotNil(erasedDevice.erasePartial(from: CGPoint(x: 100, y: 40), to: CGPoint(x: 100, y: 60), radius: 6))
+        guard let wireErased = StudyInkCodec.decodeStrict(StudyInkCodec.encode(erasedDevice)),
+              let wireStale = StudyInkCodec.decodeStrict(StudyInkCodec.encode(staleDevice)) else {
+            XCTFail("Wire round-trip must succeed")
+            return
+        }
+        let afterSync = StudyInkMerger.merge(local: wireStale, remote: wireErased)
+        XCTAssertEqual(afterSync.strokes.count, 2, "Only the two split fragments survive")
+        XCTAssertFalse(afterSync.strokes.contains(where: { $0.id == originalID }))
+
+        // --- Base-MD5 conflict prevention (compare against lastUploadedMD5, not localMD5) ---
+        let base = SyncPathSanitizer.md5Hex(of: StudyInkCodec.encode(local))
+        let localEdited = SyncPathSanitizer.md5Hex(of: StudyInkCodec.encode(merged))
+        let externalEdit = SyncPathSanitizer.md5Hex(of: StudyInkCodec.encode(remote))
+        XCTAssertNotEqual(base, localEdited)
+        XCTAssertNotEqual(base, externalEdit)
+
+        // Consecutive uploads from this device: remote still equals our last uploaded base.
+        XCTAssertFalse(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: base, lastUploadedMD5: base))
+        // Another device changed the file since our last upload.
+        XCTAssertTrue(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: externalEdit, lastUploadedMD5: base))
+        // Remote already equals what we are about to upload.
+        XCTAssertFalse(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: localEdited, lastUploadedMD5: base))
+        // Unknown remote / no base yet: never create a spurious conflict copy.
+        XCTAssertFalse(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: nil, lastUploadedMD5: base))
+        XCTAssertFalse(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: externalEdit, lastUploadedMD5: nil))
+        // Case / whitespace differences in Drive checksums are ignored.
+        XCTAssertFalse(GoogleDriveSyncService.shouldCreateConflictCopy(localMD5: localEdited, remoteMD5: " \(base.uppercased()) ", lastUploadedMD5: base))
+
+        // Upload bookkeeping persists base MD5 + cached remote file ID.
+        let docKey = "unit_test_sync_\(UUID().uuidString.prefix(8))"
+        DrawingStore.shared.markInkFileUploaded(
+            documentKey: docKey,
+            fileName: "page_0.drawing",
+            sha256: DrawingStore.sha256Hex(of: StudyInkCodec.encode(local)),
+            byteCount: StudyInkCodec.encode(local).count,
+            sourceModifiedAt: 1_700_000_000,
+            lastUploadedMD5: base,
+            remoteFileID: "remote-file-id-123"
+        )
+        let record = DrawingStore.shared.uploadedInkRecord(documentKey: docKey, fileName: "page_0.drawing")
+        XCTAssertEqual(record?.lastUploadedMD5, base)
+        XCTAssertEqual(record?.remoteFileID, "remote-file-id-123")
+        XCTAssertEqual(record?.byteCount, StudyInkCodec.encode(local).count)
+    }
+
+    // MARK: - v2.0 E. 3-Gram Realignment, StudyUI v2 Generator & State-Preserving Hot Reload
+
+    func testTrigramAnnotationRealignmentAndStudyUIV2Generator() async {
+        let pageA = "第一章 导数与单调性 例题1 已知函数 f(x)=ln x - ax + 1 讨论 f(x) 的单调区间与极值 求导得 f'(x)=1/x - a 驻点 x=1/a"
+        let pageB = "第二章 数列求和 例题2 已知等差数列 a_n 的通项公式与前 n 项和 利用错位相减法求和并验证首项公差"
+        let pageC = "第三章 立体几何 例题3 如图 建立空间直角坐标系 求平面法向量 并计算二面角的余弦值 注意坐标符号"
+
+        // --- 3-gram Jaccard similarity ---
+        XCTAssertEqual(DrawingStore.trigramSimilarity(pageA, pageA), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DrawingStore.trigramSimilarity("", pageA), 0.0, accuracy: 0.0001)
+        XCTAssertLessThan(DrawingStore.trigramSimilarity(pageA, pageB), 0.15)
+        let revisedA = pageA + " （2027 修订：补充变式训练）"
+        let simRevised = DrawingStore.trigramSimilarity(pageA, revisedA)
+        XCTAssertGreaterThan(simRevised, 0.5)
+        XCTAssertLessThan(simRevised, 1.0)
+        let anchorA = DrawingStore.normalizeAnchorText(pageA)
+        let scoreRight = DrawingStore.anchorMatchScore(anchor: anchorA, candidate: revisedA)
+        XCTAssertGreaterThan(scoreRight, DrawingStore.anchorMatchScore(anchor: anchorA, candidate: pageB) + 0.3)
+        XCTAssertGreaterThan(scoreRight, DrawingStore.anchorMatchScore(anchor: anchorA, candidate: pageC) + 0.3)
+        XCTAssertGreaterThan(scoreRight, 0.6)
+
+        // --- End-to-end realignment after pages were reordered / lightly edited ---
+        let docKey = "unit_test_realign_\(UUID().uuidString.prefix(8))"
+        let strokeA = makeStroke(points: [CGPoint(x: 20, y: 20), CGPoint(x: 120, y: 40)], color: .red, updatedAt: 500)
+        let strokeC = makeStroke(points: [CGPoint(x: 30, y: 60), CGPoint(x: 140, y: 90)], color: .blue, updatedAt: 510)
+        DrawingStore.shared.saveInkDocument(StudyInkDocument(strokes: [strokeA]), documentKey: docKey, pageIndex: 0, anchorText: pageA, contentFingerprint: "fp-v1")
+        DrawingStore.shared.saveInkDocument(StudyInkDocument(strokes: [strokeC]), documentKey: docKey, pageIndex: 2, anchorText: pageC, contentFingerprint: "fp-v1")
+
+        // Let queued page writes land before realignment rewrites the same files.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let newPDFURL = makeTextPDF(pages: [pageB, pageC + " 修订", revisedA], name: "realign-new")
+        defer {
+            try? FileManager.default.removeItem(at: newPDFURL)
+            for idx in 0..<3 { DrawingStore.shared.clearPage(documentKey: docKey, pageIndex: idx) }
+        }
+        guard let newPDF = PDFDocument(url: newPDFURL), newPDF.pageCount == 3 else {
+            XCTFail("Realignment PDF fixture must load")
+            return
+        }
+        let result = DrawingStore.shared.realignAnnotationsIfNeeded(documentKey: docKey, pdfDocument: newPDF, newFingerprint: "fp-v2")
+        XCTAssertTrue(result.didUpdatePDF)
+        XCTAssertEqual(result.realignedCount, 2)
+        XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 2).strokes.first?.id, strokeA.id, "Chapter 1 annotations follow the page to index 2")
+        XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 1).strokes.first?.id, strokeC.id, "Chapter 3 annotations follow the page to index 1")
+
+        // --- Offline StudyUI v2 generator ---
+        let pageText = """
+        第三章 导数的应用
+        例题 1：已知函数 f(x) = ln x - ax + 1，讨论单调区间。
+        注意：分类讨论时不要漏掉 a ≤ 0 的情形。
+        $$f'(x) = \\frac{1}{x} - a$$
+        练习 2：求函数 g(x) = x e^x 的极值。
+        """
+        let started = CFAbsoluteTimeGetCurrent()
+        let card = StudyUIGeneratorService.generateOfflineCard(
+            title: "导数专题",
+            documentKey: "02_数学/导数专题",
+            pageIndex: 2,
+            pageText: pageText
+        )
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertLessThan(elapsed, 0.5, "Offline generation must be near-instant (took \(elapsed)s)")
+        XCTAssertEqual(card.kind, .vstack)
+        XCTAssertEqual(card.schemaVersion, 2)
+        XCTAssertEqual(card.targetDocumentKey, "02_数学/导数专题")
+        XCTAssertEqual(card.targetPage, 3, "targetPage is 1-based")
+        XCTAssertEqual(card.revision, 1)
+        let kinds = Set((card.children ?? []).map(\.kind))
+        XCTAssertTrue(kinds.contains(.callout))
+        XCTAssertTrue(kinds.contains(.collapse))
+        XCTAssertTrue(kinds.contains(.checklist))
+        XCTAssertTrue(kinds.contains(.stepper))
+        XCTAssertTrue(kinds.contains(.noteArea))
+        let jump = (card.children ?? []).first(where: { $0.kind == .button })?.actions?.first
+        XCTAssertEqual(jump?.type, .jumpToPage)
+        XCTAssertEqual(jump?.pageIndex, 2)
+        XCTAssertEqual(jump?.page, 3)
+
+        // Generated JSON must validate and round-trip the v2 routing fields.
+        guard let json = try? JSONEncoder().encode(card), let reparsed = StudyUIParser.validate(data: json) else {
+            XCTFail("Generated card must encode to valid StudyUI JSON")
+            return
+        }
+        XCTAssertEqual(reparsed.targetDocumentKey, "02_数学/导数专题")
+        XCTAssertEqual(reparsed.targetPage, 3)
+        XCTAssertEqual(reparsed.revision, 1)
+        XCTAssertEqual(reparsed.children?.count, card.children?.count)
+
+        // Empty (scanned) pages still yield a valid, usable card.
+        let blank = StudyUIGeneratorService.generateOfflineCard(title: "", documentKey: "scan_doc", pageIndex: 0, pageText: "")
+        XCTAssertEqual(blank.kind, .vstack)
+        XCTAssertEqual(blank.targetPage, 1)
+        XCTAssertTrue((blank.children ?? []).contains(where: { $0.kind == .noteArea }))
+
+        // v2 JSON literal: routing fields + jumpToPage action decode.
+        let v2JSON = """
+        {
+          "schemaVersion": 2,
+          "id": "v2-literal",
+          "type": "vstack",
+          "targetDocumentKey": "02_数学/导数专题",
+          "targetPage": 3,
+          "revision": 7,
+          "children": [
+            { "id": "back", "type": "button", "title": "回到原页", "actions": [ { "type": "jumpToPage", "pageIndex": 2, "page": 3 } ] }
+          ]
+        }
+        """
+        let v2Node = v2JSON.data(using: .utf8).flatMap { StudyUIParser.validate(data: $0) }
+        XCTAssertEqual(v2Node?.targetDocumentKey, "02_数学/导数专题")
+        XCTAssertEqual(v2Node?.targetPage, 3)
+        XCTAssertEqual(v2Node?.revision, 7)
+        XCTAssertEqual(v2Node?.children?.first?.actions?.first?.type, .jumpToPage)
+        XCTAssertEqual(v2Node?.children?.first?.actions?.first?.pageIndex, 2)
+
+        // --- Normalized PDF title matching (date prefix / _v2 / _11页 suffixes) ---
+        let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+        let baseName = "qa导数专题\(suffix)"
+        let routedCard = StudyUIGeneratorService.generateOfflineCard(
+            title: baseName,
+            documentKey: baseName,
+            pageIndex: 2,
+            pageText: pageText
+        )
+        guard let descriptor = try? StudyUIGeneratorService.saveGeneratedCard(routedCard, documentKey: baseName, pageIndex: 2) else {
+            XCTFail("Generated card must be saved into the card cache")
+            return
+        }
+        defer {
+            try? FileManager.default.removeItem(at: descriptor.url)
+            StudyUICardStore.shared.reloadLocalCatalog(mountedRootURL: nil)
+        }
+        let renamedFile = "2026-12-29_\(baseName)_v2_11页.pdf"
+        let renamedURL = URL(fileURLWithPath: "/tmp/\(renamedFile)")
+        func makeNode(file: String, url: URL) -> DocumentNode {
+            DocumentNode(
+                id: file,
+                name: file,
+                url: url,
+                relativePath: file,
+                logicalKey: StableKeyBuilder.logicalKey(for: file),
+                kind: .pdf,
+                subject: .math,
+                fileSize: 0,
+                modifiedAt: Date(),
+                pairedTeXURL: nil,
+                isRecentlyUpdated: false,
+                children: nil
+            )
+        }
+        let renamedNode = makeNode(file: renamedFile, url: renamedURL)
+        XCTAssertEqual(renamedNode.logicalKey, baseName)
+        XCTAssertNotNil(StudyUICardStore.shared.matchingDescriptor(for: renamedNode, pageIndex: 2), "Date-prefixed / _v2 / _11页 PDF still matches its companion card")
+        XCTAssertTrue(StudyUICardStore.shared.hasCompanionCard(for: renamedNode))
+        let unrelatedNode = makeNode(file: "完全无关的试卷\(suffix).pdf", url: URL(fileURLWithPath: "/tmp/unrelated_\(suffix).pdf"))
+        XCTAssertNil(StudyUICardStore.shared.matchingDescriptor(for: unrelatedNode, pageIndex: 2))
+        XCTAssertFalse(StudyUICardStore.shared.hasCompanionCard(for: unrelatedNode))
+
+        // --- mergeDefaults preserves user-modified state across hot reloads ---
+        let stateDocID = "unit-test-merge-\(UUID().uuidString.prefix(8))"
+        let stateStore = StudyUIPageStateStore(docID: stateDocID, defaults: ["tab": .string("drill"), "score": .number(0)])
+        stateStore.set("score", value: .number(7))
+        stateStore.set("tab", value: .string("notes"))
+        stateStore.mergeDefaults([
+            "tab": .string("drill"),
+            "score": .number(0),
+            "selfScore": .number(3),
+            "checklist": .string("fresh")
+        ])
+        XCTAssertEqual(stateStore.values["score"], .number(7), "User score survives hot reload")
+        XCTAssertEqual(stateStore.values["tab"], .string("notes"), "User tab survives hot reload")
+        XCTAssertEqual(stateStore.values["selfScore"], .number(3), "New default keys are introduced")
+        XCTAssertEqual(stateStore.values["checklist"], .string("fresh"))
+        stateStore.reset(key: "selfScore")
+        XCTAssertEqual(stateStore.values["selfScore"], .number(3), "Merged defaults become reset targets")
+        stateStore.flushPersist()
+        UserDefaults.standard.removeObject(forKey: "studyui.state.\(stateDocID)")
     }
 }

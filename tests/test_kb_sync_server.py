@@ -73,12 +73,16 @@ class TestKbSyncServer(unittest.TestCase):
         self.outside_secret = Path(self.tmpdir.name) / "secret.pdf"
         self.outside_secret.write_bytes(b"%PDF-1.4 SECRET")
 
-        # Allowed files (incl. nested and Unicode)
+        # Allowed files (incl. nested, Unicode, and compound *.studyui.json)
         self.allowed_files: dict[str, bytes] = {
             "guide.md": "# 高三物理\n\n牛顿定律".encode("utf-8"),
             "notes.tex": r"\documentclass{article}".encode("utf-8"),
             "view.html": "<html><body>OK</body></html>".encode("utf-8"),
             "物理/力学专题.pdf": b"%PDF-1.4 mechanics content",
+            "StudyOS_Cards/mechanics.studyui.json": json.dumps(
+                {"schemaVersion": 2, "id": "mech-1", "type": "vstack", "title": "力学专题"},
+                ensure_ascii=False,
+            ).encode("utf-8"),
         }
         for rel, content in self.allowed_files.items():
             target = self.root / rel
@@ -95,6 +99,8 @@ class TestKbSyncServer(unittest.TestCase):
             "物理/.secret.pdf": b"%PDF-1.4 hidden nested",
             "readme.txt": b"plain text not allowed",
             "物理/data.json": b"{}",
+            ".studyui.json": b'{"id":"bare","type":"vstack"}',
+            ".hidden.studyui.json": b'{"id":"hidden","type":"vstack"}',
         }
         for rel, content in excluded_files.items():
             target = self.root / rel
@@ -167,11 +173,49 @@ class TestKbSyncServer(unittest.TestCase):
             "/files/" + quote("物理/.secret.pdf", safe="/"),
             "/files/readme.txt",
             "/files/" + quote("物理/data.json", safe="/"),
+            "/files/.studyui.json",
+            "/files/.hidden.studyui.json",
         ]
         for raw_path in rejected_paths:
             with self.subTest(path=raw_path):
                 status, _, _ = self.fixture.request("GET", raw_path)
                 self.assertIn(status, (403, 404), f"Expected 403/404 for {raw_path}, got {status}")
+
+    def test_studyui_json_compound_suffix_allowed_plain_json_rejected(self) -> None:
+        # Case-insensitive compound suffix also allowed
+        upper_rel = "StudyOS_Cards/Review.STUDYUI.JSON"
+        upper_payload = json.dumps(
+            {"schemaVersion": 2, "id": "rev-upper", "type": "vstack", "title": "复习卡"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        upper_path = self.root / upper_rel
+        upper_path.parent.mkdir(parents=True, exist_ok=True)
+        upper_path.write_bytes(upper_payload)
+
+        # Manifest includes *.studyui.json (both cases) but excludes plain data.json and hidden/bare suffix
+        status, _, body = self.fixture.request("GET", "/manifest.json")
+        self.assertEqual(status, 200)
+        paths = [entry["path"] for entry in json.loads(body.decode("utf-8"))["files"]]
+        self.assertIn("StudyOS_Cards/mechanics.studyui.json", paths)
+        self.assertIn(upper_rel, paths)
+        self.assertNotIn("物理/data.json", paths)
+        self.assertNotIn(".studyui.json", paths)
+        self.assertNotIn(".hidden.studyui.json", paths)
+
+        # GET returns application/json; charset=utf-8 for *.studyui.json
+        for rel, expected_body in (
+            ("StudyOS_Cards/mechanics.studyui.json", self.allowed_files["StudyOS_Cards/mechanics.studyui.json"]),
+            (upper_rel, upper_payload),
+        ):
+            with self.subTest(rel=rel):
+                st, headers, data = self.fixture.request("GET", f"/files/{quote(rel, safe='/')}")
+                self.assertEqual(st, 200)
+                self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+                self.assertEqual(data, expected_body)
+
+        # Plain .json MUST stay rejected
+        st_plain, _, _ = self.fixture.request("GET", "/files/" + quote("物理/data.json", safe="/"))
+        self.assertIn(st_plain, (403, 404))
 
     def test_put_annotated_success_and_atomic_replace(self) -> None:
         # Remove annotated dir to verify auto-creation

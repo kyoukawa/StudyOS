@@ -32,34 +32,47 @@ struct InteractiveCardWebView: View {
                 )
 
                 if let renderError {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .center, spacing: StudyDesign.spacingS) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .foregroundStyle(StudyDesign.warning)
                         Text(renderError)
-                            .font(.caption)
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button {
+                        StudyIconButton(
+                            systemImage: "xmark",
+                            accessibilityLabel: "关闭渲染提示",
+                            size: 28
+                        ) {
                             self.renderError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(10)
-                    .studyOSGlassCard(cornerRadius: 12, tint: .orange)
-                    .padding(12)
+                    .padding(.leading, StudyDesign.spacingM)
+                    .padding(.trailing, StudyDesign.spacingXS)
+                    .padding(.vertical, StudyDesign.spacingXS)
+                    .studyOSGlassCard(cornerRadius: StudyDesign.cardRadius, tint: StudyDesign.warning)
+                    .padding(StudyDesign.spacingM)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: renderError)
         } else {
-            ContentUnavailableView(
-                "无法加载交互卡片引擎",
-                systemImage: "exclamationmark.triangle",
-                description: Text("缺少离线资源 WebRuntime/index.html")
-            )
+            VStack(spacing: StudyDesign.spacingM) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(StudyDesign.warning)
+                Text("无法加载交互卡片引擎")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text("缺少离线资源 WebRuntime/index.html")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(StudyDesign.spacingXL)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(StudyDesign.paperSurface(colorScheme))
         }
     }
 }
@@ -216,10 +229,12 @@ struct InteractiveCardSheet: View {
     let documentTitle: String
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var markupText: String = ""
     @State private var showRawMarkup: Bool = false
     @State private var statusMessage: String?
+    @State private var statusState: StudyStatusDot.State = .idle
 
     private var hasContent: Bool {
         !markupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -229,115 +244,193 @@ struct InteractiveCardSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let statusMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: StudyDesign.spacingS) {
+                        StudyStatusDot(state: statusState, size: 7)
                         Text(statusMessage)
-                            .font(.caption)
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
-                        Spacer()
-                        Button {
+                            .lineLimit(2)
+                        Spacer(minLength: StudyDesign.spacingS)
+                        StudyIconButton(
+                            systemImage: "xmark",
+                            accessibilityLabel: "关闭提示",
+                            size: 28
+                        ) {
                             self.statusMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .studyOSGlassCapsule(tint: .accentColor)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
+                    .padding(.leading, StudyDesign.spacingM)
+                    .padding(.trailing, StudyDesign.spacingXS)
+                    .studyOSGlassCapsule(tint: statusTintColor)
+                    .padding(.horizontal, StudyDesign.spacingM)
+                    .padding(.vertical, StudyDesign.spacingS)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 if showRawMarkup {
                     TextEditor(text: $markupText)
                         .font(.system(.footnote, design: .monospaced))
-                        .padding(12)
+                        .scrollContentBackground(.hidden)
+                        .padding(StudyDesign.spacingM)
+                        .background(StudyDesign.paperSurface(colorScheme))
+                        .clipShape(RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                        )
+                        .padding(StudyDesign.spacingM)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(.systemBackground))
                 } else if hasContent {
                     InteractiveCardWebView(markup: markupText)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView {
-                        Label("暂无交互卡片内容", systemImage: "rectangle.on.rectangle.angled")
-                    } description: {
-                        Text("先用「复制 IUI 讲解 Prompt」让 Gemini 生成交互卡片，再点「从剪贴板粘贴」或切换到源码视图输入。")
-                    } actions: {
-                        Button("从剪贴板粘贴") {
-                            pasteFromClipboard()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    emptyStateView
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: statusMessage)
+            .background(StudyDesign.paperSurface(colorScheme))
             .navigationTitle("交互卡片 · \(documentTitle)")
             .navigationBarTitleDisplayMode(.inline)
+            .studyOSGlassSheetStyle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") {
                         dismiss()
                     }
+                    .fontWeight(.semibold)
+                    .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
+                    StudyIconButton(
+                        systemImage: showRawMarkup ? "rectangle.on.rectangle.angled" : "chevron.left.forwardslash.chevron.right",
+                        isActive: showRawMarkup,
+                        accessibilityLabel: showRawMarkup ? "预览卡片" : "查看源码",
+                        size: 32
+                    ) {
                         showRawMarkup.toggle()
-                    } label: {
-                        Label(
-                            showRawMarkup ? "预览卡片" : "源码",
-                            systemImage: showRawMarkup ? "rectangle.on.rectangle.angled" : "chevron.left.forwardslash.chevron.right"
-                        )
                     }
 
-                    Button {
+                    StudyIconButton(
+                        systemImage: "doc.on.clipboard",
+                        accessibilityLabel: "从剪贴板粘贴",
+                        size: 32
+                    ) {
                         pasteFromClipboard()
-                    } label: {
-                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
                     }
 
-                    Button {
+                    StudyIconButton(
+                        systemImage: "square.and.arrow.down",
+                        accessibilityLabel: "保存交互卡片",
+                        size: 32
+                    ) {
                         saveCardToDocuments()
-                    } label: {
-                        Label("保存", systemImage: "square.and.arrow.down")
                     }
                     .disabled(!hasContent)
+                    .opacity(hasContent ? 1.0 : 0.35)
                 }
             }
             .onAppear {
                 if let raw = UIPasteboard.general.string {
-                    markupText = GeminiBridge.sanitizeIUIMarkup(raw)
+                    let sanitized = GeminiBridge.sanitizeIUIMarkup(raw)
+                    if !sanitized.isEmpty {
+                        markupText = sanitized
+                    }
                 }
             }
         }
     }
 
+    private var statusTintColor: Color {
+        switch statusState {
+        case .error: return StudyDesign.danger
+        case .pending: return StudyDesign.warning
+        case .updated: return StudyDesign.success
+        case .syncing, .idle: return StudyDesign.accent(colorScheme)
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: StudyDesign.spacingL) {
+            ZStack {
+                RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                    .fill(StudyDesign.mutedFill(colorScheme))
+                    .frame(width: 64, height: 64)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                            .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                    )
+                Image(systemName: "rectangle.on.rectangle.angled")
+                    .font(.system(size: 26, weight: .regular))
+                    .foregroundStyle(StudyDesign.accent(colorScheme))
+            }
+
+            VStack(spacing: StudyDesign.spacingS) {
+                Text("暂无交互卡片内容")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text("先用「复制 IUI 讲解 Prompt」让 AI 生成交互卡片，再点「从剪贴板粘贴」或切换到源码视图输入。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, StudyDesign.spacingXL)
+            }
+
+            HStack(spacing: StudyDesign.spacingM) {
+                Button {
+                    pasteFromClipboard()
+                } label: {
+                    Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, StudyDesign.spacingL)
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudyDesign.accent(colorScheme))
+
+                Button {
+                    showRawMarkup = true
+                } label: {
+                    Label("输入源码", systemImage: "chevron.left.forwardslash.chevron.right")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, StudyDesign.spacingM)
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                }
+                .buttonStyle(.bordered)
+                .tint(StudyDesign.accent(colorScheme))
+            }
+        }
+        .padding(StudyDesign.spacingXL)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private func pasteFromClipboard() {
         guard let raw = UIPasteboard.general.string else {
+            statusState = .pending
             statusMessage = "剪贴板为空"
             return
         }
         let cleaned = GeminiBridge.sanitizeIUIMarkup(raw)
         guard !cleaned.isEmpty else {
+            statusState = .pending
             statusMessage = "剪贴板中没有有效文本"
             return
         }
         markupText = cleaned
         showRawMarkup = false
+        statusState = .updated
         statusMessage = "已从剪贴板粘贴并更新预览"
     }
 
     private func saveCardToDocuments() {
         let content = markupText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else {
+            statusState = .pending
             statusMessage = "没有可保存的内容"
             return
         }
         guard let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            statusState = .error
             statusMessage = "无法定位文档目录"
             return
         }
@@ -352,8 +445,10 @@ struct InteractiveCardSheet: View {
         do {
             try FileManager.default.createDirectory(at: cardsDir, withIntermediateDirectories: true)
             try content.write(to: targetURL, atomically: true, encoding: .utf8)
+            statusState = .updated
             statusMessage = "已保存到 InteractiveCards/\(targetURL.lastPathComponent)"
         } catch {
+            statusState = .error
             statusMessage = "保存失败：\(error.localizedDescription)"
         }
     }

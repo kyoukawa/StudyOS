@@ -1,16 +1,15 @@
-# StudyOS（iPadOS 本地优先学习与手写批注工作台）
+# StudyOS v2.0（iPadOS 本地优先学习与自研 240Hz 手写批注工作台）
 
-基于 **SwiftUI + PDFKit + PencilKit** 构建的原生 iPadOS 文档中心学习工作台，采用 **XcodeGen (`project.yml`)** 工程定义、零外部 SPM 依赖，配合 GitHub Actions `macos-15-intel` Runner 自动编译未签名 `.ipa` 并运行 iPadOS 模拟器测试套件。
+基于 **SwiftUI + PDFKit + 自研 InkEngine（Pure CoreGraphics / CATiledLayer）** 构建的原生 iPadOS 文档中心学习工作台，采用 **XcodeGen (`project.yml`)** 工程定义、零外部 SPM 依赖，配合 GitHub Actions `macos-15-intel` Runner 自动编译未签名 `.ipa` 并运行 iPadOS 模拟器测试套件。
 
-## 核心亮点
+## v2.0 核心升级
 
-- **双层矢量渲染（绕开 `PDFAnnotation`）**：采用 `CATiledLayer` 已提交笔迹层 + 实时 `PKCanvasView` 双层架构，在 1x / 2x / 4x 任意放大倍率下保持印刷字与笔迹刀锋清晰，完整兼容原生 `.drawing` 格式。
-- **Highlight Behind Ink**：荧光笔（`.marker`）即使在笔迹数组中后于黑笔（`.pen`）写入，双通道渲染依然强制将其压在黑笔与印刷字底层，阅读和批注互不遮挡。
-- **Draw-and-Hold 笔迹转形状**：支持直线（0° / 45° / 90° 自动吸附）、箭头、矩形/正方形、三角形、圆/椭圆拟合，输出规整矢量 `PKStroke`。
-- **套索工具（Lasso）**：支持圈选命中 `PKDrawing.strokes`，执行移动、复制、改色与删除。
-- **双模橡皮 + 撤销/重做**：支持整笔擦（`.vector`）与局部像素擦（`.bitmap`）切换、双指撤销 / 三指重做，以及局部脏瓦片（Dirty Rect）刷新。
-- **手势零抢占 & Liquid Glass 原生 UI**：支持「仅 Apple Pencil 书写」模式（手指平滑滚动缩放、Pencil 直接书写），界面遵循 **X iOS 极简圆角美学**（60-30-10 低饱和配色、细线分隔、胶囊按钮、高对比度与 ≥44×44pt 触控热区）。
-- **`.studyui.json` SDUI v1 热更新引擎**：无需重装 IPA 即可通过 JSON 驱动课堂双栏、折叠答案、交互式学习卡片与点阵 PencilKit 笔迹区，支持页面级 `state` 持久化、`when` 条件显隐、`actions` 组合动作与未知节点优雅降级（`schemaVersion` 兼容）。
+- **自研 240Hz 矢量笔迹引擎（视图层零 `PKCanvasView` / `PKToolPicker`）**：新增 `StudyInkModel`、`StudyInkCodec`（`SINK` v2 二进制 + 旧版 `.pkdrawing` 无损双向兼容）、`StudyInkRenderer` 与 `StudyInkCanvasView`，支持 One-Euro 平滑滤波、变宽丝带笔锋、空间哈希 + `CATiledLayer` 纯 CoreGraphics 后台直绘、向量拆分局部橡皮、交互式套索（拖拽/缩放/改色/复制/摘录）以及 0.28s Draw-and-Hold 图形吸附（直线 15° 吸附、箭头、双向箭头、坐标轴、矩形、三角形、圆/椭圆）。
+- **Highlight Behind Ink**：荧光笔（`.marker`）即使在笔迹数组中后于黑笔写入，双通道渲染依然强制压在黑笔与印刷字底层，阅读与批注互不遮挡。
+- **极简统一顶栏 + 禅模式（Zen Focus）**：废除原 11 图标双模式栏与官方浮动工具盘，合并为单条自适应 Liquid Glass 顶栏（`UnifiedReaderTopBar` + 居中 `StudyFloatingInkBar`），支持一键收起至左上角禅模式胶囊；全站统一 `StudyDesign` tokens、`0.75pt` 细线与 `>=44×44pt` 触控热区。
+- **双栏工作区 2.0（4 模式磁吸分屏）**：支持 `学案`（StudyUI 伴读）、`对照`（同 PDF 双页对照 / 跨 PDF 并排对比）、`演算`（点阵/方格/横线/空白 4 纸底草稿纸 + 套索摘录实时刷新条）与 `助教`（AI 对话）四种模式；分隔条支持 `38% / 50% / 62%` 磁吸停靠、轻触震动、双击 50:50 复位与左右互换。
+- **Google Drive v3 无感增量同步 + CRDT 合并**：改用 `changes.list` 增量拉取并自动同步 `*.studyui.json`；引入 `lastUploadedMD5` 基准比对与 `StudyInkMerger` UUID 级 LWW CRDT 合并，根除误报 `_conflict_` 副本；配单飞上传合并队列、`remoteFileID` 单次 `PATCH` 缓存与 `NWPathMonitor` 静默补传。
+- **StudyUI v2 热更新与一键生成**：新增 `targetDocumentKey` / `targetPage` / `revision` / `jumpToPage`（完全兼容 v1），支持规范化标题匹配、热更新保留作答状态、`StudyUIGeneratorService`（离线 `<50ms` + AI 生成）、局域网仅放行复合后缀 `*.studyui.json`，以及零依赖 Python CLI `tools/studyui_gen.py`（`.md` / `.tex` → `.studyui.json`）。
 
 ## 实测截图
 

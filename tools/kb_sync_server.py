@@ -36,6 +36,7 @@ EXCLUDED_DIRS = frozenset({
     "GoodNotes",
     "00_StudyOS笔迹回传",
 })
+STUDYUI_SUFFIX = ".studyui.json"
 ALLOWED_READ_EXTENSIONS = frozenset({".pdf", ".tex", ".html", ".md"})
 ALLOWED_LAYERED_EXTENSIONS = frozenset({".drawing", ".png", ".json", ".pdf"})
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -47,6 +48,16 @@ CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
 }
+
+
+def _is_allowed_read_filename(filename: str) -> bool:
+    """Allow standard study extensions plus compound `*.studyui.json` only (never plain `.json`)."""
+    if not filename or filename.startswith("."):
+        return False
+    lower = filename.lower()
+    if lower.endswith(STUDYUI_SUFFIX):
+        return len(filename) > len(STUDYUI_SUFFIX)
+    return Path(filename).suffix.lower() in ALLOWED_READ_EXTENSIONS
 
 logger = logging.getLogger("kb_sync_server")
 
@@ -188,8 +199,7 @@ def _validate_read_path(raw_relpath: str, config: SyncConfig) -> Path:
         if seg.startswith(".") or seg in config.excluded_dirs:
             raise RequestError(HTTPStatus.FORBIDDEN, "forbidden path")
 
-    ext = Path(decoded_segments[-1]).suffix.lower()
-    if ext not in ALLOWED_READ_EXTENSIONS:
+    if not _is_allowed_read_filename(decoded_segments[-1]):
         raise RequestError(HTTPStatus.FORBIDDEN, "extension not allowed")
 
     try:
@@ -205,7 +215,7 @@ def _validate_read_path(raw_relpath: str, config: SyncConfig) -> Path:
     rel_parts = candidate.relative_to(config.root).parts
     if _has_forbidden_segment(rel_parts, config):
         raise RequestError(HTTPStatus.FORBIDDEN, "forbidden path")
-    if candidate.suffix.lower() not in ALLOWED_READ_EXTENSIONS:
+    if not _is_allowed_read_filename(candidate.name):
         raise RequestError(HTTPStatus.FORBIDDEN, "extension not allowed")
 
     try:
@@ -335,7 +345,7 @@ def build_manifest(
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
-                if Path(fname).suffix.lower() not in ALLOWED_READ_EXTENSIONS:
+                if not _is_allowed_read_filename(fname):
                     continue
                 full_path = dirpath / fname
                 try:
@@ -349,7 +359,7 @@ def build_manifest(
                 rel_parts = resolved.relative_to(config.root).parts
                 if _has_forbidden_segment(rel_parts, config):
                     continue
-                if resolved.suffix.lower() not in ALLOWED_READ_EXTENSIONS:
+                if not _is_allowed_read_filename(resolved.name):
                     continue
                 try:
                     st = resolved.stat()
@@ -384,6 +394,8 @@ def build_manifest(
 
 
 def _guess_content_type(path: Path) -> str:
+    if path.name.lower().endswith(STUDYUI_SUFFIX):
+        return "application/json; charset=utf-8"
     ext = path.suffix.lower()
     if ext in CONTENT_TYPES:
         return CONTENT_TYPES[ext]

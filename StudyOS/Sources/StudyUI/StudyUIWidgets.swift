@@ -1,35 +1,37 @@
 import Foundation
-@preconcurrency import PencilKit
 import SwiftUI
+import UIKit
 
-// MARK: - X iOS Minimalist Rounded Palette (60-30-10 Low-Saturation, WCAG AA)
+// MARK: - Unified StudyDesign-Aligned Palette (60-30-10 Low-Saturation, WCAG AA)
 
 enum StudyUIPalette {
-    static let hairline = Color(red: 0xD8 / 255.0, green: 0xDE / 255.0, blue: 0xE4 / 255.0)
-    static let accent = Color(red: 0x2F / 255.0, green: 0x5D / 255.0, blue: 0x8A / 255.0)
-    static let success = Color(red: 0x1F / 255.0, green: 0x6F / 255.0, blue: 0x4A / 255.0)
-    static let warning = Color(red: 0x9A / 255.0, green: 0x5B / 255.0, blue: 0x13 / 255.0)
-    static let danger = Color(red: 0xB4 / 255.0, green: 0x23 / 255.0, blue: 0x18 / 255.0)
-    static let paperLight = Color(red: 0xFA / 255.0, green: 0xFA / 255.0, blue: 0xF8 / 255.0)
-    static let mutedLight = Color(red: 0xF1 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0)
+    static let success = StudyDesign.success
+    static let warning = StudyDesign.warning
+    static let danger = StudyDesign.danger
+    static let paperLight = Color(red: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0)
+    static let mutedLight = Color.black.opacity(0.045)
+
+    static func accent(scheme: ColorScheme) -> Color {
+        StudyDesign.accent(scheme)
+    }
 
     static func dividerColor(scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.12) : hairline
+        StudyDesign.hairline(scheme)
     }
 
     static func color(for token: StudyUIColorToken?, scheme: ColorScheme) -> Color {
         switch token {
         case .background: return Color(.systemGroupedBackground)
-        case .surface: return scheme == .dark ? Color.white.opacity(0.05) : paperLight
-        case .muted: return scheme == .dark ? Color.white.opacity(0.07) : mutedLight
-        case .accent: return accent
-        case .success: return success
-        case .warning: return warning
-        case .danger: return danger
+        case .surface: return StudyDesign.paperSurface(scheme)
+        case .muted: return StudyDesign.mutedFill(scheme)
+        case .accent: return StudyDesign.accent(scheme)
+        case .success: return StudyDesign.success
+        case .warning: return StudyDesign.warning
+        case .danger: return StudyDesign.danger
         case .ink: return .primary
         case .secondary: return .secondary
         case .clear: return .clear
-        case .none: return scheme == .dark ? Color.white.opacity(0.05) : paperLight
+        case .none: return StudyDesign.paperSurface(scheme)
         }
     }
 }
@@ -51,7 +53,119 @@ private func studyUIHorizontalAlign(_ style: StudyUIStyle?) -> HorizontalAlignme
     }
 }
 
-// MARK: - Unified Embedded PencilKit Note Area (Reuses DotGridBackground + SidecarDotGridCanvas)
+// MARK: - Pure Native Vector Ink Canvas Wrapper (Zero Legacy Kit Dependencies)
+
+private struct StudyUINoteInkCanvasRepresentable: UIViewRepresentable {
+    let storageKey: String
+    let pencilOnly: Bool
+    @ObservedObject var toolStore: StudyInkToolStore
+    var onCanvasReady: ((StudyInkCanvasView) -> Void)?
+    var onDrawingChanged: ((Bool) -> Void)?
+    var onUndoStateChanged: ((Bool, Bool) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(storageKey: storageKey, onDrawingChanged: onDrawingChanged, onUndoStateChanged: onUndoStateChanged)
+    }
+
+    func makeUIView(context: Context) -> StudyInkCanvasView {
+        let canvas = StudyInkCanvasView(frame: .zero)
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.usesExternalCommittedLayer = false
+        canvas.activeTool = toolStore.activeTool
+        canvas.applyDrawingPolicy(pencilOnly: pencilOnly)
+
+        let initialDoc = DrawingStore.shared.loadInkDocument(documentKey: storageKey, pageIndex: 0)
+        canvas.loadDocument(initialDoc, clearUndoStack: true)
+
+        canvas.onDocumentChanged = { [weak coordinator = context.coordinator] doc, _ in
+            coordinator?.handleDocumentChanged(doc)
+        }
+        canvas.onUndoStateChanged = { [weak coordinator = context.coordinator] canUndo, canRedo in
+            coordinator?.onUndoStateChanged?(canUndo, canRedo)
+        }
+
+        context.coordinator.currentKey = storageKey
+        DispatchQueue.main.async {
+            onCanvasReady?(canvas)
+            onDrawingChanged?(!initialDoc.isEmpty)
+            onUndoStateChanged?(canvas.canUndo, canvas.canRedo)
+        }
+        return canvas
+    }
+
+    func updateUIView(_ canvas: StudyInkCanvasView, context: Context) {
+        if canvas.activeTool != toolStore.activeTool {
+            canvas.activeTool = toolStore.activeTool
+        }
+        if canvas.pencilOnly != pencilOnly {
+            canvas.applyDrawingPolicy(pencilOnly: pencilOnly)
+        }
+        context.coordinator.onDrawingChanged = onDrawingChanged
+        context.coordinator.onUndoStateChanged = onUndoStateChanged
+
+        if context.coordinator.currentKey != storageKey {
+            context.coordinator.flushPendingSave()
+            context.coordinator.currentKey = storageKey
+            let loaded = DrawingStore.shared.loadInkDocument(documentKey: storageKey, pageIndex: 0)
+            canvas.loadDocument(loaded, clearUndoStack: true)
+            onDrawingChanged?(!loaded.isEmpty)
+            onUndoStateChanged?(canvas.canUndo, canvas.canRedo)
+        }
+    }
+
+    static func dismantleUIView(_ canvas: StudyInkCanvasView, coordinator: Coordinator) {
+        coordinator.flushPendingSave()
+    }
+
+    final class Coordinator {
+        var currentKey: String
+        var onDrawingChanged: ((Bool) -> Void)?
+        var onUndoStateChanged: ((Bool, Bool) -> Void)?
+        private var pendingDocument: StudyInkDocument?
+        private var pendingWorkItem: DispatchWorkItem?
+        private var lastImmediateSaveAt: TimeInterval = 0
+
+        init(
+            storageKey: String,
+            onDrawingChanged: ((Bool) -> Void)?,
+            onUndoStateChanged: ((Bool, Bool) -> Void)?
+        ) {
+            self.currentKey = storageKey
+            self.onDrawingChanged = onDrawingChanged
+            self.onUndoStateChanged = onUndoStateChanged
+        }
+
+        func handleDocumentChanged(_ doc: StudyInkDocument) {
+            onDrawingChanged?(!doc.isEmpty)
+            pendingDocument = doc
+            pendingWorkItem?.cancel()
+
+            let now = Date().timeIntervalSince1970
+            let delay: TimeInterval = (now - lastImmediateSaveAt >= 1.2) ? 0.12 : 0.35
+            let keySnapshot = currentKey
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self, let pending = self.pendingDocument else { return }
+                self.pendingDocument = nil
+                self.pendingWorkItem = nil
+                self.lastImmediateSaveAt = Date().timeIntervalSince1970
+                DrawingStore.shared.saveInkDocument(pending, documentKey: keySnapshot, pageIndex: 0)
+            }
+            pendingWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        }
+
+        func flushPendingSave() {
+            pendingWorkItem?.cancel()
+            pendingWorkItem = nil
+            guard let pending = pendingDocument else { return }
+            pendingDocument = nil
+            DrawingStore.shared.saveInkDocument(pending, documentKey: currentKey, pageIndex: 0)
+        }
+    }
+}
+
+// MARK: - Unified Embedded Custom Vector Ink Note Area
 
 struct StudyUINoteCanvasView: View {
     let docID: String
@@ -62,47 +176,64 @@ struct StudyUINoteCanvasView: View {
     let pencilOnly: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.studyUISharedToolPicker) private var sharedToolPicker
-    @State private var canvasRef: PKCanvasView?
+    @ObservedObject private var toolStore = StudyInkToolStore.shared
+    @State private var canvasRef: StudyInkCanvasView?
     @State private var hasDrawing: Bool = false
+    @State private var canUndo: Bool = false
+    @State private var canRedo: Bool = false
 
     private var storageKey: String { "\(docID)__ui_\(nodeID)" }
 
     var body: some View {
+        let accent = StudyDesign.accent(colorScheme)
+        let hairline = StudyDesign.hairline(colorScheme)
+
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Image(systemName: "pencil.tip")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(StudyUIPalette.accent.opacity(0.9))
+                    .foregroundStyle(accent.opacity(0.9))
                 Text(title ?? "课堂笔记")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if hasDrawing {
-                    Button { canvasRef?.undoManager?.undo() } label: {
-                        Image(systemName: "arrow.uturn.backward").font(.caption.weight(.medium)).frame(minWidth: 34, minHeight: 34)
+                if hasDrawing || canUndo || canRedo {
+                    StudyIconButton(
+                        systemImage: "arrow.uturn.backward",
+                        accessibilityLabel: "撤销笔迹"
+                    ) {
+                        _ = canvasRef?.performUndo()
                     }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("撤销笔迹")
+                    .disabled(!canUndo)
+                    .opacity(canUndo ? 1.0 : 0.4)
 
-                    Button { canvasRef?.undoManager?.redo() } label: {
-                        Image(systemName: "arrow.uturn.forward").font(.caption.weight(.medium)).frame(minWidth: 34, minHeight: 34)
+                    StudyIconButton(
+                        systemImage: "arrow.uturn.forward",
+                        accessibilityLabel: "重做笔迹"
+                    ) {
+                        _ = canvasRef?.performRedo()
                     }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("重做笔迹")
+                    .disabled(!canRedo)
+                    .opacity(canRedo ? 1.0 : 0.4)
 
-                    Button {
-                        canvasRef?.drawing = PKDrawing()
-                        canvasRef?.undoManager?.removeAllActions()
+                    StudyIconButton(
+                        systemImage: "trash",
+                        isDestructive: true,
+                        accessibilityLabel: "清空笔记"
+                    ) {
+                        canvasRef?.clearAll()
                         hasDrawing = false
-                        DrawingStore.shared.saveDrawing(PKDrawing(), documentKey: storageKey, pageIndex: 0)
-                    } label: {
-                        Image(systemName: "trash").font(.caption).frame(minWidth: 34, minHeight: 34)
                     }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清空笔记")
                 }
             }
 
             ZStack(alignment: .topLeading) {
-                DotGridBackground(spacing: 18, dotSize: 1.25, dotOpacity: colorScheme == .dark ? 0.11 : 0.09, backgroundColor: nil)
+                DotGridBackground(
+                    spacing: 18,
+                    dotSize: 1.25,
+                    dotOpacity: colorScheme == .dark ? 0.11 : 0.09,
+                    backgroundColor: nil
+                )
 
                 if !hasDrawing, let placeholder, !placeholder.isEmpty {
                     Text(placeholder)
@@ -113,47 +244,66 @@ struct StudyUINoteCanvasView: View {
                         .allowsHitTesting(false)
                 }
 
-                SidecarDotGridCanvas(
+                StudyUINoteInkCanvasRepresentable(
+                    storageKey: storageKey,
                     pencilOnly: pencilOnly,
-                    loadKey: storageKey,
-                    sharedToolPicker: sharedToolPicker,
-                    showToolPicker: sharedToolPicker != nil,
-                    loadDrawing: { DrawingStore.shared.loadDrawing(documentKey: storageKey, pageIndex: 0) },
-                    saveDrawing: { DrawingStore.shared.saveDrawing($0, documentKey: storageKey, pageIndex: 0) },
+                    toolStore: toolStore,
                     onCanvasReady: { canvasRef = $0 },
                     onDrawingChanged: { nonEmpty in
                         if hasDrawing != nonEmpty { hasDrawing = nonEmpty }
+                    },
+                    onUndoStateChanged: { undoAvail, redoAvail in
+                        canUndo = undoAvail
+                        canRedo = redoAvail
                     }
                 )
             }
             .frame(height: max(96, height))
             .background(
-                colorScheme == .dark ? Color.white.opacity(0.03) : Color.white.opacity(0.75),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                StudyDesign.paperSurface(colorScheme),
+                in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                    .strokeBorder(hairline, lineWidth: StudyDesign.hairlineWidth)
             )
+            .clipShape(RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous))
         }
         .padding(.top, 4)
     }
 }
 
-// MARK: - Split Dual-Column Node
+// MARK: - Responsive Split Dual-Column Node (Segmented Switcher when Width < 520pt)
+
+private struct StudyUISplitWidthPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
 
 struct StudyUISplitNodeView: View {
+    private enum Pane: String, CaseIterable, Identifiable {
+        case left = "原文材料"
+        case right = "题答精析"
+        var id: String { rawValue }
+    }
+
     let node: StudyUINode
     @Binding var activeAnchor: String?
     let docID: String
     let pencilOnly: Bool
     let expandAllTrigger: Bool?
     let pageState: StudyUIPageStateStore?
+    let onJumpToPage: ((Int) -> Void)?
     let onActionToast: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var splitRatio: CGFloat
+    @State private var measuredWidth: CGFloat = 0
+    @State private var selectedPane: Pane = .left
 
     init(
         node: StudyUINode,
@@ -162,6 +312,7 @@ struct StudyUISplitNodeView: View {
         pencilOnly: Bool,
         expandAllTrigger: Bool?,
         pageState: StudyUIPageStateStore?,
+        onJumpToPage: ((Int) -> Void)? = nil,
         onActionToast: ((String) -> Void)?
     ) {
         self.node = node
@@ -170,72 +321,114 @@ struct StudyUISplitNodeView: View {
         self.pencilOnly = pencilOnly
         self.expandAllTrigger = expandAllTrigger
         self.pageState = pageState
+        self.onJumpToPage = onJumpToPage
         self.onActionToast = onActionToast
         _splitRatio = State(initialValue: CGFloat(min(max(0.32, node.ratio ?? 0.46), 0.65)))
+    }
+
+    private var useCompactSegmented: Bool {
+        if sizeClass == .compact { return true }
+        return measuredWidth > 0 && measuredWidth < 520
     }
 
     var body: some View {
         let leftNodes = node.left ?? []
         let rightNodes = node.right ?? []
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
+        let divider = StudyDesign.hairline(colorScheme)
 
-        if sizeClass == .compact {
-            VStack(alignment: .leading, spacing: 12) {
-                paneColumn(leftNodes)
-                Rectangle().fill(divider).frame(height: 0.75)
-                paneColumn(rightNodes)
-            }
-        } else {
-            GeometryReader { geo in
-                let clampedRatio = min(max(0.32, splitRatio), 0.65)
-                let handleWidth: CGFloat = 12
-                let availableWidth = max(100, geo.size.width - handleWidth)
-                let leftWidth = availableWidth * clampedRatio
-
-                HStack(alignment: .top, spacing: 0) {
-                    ScrollView {
-                        paneColumn(leftNodes).padding(.trailing, 10).padding(.bottom, 32)
-                    }
-                    .frame(width: leftWidth)
-
-                    ZStack {
-                        Color.clear
-                        Capsule().fill(divider).frame(width: 2.5, height: 42)
-                    }
-                    .frame(width: handleWidth)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 2)
-                            .onChanged { value in
-                                let proposed = (leftWidth + value.translation.width) / availableWidth
-                                splitRatio = min(max(0.32, proposed), 0.65)
-                            }
+        Group {
+            if useCompactSegmented {
+                VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+                    StudySegmentedPill(
+                        items: Pane.allCases,
+                        selection: $selectedPane,
+                        title: { $0.rawValue }
                     )
 
-                    ScrollViewReader { proxy in
+                    if selectedPane == .left {
+                        paneColumn(leftNodes)
+                    } else {
+                        paneColumn(rightNodes)
+                    }
+                }
+                .onChange(of: activeAnchor) { _, newAnchor in
+                    guard let newAnchor, !newAnchor.isEmpty,
+                          findNode(withAnchor: newAnchor, in: rightNodes) != nil else { return }
+                    withAnimation(.snappy(duration: 0.2)) {
+                        selectedPane = .right
+                    }
+                }
+            } else {
+                GeometryReader { geo in
+                    let clampedRatio = min(max(0.32, splitRatio), 0.65)
+                    let handleWidth: CGFloat = 14
+                    let availableWidth = max(100, geo.size.width - handleWidth)
+                    let leftWidth = availableWidth * clampedRatio
+
+                    HStack(alignment: .top, spacing: 0) {
                         ScrollView {
-                            paneColumn(rightNodes).padding(.leading, 10).padding(.bottom, 48)
+                            paneColumn(leftNodes).padding(.trailing, 10).padding(.bottom, 32)
                         }
-                        .onChange(of: activeAnchor) { _, newAnchor in
-                            guard let newAnchor, !newAnchor.isEmpty,
-                                  let target = findNode(withAnchor: newAnchor, in: rightNodes) else { return }
-                            withAnimation(.snappy(duration: 0.25)) {
-                                proxy.scrollTo(target.id, anchor: .top)
+                        .frame(width: leftWidth)
+
+                        ZStack {
+                            Color.clear
+                            Capsule().fill(divider).frame(width: 2.5, height: 42)
+                        }
+                        .frame(width: handleWidth)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    let proposed = (leftWidth + value.translation.width) / availableWidth
+                                    splitRatio = min(max(0.32, proposed), 0.65)
+                                }
+                        )
+
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                paneColumn(rightNodes).padding(.leading, 10).padding(.bottom, 48)
+                            }
+                            .onChange(of: activeAnchor) { _, newAnchor in
+                                guard let newAnchor, !newAnchor.isEmpty,
+                                      let target = findNode(withAnchor: newAnchor, in: rightNodes) else { return }
+                                withAnimation(.snappy(duration: 0.25)) {
+                                    proxy.scrollTo(target.id, anchor: .top)
+                                }
                             }
                         }
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
                 }
+                .frame(minHeight: 540)
             }
-            .frame(minHeight: 540)
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: StudyUISplitWidthPreferenceKey.self, value: geo.size.width)
+            }
+        )
+        .onPreferenceChange(StudyUISplitWidthPreferenceKey.self) { newWidth in
+            if abs(measuredWidth - newWidth) > 1 {
+                measuredWidth = newWidth
+            }
         }
     }
 
     private func paneColumn(_ nodes: [StudyUINode]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
             ForEach(nodes) { child in
-                DynamicNodeView(node: child, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
-                    .id(child.id)
+                DynamicNodeView(
+                    node: child,
+                    activeAnchor: $activeAnchor,
+                    docID: docID,
+                    pencilOnly: pencilOnly,
+                    expandAllTrigger: expandAllTrigger,
+                    pageState: pageState,
+                    onJumpToPage: onJumpToPage,
+                    onActionToast: onActionToast
+                )
+                .id(child.id)
             }
         }
     }
@@ -260,13 +453,17 @@ struct StudyUICardNodeView: View {
     let pencilOnly: Bool
     let expandAllTrigger: Bool?
     let pageState: StudyUIPageStateStore?
+    let onJumpToPage: ((Int) -> Void)?
     let onActionToast: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
+        let accent = StudyDesign.accent(colorScheme)
+        let hairline = StudyDesign.hairline(colorScheme)
+
         VStack(alignment: studyUIHorizontalAlign(node.style), spacing: CGFloat(node.style?.spacing ?? 10)) {
             if let title = node.title, !title.isEmpty {
                 Text(title)
@@ -274,15 +471,27 @@ struct StudyUICardNodeView: View {
                     .foregroundStyle(.primary)
             }
             ForEach(node.children ?? []) { child in
-                DynamicNodeView(node: child, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+                DynamicNodeView(
+                    node: child,
+                    activeAnchor: $activeAnchor,
+                    docID: docID,
+                    pencilOnly: pencilOnly,
+                    expandAllTrigger: expandAllTrigger,
+                    pageState: pageState,
+                    onJumpToPage: onJumpToPage,
+                    onActionToast: onActionToast
+                )
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(highlighted ? StudyUIPalette.accent : StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: highlighted ? 1.5 : 0.75)
+                .strokeBorder(highlighted ? accent : hairline, lineWidth: highlighted ? 1.5 : StudyDesign.hairlineWidth)
         )
     }
 }
@@ -296,6 +505,9 @@ struct StudyUIBadgeNodeView: View {
 
     var body: some View {
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
+        let accent = StudyDesign.accent(colorScheme)
+        let isInteractive = !(node.anchorID ?? "").isEmpty || !(node.actions ?? []).isEmpty
+
         HStack(spacing: 4) {
             if let icon = node.icon, !icon.isEmpty {
                 Image(systemName: icon).font(.caption2.weight(.semibold))
@@ -305,8 +517,9 @@ struct StudyUIBadgeNodeView: View {
         .foregroundStyle(highlighted ? Color.white : StudyUIPalette.color(for: node.style?.colorToken ?? .accent, scheme: colorScheme))
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(highlighted ? StudyUIPalette.accent : StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Capsule())
-        .contentShape(Capsule())
+        .background(highlighted ? accent : StudyDesign.mutedFill(colorScheme), in: Capsule())
+        .frame(minHeight: isInteractive ? StudyDesign.minTapTarget : 30)
+        .contentShape(Rectangle())
         .onTapGesture {
             if let anchor = node.anchorID, !anchor.isEmpty {
                 withAnimation(.snappy(duration: 0.2)) { activeAnchor = (activeAnchor == anchor) ? nil : anchor }
@@ -351,9 +564,12 @@ struct StudyUIQuoteNodeView: View {
 
     var body: some View {
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
+        let accent = StudyDesign.accent(colorScheme)
+        let hairline = StudyDesign.hairline(colorScheme)
+
         HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 1.5)
-                .fill(highlighted ? StudyUIPalette.accent : StudyUIPalette.dividerColor(scheme: colorScheme))
+                .fill(highlighted ? accent : hairline)
                 .frame(width: 2.5)
             Text(node.text ?? "")
                 .font(.system(size: 15 * studyUIFontScale(node.style), design: .serif))
@@ -363,7 +579,10 @@ struct StudyUIQuoteNodeView: View {
         }
         .padding(.vertical, 4)
         .padding(.horizontal, highlighted ? 8 : 0)
-        .background(highlighted ? StudyUIPalette.accent.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            highlighted ? accent.opacity(0.08) : Color.clear,
+            in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+        )
         .contentShape(Rectangle())
         .onTapGesture {
             guard let anchor = node.anchorID, !anchor.isEmpty else { return }
@@ -375,20 +594,23 @@ struct StudyUIQuoteNodeView: View {
 struct StudyUIHighlightNodeView: View {
     let node: StudyUINode
     @Binding var activeAnchor: String?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
+        let accent = StudyDesign.accent(colorScheme)
+
         Button {
             guard let anchor = node.anchorID, !anchor.isEmpty else { return }
             withAnimation(.snappy(duration: 0.2)) { activeAnchor = (activeAnchor == anchor) ? nil : anchor }
         } label: {
             Text(node.text ?? "")
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(highlighted ? Color.white : StudyUIPalette.accent)
+                .foregroundStyle(highlighted ? Color.white : accent)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .frame(minHeight: 32)
-                .background(highlighted ? StudyUIPalette.accent : StudyUIPalette.accent.opacity(0.10), in: Capsule())
+                .frame(minHeight: StudyDesign.minTapTarget)
+                .background(highlighted ? accent : accent.opacity(0.10), in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -401,6 +623,7 @@ struct StudyUICollapseNodeView: View {
     let pencilOnly: Bool
     let expandAllTrigger: Bool?
     let pageState: StudyUIPageStateStore?
+    let onJumpToPage: ((Int) -> Void)?
     let onActionToast: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -413,6 +636,7 @@ struct StudyUICollapseNodeView: View {
         pencilOnly: Bool,
         expandAllTrigger: Bool?,
         pageState: StudyUIPageStateStore?,
+        onJumpToPage: ((Int) -> Void)? = nil,
         onActionToast: ((String) -> Void)?
     ) {
         self.node = node
@@ -421,13 +645,15 @@ struct StudyUICollapseNodeView: View {
         self.pencilOnly = pencilOnly
         self.expandAllTrigger = expandAllTrigger
         self.pageState = pageState
+        self.onJumpToPage = onJumpToPage
         self.onActionToast = onActionToast
         _isExpanded = State(initialValue: node.isExpandedByDefault ?? false)
     }
 
     var body: some View {
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
+        let divider = StudyDesign.hairline(colorScheme)
+        let accent = StudyDesign.accent(colorScheme)
 
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -441,7 +667,7 @@ struct StudyUICollapseNodeView: View {
                 HStack(spacing: 8) {
                     Text(node.title ?? "展开解析")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(highlighted ? StudyUIPalette.accent : .primary)
+                        .foregroundStyle(highlighted ? accent : .primary)
                         .multilineTextAlignment(.leading)
                     Spacer()
                     Image(systemName: "chevron.right")
@@ -450,13 +676,13 @@ struct StudyUICollapseNodeView: View {
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
                 .padding(.horizontal, 14)
-                .frame(minHeight: 44)
+                .frame(minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
-                Rectangle().fill(divider).frame(height: 0.75)
+                Rectangle().fill(divider).frame(height: StudyDesign.hairlineWidth)
                 VStack(alignment: .leading, spacing: 10) {
                     if let body = node.text, !body.isEmpty {
                         Text(body)
@@ -465,17 +691,29 @@ struct StudyUICollapseNodeView: View {
                             .lineSpacing(studyUILineSpacing(node.style))
                     }
                     ForEach(node.children ?? []) { child in
-                        DynamicNodeView(node: child, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+                        DynamicNodeView(
+                            node: child,
+                            activeAnchor: $activeAnchor,
+                            docID: docID,
+                            pencilOnly: pencilOnly,
+                            expandAllTrigger: expandAllTrigger,
+                            pageState: pageState,
+                            onJumpToPage: onJumpToPage,
+                            onActionToast: onActionToast
+                        )
                     }
                 }
                 .padding(14)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(highlighted ? StudyUIPalette.accent : divider, lineWidth: highlighted ? 1.5 : 0.75)
+            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                .strokeBorder(highlighted ? accent : divider, lineWidth: highlighted ? 1.5 : StudyDesign.hairlineWidth)
         )
         .onChange(of: activeAnchor) { _, newAnchor in
             guard let anchor = node.anchorID, !anchor.isEmpty, newAnchor == anchor, !isExpanded else { return }
@@ -496,10 +734,11 @@ struct StudyUIQuizNodeView: View {
 
     var body: some View {
         let answer = node.answerKey ?? ""
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
+        let divider = StudyDesign.hairline(colorScheme)
+        let accent = StudyDesign.accent(colorScheme)
         let cardBg = StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme)
         let highlighted = node.anchorID.map { !$0.isEmpty && activeAnchor == $0 } ?? false
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
 
         VStack(alignment: .leading, spacing: 10) {
             if let prompt = node.text, !prompt.isEmpty {
@@ -511,22 +750,22 @@ struct StudyUIQuizNodeView: View {
             ForEach(node.options ?? []) { option in
                 let isSelected = selectedOptionKey == option.key
                 let isCorrect = option.key == answer
-                let stroke: Color = selectedOptionKey == nil ? divider : (isCorrect ? StudyUIPalette.success : (isSelected ? StudyUIPalette.danger : divider))
-                let bg: Color = selectedOptionKey == nil ? cardBg : (isCorrect ? StudyUIPalette.success.opacity(0.08) : (isSelected ? StudyUIPalette.danger.opacity(0.08) : cardBg))
+                let stroke: Color = selectedOptionKey == nil ? divider : (isCorrect ? StudyDesign.success : (isSelected ? StudyDesign.danger : divider))
+                let bg: Color = selectedOptionKey == nil ? cardBg : (isCorrect ? StudyDesign.success.opacity(0.08) : (isSelected ? StudyDesign.danger.opacity(0.08) : cardBg))
                 Button {
                     withAnimation(.snappy(duration: 0.18)) { selectedOptionKey = option.key }
                 } label: {
                     HStack(spacing: 10) {
                         Text("\(option.key).")
                             .font(.subheadline.monospaced().weight(.semibold))
-                            .foregroundStyle(isCorrect && selectedOptionKey != nil ? StudyUIPalette.success : (isSelected ? StudyUIPalette.danger : StudyUIPalette.accent))
+                            .foregroundStyle(isCorrect && selectedOptionKey != nil ? StudyDesign.success : (isSelected ? StudyDesign.danger : accent))
                         Text(option.text).font(.subheadline).foregroundStyle(.primary).multilineTextAlignment(.leading)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(stroke, lineWidth: 0.9))
+                    .frame(minHeight: StudyDesign.minTapTarget)
+                    .background(bg, in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous).strokeBorder(stroke, lineWidth: 0.9))
                 }
                 .buttonStyle(.plain)
             }
@@ -542,7 +781,7 @@ struct StudyUIQuizNodeView: View {
         .background(cardBg, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(highlighted ? StudyUIPalette.accent : divider, lineWidth: highlighted ? 1.5 : 0.75)
+                .strokeBorder(highlighted ? accent : divider, lineWidth: highlighted ? 1.5 : StudyDesign.hairlineWidth)
         )
     }
 }
@@ -556,6 +795,7 @@ struct StudyUITabsNodeView: View {
     let pencilOnly: Bool
     let expandAllTrigger: Bool?
     let pageState: StudyUIPageStateStore?
+    let onJumpToPage: ((Int) -> Void)?
     let onActionToast: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -579,9 +819,9 @@ struct StudyUITabsNodeView: View {
                         Text(opt.text)
                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
                             .foregroundStyle(isSelected ? .primary : .secondary)
-                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
                             .background(
-                                isSelected ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.white) : Color.clear,
+                                isSelected ? StudyDesign.elevatedSurface(colorScheme) : Color.clear,
                                 in: Capsule()
                             )
                     }
@@ -589,11 +829,20 @@ struct StudyUITabsNodeView: View {
                 }
             }
             .padding(4)
-            .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Capsule())
+            .background(StudyDesign.mutedFill(colorScheme), in: Capsule())
 
             if let children = node.children, !children.isEmpty {
                 ForEach(children) { child in
-                    DynamicNodeView(node: child, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+                    DynamicNodeView(
+                        node: child,
+                        activeAnchor: $activeAnchor,
+                        docID: docID,
+                        pencilOnly: pencilOnly,
+                        expandAllTrigger: expandAllTrigger,
+                        pageState: pageState,
+                        onJumpToPage: onJumpToPage,
+                        onActionToast: onActionToast
+                    )
                 }
             }
         }
@@ -607,6 +856,7 @@ struct StudyUICalloutNodeView: View {
     let pencilOnly: Bool
     let expandAllTrigger: Bool?
     let pageState: StudyUIPageStateStore?
+    let onJumpToPage: ((Int) -> Void)?
     let onActionToast: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -614,9 +864,9 @@ struct StudyUICalloutNodeView: View {
     var body: some View {
         let accent: Color = {
             switch node.kind {
-            case .warning: return StudyUIPalette.warning
-            case .tip: return StudyUIPalette.success
-            case .keyPoint: return StudyUIPalette.accent
+            case .warning: return StudyDesign.warning
+            case .tip: return StudyDesign.success
+            case .keyPoint: return StudyDesign.accent(colorScheme)
             default: return StudyUIPalette.color(for: node.style?.colorToken ?? .accent, scheme: colorScheme)
             }
         }()
@@ -645,13 +895,25 @@ struct StudyUICalloutNodeView: View {
                         .lineSpacing(studyUILineSpacing(node.style))
                 }
                 ForEach(node.children ?? []) { child in
-                    DynamicNodeView(node: child, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+                    DynamicNodeView(
+                        node: child,
+                        activeAnchor: $activeAnchor,
+                        docID: docID,
+                        pencilOnly: pencilOnly,
+                        expandAllTrigger: expandAllTrigger,
+                        pageState: pageState,
+                        onJumpToPage: onJumpToPage,
+                        onActionToast: onActionToast
+                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(accent.opacity(colorScheme == .dark ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: CGFloat(node.style?.cornerRadius ?? 12), style: .continuous))
+        .background(
+            accent.opacity(colorScheme == .dark ? 0.12 : 0.06),
+            in: RoundedRectangle(cornerRadius: CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius)), style: .continuous)
+        )
     }
 }
 
@@ -673,8 +935,8 @@ struct StudyUIChecklistNodeView: View {
         let listItems = node.items ?? []
         let bindKey = node.bind ?? "checklist_\(node.id)"
         let storedIDs: Set<String> = pageState?.values[bindKey].map { Set($0.asStringArray) } ?? localCheckedIDs
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let divider = StudyDesign.hairline(colorScheme)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
 
         VStack(alignment: .leading, spacing: 2) {
             if let title = node.title, !title.isEmpty {
@@ -693,7 +955,7 @@ struct StudyUIChecklistNodeView: View {
                     HStack(spacing: 12) {
                         Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
-                            .foregroundStyle(checked ? StudyUIPalette.success : .secondary.opacity(0.7))
+                            .foregroundStyle(checked ? StudyDesign.success : .secondary.opacity(0.7))
                         Text(item.text)
                             .font(.subheadline)
                             .strikethrough(checked)
@@ -701,18 +963,24 @@ struct StudyUIChecklistNodeView: View {
                             .multilineTextAlignment(.leading)
                         Spacer()
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: StudyDesign.minTapTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 if item.id != listItems.last?.id {
-                    Rectangle().fill(divider).frame(height: 0.75)
+                    Rectangle().fill(divider).frame(height: StudyDesign.hairlineWidth)
                 }
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(divider, lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(divider, lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -727,7 +995,8 @@ struct StudyUIFlashcardNodeView: View {
     var body: some View {
         let masteryKey = node.bind ?? "mastered_\(node.id)"
         let mastered = pageState?.values[masteryKey]?.asBool ?? localMastered
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
+        let divider = StudyDesign.hairline(colorScheme)
+        let accent = StudyDesign.accent(colorScheme)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -741,10 +1010,10 @@ struct StudyUIFlashcardNodeView: View {
                 } label: {
                     Label(mastered ? "已掌握" : "待巩固", systemImage: mastered ? "checkmark.circle.fill" : "circle")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(mastered ? StudyUIPalette.success : .secondary)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
-                        .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Capsule())
+                        .foregroundStyle(mastered ? StudyDesign.success : .secondary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .background(StudyDesign.mutedFill(colorScheme), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -757,13 +1026,16 @@ struct StudyUIFlashcardNodeView: View {
 
             Text(!isFlipped ? (node.hint ?? "点击翻转查看答案") : "点击翻回正面")
                 .font(.caption)
-                .foregroundStyle((!isFlipped && node.hint != nil) ? AnyShapeStyle(.secondary) : AnyShapeStyle(StudyUIPalette.accent))
+                .foregroundStyle((!isFlipped && node.hint != nil) ? AnyShapeStyle(.secondary) : AnyShapeStyle(accent))
         }
         .padding(16)
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isFlipped ? StudyUIPalette.accent.opacity(0.6) : divider, lineWidth: isFlipped ? 1.2 : 0.75)
+            RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                .strokeBorder(isFlipped ? accent.opacity(0.6) : divider, lineWidth: isFlipped ? 1.2 : StudyDesign.hairlineWidth)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -804,7 +1076,8 @@ struct StudyUIClozeNodeView: View {
         let segments = parseSegments(from: node.text ?? "")
         let allIndices = segments.compactMap { $0.isBlank ? $0.index : nil }
         let allRevealed = !allIndices.isEmpty && allIndices.allSatisfy { revealedBlanks.contains($0) }
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
+        let accent = StudyDesign.accent(colorScheme)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -814,7 +1087,10 @@ struct StudyUIClozeNodeView: View {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) { revealedBlanks = allRevealed ? [] : Set(allIndices) }
                     } label: {
-                        Text(allRevealed ? "全部遮住" : "显示全部").font(.caption.weight(.medium)).foregroundStyle(StudyUIPalette.accent).frame(minHeight: 32)
+                        Text(allRevealed ? "全部遮住" : "显示全部")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(accent)
+                            .frame(minHeight: StudyDesign.minTapTarget)
                     }
                     .buttonStyle(.plain)
                 }
@@ -830,15 +1106,18 @@ struct StudyUIClozeNodeView: View {
                             }
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: shown ? "eye" : "eye.slash").font(.caption).foregroundStyle(shown ? StudyUIPalette.accent : .secondary)
+                                Image(systemName: shown ? "eye" : "eye.slash").font(.caption).foregroundStyle(shown ? accent : .secondary)
                                 Text(shown ? seg.content : "点击显示答案（\(seg.content.count) 字）")
                                     .font(.system(size: 14.5 * studyUIFontScale(node.style), weight: shown ? .medium : .regular))
-                                    .foregroundStyle(shown ? StudyUIPalette.accent : .secondary)
+                                    .foregroundStyle(shown ? accent : .secondary)
                                 Spacer()
                             }
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 40)
-                            .background(shown ? StudyUIPalette.accent.opacity(0.08) : StudyUIPalette.color(for: .muted, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 8))
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .background(
+                                shown ? accent.opacity(0.08) : StudyDesign.mutedFill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            )
                         }
                         .buttonStyle(.plain)
                     } else if !seg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -851,8 +1130,14 @@ struct StudyUIClozeNodeView: View {
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -861,8 +1146,8 @@ struct StudyUITableNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let divider = StudyUIPalette.dividerColor(scheme: colorScheme)
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let divider = StudyDesign.hairline(colorScheme)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
 
         VStack(alignment: .leading, spacing: 0) {
             if let title = node.title, !title.isEmpty {
@@ -875,7 +1160,7 @@ struct StudyUITableNodeView: View {
                         Text(pair.value).font(.subheadline).foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.vertical, 9)
-                    if idx < pairs.count - 1 { Rectangle().fill(divider).frame(height: 0.75) }
+                    if idx < pairs.count - 1 { Rectangle().fill(divider).frame(height: StudyDesign.hairlineWidth) }
                 }
             } else {
                 if let headers = node.headers, !headers.isEmpty {
@@ -894,13 +1179,19 @@ struct StudyUITableNodeView: View {
                         }
                     }
                     .padding(.vertical, 8)
-                    if rIdx < (node.rows?.count ?? 0) - 1 { Rectangle().fill(divider).frame(height: 0.75) }
+                    if rIdx < (node.rows?.count ?? 0) - 1 { Rectangle().fill(divider).frame(height: StudyDesign.hairlineWidth) }
                 }
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(divider, lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(divider, lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -916,25 +1207,32 @@ struct StudyUIProgressBarNodeView: View {
         let clamped = min(max(minV, rawVal), maxV)
         let fraction = (clamped - minV) / (maxV - minV)
         let unit = node.unit ?? "%"
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
+        let accent = StudyDesign.accent(colorScheme)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(node.title ?? "复习进度").font(.subheadline.weight(.medium)).foregroundStyle(.primary)
                 Spacer()
-                Text("\(Int(clamped))\(unit)").font(.footnote.monospacedDigit().weight(.semibold)).foregroundStyle(StudyUIPalette.accent)
+                Text("\(Int(clamped))\(unit)").font(.footnote.monospacedDigit().weight(.semibold)).foregroundStyle(accent)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(StudyUIPalette.color(for: .muted, scheme: colorScheme))
-                    Capsule().fill(StudyUIPalette.accent).frame(width: max(6, geo.size.width * fraction))
+                    Capsule().fill(StudyDesign.mutedFill(colorScheme))
+                    Capsule().fill(accent).frame(width: max(6, geo.size.width * fraction))
                 }
             }
             .frame(height: 8)
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -951,7 +1249,7 @@ struct StudyUIStepperNodeView: View {
         let step = node.stepSize ?? 1
         let current = pageState?.values[bindKey]?.asDouble ?? localValue ?? node.value ?? minV
         let unit = node.unit ?? ""
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
 
         HStack(spacing: 12) {
             Text(node.title ?? "自评计分").font(.subheadline.weight(.medium)).foregroundStyle(.primary)
@@ -961,8 +1259,9 @@ struct StudyUIStepperNodeView: View {
                 localValue = next
                 pageState?.set(bindKey, value: .number(next))
             } label: {
-                Image(systemName: "minus").font(.subheadline.weight(.semibold)).frame(width: 44, height: 44)
-                    .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Circle())
+                Image(systemName: "minus").font(.subheadline.weight(.semibold))
+                    .frame(width: StudyDesign.minTapTarget, height: StudyDesign.minTapTarget)
+                    .background(StudyDesign.mutedFill(colorScheme), in: Circle())
             }
             .buttonStyle(.plain)
 
@@ -973,15 +1272,22 @@ struct StudyUIStepperNodeView: View {
                 localValue = next
                 pageState?.set(bindKey, value: .number(next))
             } label: {
-                Image(systemName: "plus").font(.subheadline.weight(.semibold)).frame(width: 44, height: 44)
-                    .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Circle())
+                Image(systemName: "plus").font(.subheadline.weight(.semibold))
+                    .frame(width: StudyDesign.minTapTarget, height: StudyDesign.minTapTarget)
+                    .background(StudyDesign.mutedFill(colorScheme), in: Circle())
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, CGFloat(node.style?.padding ?? 14))
         .padding(.vertical, 8)
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -991,7 +1297,8 @@ struct StudyUIStepsNodeView: View {
 
     var body: some View {
         let items = node.steps ?? []
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
+        let accent = StudyDesign.accent(colorScheme)
 
         VStack(alignment: .leading, spacing: 12) {
             if let title = node.title, !title.isEmpty {
@@ -1001,16 +1308,16 @@ struct StudyUIStepsNodeView: View {
                 HStack(alignment: .top, spacing: 12) {
                     Text("\(idx + 1)")
                         .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(StudyUIPalette.accent)
+                        .foregroundStyle(accent)
                         .frame(width: 24, height: 24)
-                        .background(StudyUIPalette.accent.opacity(0.12), in: Circle())
+                        .background(accent.opacity(0.12), in: Circle())
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             Text(step.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                             if let tag = step.tag, !tag.isEmpty {
                                 Text(tag).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
                                     .padding(.horizontal, 8).padding(.vertical, 2)
-                                    .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: Capsule())
+                                    .background(StudyDesign.mutedFill(colorScheme), in: Capsule())
                             }
                         }
                         if let detail = step.detail, !detail.isEmpty {
@@ -1022,8 +1329,14 @@ struct StudyUIStepsNodeView: View {
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -1032,7 +1345,7 @@ struct StudyUIFormulaNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let radius = CGFloat(node.style?.cornerRadius ?? 14)
+        let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
         VStack(alignment: .leading, spacing: 6) {
             if let title = node.title, !title.isEmpty {
                 Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -1043,14 +1356,23 @@ struct StudyUIFormulaNodeView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 10)
                 .padding(.horizontal, 12)
-                .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+                .background(
+                    StudyDesign.mutedFill(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                )
             if let caption = node.caption, !caption.isEmpty {
                 Text(caption).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(CGFloat(node.style?.padding ?? 14))
-        .background(StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: 0.75))
+        .background(
+            StudyUIPalette.color(for: node.style?.colorToken ?? .surface, scheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
     }
 }
 
@@ -1059,13 +1381,17 @@ struct StudyUIImageNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let accent = StudyDesign.accent(colorScheme)
         VStack(alignment: .leading, spacing: 6) {
             if let sys = node.systemName, !sys.isEmpty {
                 Image(systemName: sys)
                     .font(.largeTitle)
-                    .foregroundStyle(StudyUIPalette.accent)
+                    .foregroundStyle(accent)
                     .frame(maxWidth: .infinity, minHeight: 80)
-                    .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+                    .background(
+                        StudyDesign.mutedFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                    )
             } else if let urlStr = node.url, let remote = URL(string: urlStr),
                       let scheme = remote.scheme?.lowercased(), ["http", "https"].contains(scheme) {
                 AsyncImage(url: remote) { phase in
@@ -1073,9 +1399,12 @@ struct StudyUIImageNodeView: View {
                     case .success(let image):
                         image.resizable().scaledToFit()
                             .frame(maxHeight: CGFloat(node.maxHeight ?? 240))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .clipShape(RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous))
                     case .failure:
-                        Label("图片加载失败", systemImage: "photo").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 80)
+                        Label("图片加载失败", systemImage: "photo")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 80)
                     default:
                         ProgressView().frame(maxWidth: .infinity, minHeight: 80)
                     }
@@ -1100,6 +1429,8 @@ struct StudyUIButtonView: View {
     var body: some View {
         let isPrimary = variant == "primary"
         let isSubtle = variant == "subtle"
+        let accent = StudyDesign.accent(colorScheme)
+
         Button { onExecute(actions) } label: {
             HStack(spacing: 6) {
                 if let icon, !icon.isEmpty {
@@ -1109,9 +1440,17 @@ struct StudyUIButtonView: View {
             }
             .foregroundStyle(isPrimary ? Color.white : (isSubtle ? .secondary : .primary))
             .padding(.horizontal, 18)
-            .frame(minHeight: 44)
-            .background(isPrimary ? StudyUIPalette.accent : StudyUIPalette.color(for: isSubtle ? .clear : .muted, scheme: colorScheme), in: Capsule())
-            .overlay(Capsule().strokeBorder(isPrimary ? Color.clear : StudyUIPalette.dividerColor(scheme: colorScheme), lineWidth: isSubtle ? 0 : 0.75))
+            .frame(minHeight: StudyDesign.minTapTarget)
+            .background(
+                isPrimary ? accent : (isSubtle ? Color.clear : StudyDesign.mutedFill(colorScheme)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    isPrimary ? Color.clear : StudyDesign.hairline(colorScheme),
+                    lineWidth: isSubtle ? 0 : StudyDesign.hairlineWidth
+                )
+            )
         }
         .buttonStyle(.plain)
     }

@@ -1,9 +1,8 @@
 import Foundation
-@preconcurrency import PencilKit
 import SwiftUI
 import UIKit
 
-/// Lightweight zero-`@State` recursive dispatcher for StudyUI SDUI v1 nodes.
+/// Lightweight zero-`@State` recursive dispatcher for StudyUI SDUI v2 nodes.
 /// Static leaf nodes incur zero per-node state allocations; interactive widgets manage their own local state.
 struct DynamicNodeView: View {
     let node: StudyUINode
@@ -12,10 +11,13 @@ struct DynamicNodeView: View {
     var pencilOnly: Bool = true
     var expandAllTrigger: Bool? = nil
     var pageState: StudyUIPageStateStore? = nil
+    var onJumpToPage: ((Int) -> Void)? = nil
     var onActionToast: ((String) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
+    @Environment(\.studyUIOnJumpToPage) private var envOnJumpToPage
+    @Environment(\.studyUICurrentPageIndex) private var currentPageIndex
 
     init(
         node: StudyUINode,
@@ -24,6 +26,7 @@ struct DynamicNodeView: View {
         pencilOnly: Bool = true,
         expandAllTrigger: Bool? = nil,
         pageState: StudyUIPageStateStore? = nil,
+        onJumpToPage: ((Int) -> Void)? = nil,
         onActionToast: ((String) -> Void)? = nil
     ) {
         self.node = node
@@ -32,11 +35,26 @@ struct DynamicNodeView: View {
         self.pencilOnly = pencilOnly
         self.expandAllTrigger = expandAllTrigger
         self.pageState = pageState
+        self.onJumpToPage = onJumpToPage
         self.onActionToast = onActionToast
+    }
+
+    private var isWithinPageRange: Bool {
+        guard let range = node.pageRange, !range.isEmpty, let pageIndex = currentPageIndex else {
+            return true
+        }
+        let oneBased = pageIndex + 1
+        if range.count == 1 {
+            return oneBased == range[0]
+        }
+        let start = min(range[0], range[1])
+        let end = max(range[0], range[1])
+        return oneBased >= start && oneBased <= end
     }
 
     private var isVisible: Bool {
         if node.style?.hidden == true { return false }
+        if !isWithinPageRange { return false }
         if let when = node.when {
             return when.evaluate(in: pageState?.values ?? [:])
         }
@@ -62,7 +80,7 @@ struct DynamicNodeView: View {
     }
 
     private var dividerColor: Color {
-        StudyUIPalette.dividerColor(scheme: colorScheme)
+        StudyDesign.hairline(colorScheme)
     }
 
     private func renderChild(_ child: StudyUINode) -> DynamicNodeView {
@@ -73,6 +91,7 @@ struct DynamicNodeView: View {
             pencilOnly: pencilOnly,
             expandAllTrigger: expandAllTrigger,
             pageState: pageState,
+            onJumpToPage: onJumpToPage,
             onActionToast: onActionToast
         )
     }
@@ -81,9 +100,27 @@ struct DynamicNodeView: View {
     private var dispatchedContent: some View {
         switch node.kind {
         case .split:
-            StudyUISplitNodeView(node: node, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+            StudyUISplitNodeView(
+                node: node,
+                activeAnchor: $activeAnchor,
+                docID: docID,
+                pencilOnly: pencilOnly,
+                expandAllTrigger: expandAllTrigger,
+                pageState: pageState,
+                onJumpToPage: onJumpToPage,
+                onActionToast: onActionToast
+            )
         case .card:
-            StudyUICardNodeView(node: node, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+            StudyUICardNodeView(
+                node: node,
+                activeAnchor: $activeAnchor,
+                docID: docID,
+                pencilOnly: pencilOnly,
+                expandAllTrigger: expandAllTrigger,
+                pageState: pageState,
+                onJumpToPage: onJumpToPage,
+                onActionToast: onActionToast
+            )
         case .vstack:
             VStack(alignment: horizontalAlign, spacing: defaultSpacing) {
                 ForEach(node.children ?? []) { renderChild($0) }
@@ -106,7 +143,7 @@ struct DynamicNodeView: View {
         case .spacer:
             Spacer(minLength: node.minLength.map { CGFloat($0) })
         case .divider:
-            Rectangle().fill(dividerColor).frame(height: 0.75).padding(.vertical, 4)
+            Rectangle().fill(dividerColor).frame(height: StudyDesign.hairlineWidth).padding(.vertical, 4)
         case .badge, .chip:
             StudyUIBadgeNodeView(node: node, activeAnchor: $activeAnchor, onExecute: executeActions)
         case .text:
@@ -114,17 +151,51 @@ struct DynamicNodeView: View {
         case .quote:
             StudyUIQuoteNodeView(node: node, activeAnchor: $activeAnchor)
         case .collapse:
-            StudyUICollapseNodeView(node: node, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+            StudyUICollapseNodeView(
+                node: node,
+                activeAnchor: $activeAnchor,
+                docID: docID,
+                pencilOnly: pencilOnly,
+                expandAllTrigger: expandAllTrigger,
+                pageState: pageState,
+                onJumpToPage: onJumpToPage,
+                onActionToast: onActionToast
+            )
         case .highlight:
             StudyUIHighlightNodeView(node: node, activeAnchor: $activeAnchor)
         case .quiz:
             StudyUIQuizNodeView(node: node, activeAnchor: $activeAnchor)
         case .noteArea:
-            StudyUINoteCanvasView(docID: docID, nodeID: node.id, title: node.title, placeholder: node.placeholder, height: node.noteHeight ?? 150, pencilOnly: pencilOnly)
+            StudyUINoteCanvasView(
+                docID: docID,
+                nodeID: node.id,
+                title: node.title,
+                placeholder: node.placeholder,
+                height: node.noteHeight ?? 150,
+                pencilOnly: pencilOnly
+            )
         case .tabs, .segmented:
-            StudyUITabsNodeView(node: node, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+            StudyUITabsNodeView(
+                node: node,
+                activeAnchor: $activeAnchor,
+                docID: docID,
+                pencilOnly: pencilOnly,
+                expandAllTrigger: expandAllTrigger,
+                pageState: pageState,
+                onJumpToPage: onJumpToPage,
+                onActionToast: onActionToast
+            )
         case .callout, .tip, .warning, .keyPoint:
-            StudyUICalloutNodeView(node: node, activeAnchor: $activeAnchor, docID: docID, pencilOnly: pencilOnly, expandAllTrigger: expandAllTrigger, pageState: pageState, onActionToast: onActionToast)
+            StudyUICalloutNodeView(
+                node: node,
+                activeAnchor: $activeAnchor,
+                docID: docID,
+                pencilOnly: pencilOnly,
+                expandAllTrigger: expandAllTrigger,
+                pageState: pageState,
+                onJumpToPage: onJumpToPage,
+                onActionToast: onActionToast
+            )
         case .checklist:
             StudyUIChecklistNodeView(node: node, pageState: pageState)
         case .flashcard:
@@ -144,11 +215,23 @@ struct DynamicNodeView: View {
         case .formula:
             StudyUIFormulaNodeView(node: node)
         case .button:
-            StudyUIButtonView(title: node.title ?? node.text ?? "操作", icon: node.icon, variant: node.variant ?? "primary", actions: node.actions ?? [], onExecute: executeActions)
+            StudyUIButtonView(
+                title: node.title ?? node.text ?? "操作",
+                icon: node.icon,
+                variant: node.variant ?? "primary",
+                actions: node.actions ?? [],
+                onExecute: executeActions
+            )
         case .actionRow:
             HStack(spacing: 10) {
                 ForEach(node.actionItems ?? []) { item in
-                    StudyUIButtonView(title: item.title, icon: item.icon, variant: item.variant ?? "secondary", actions: item.actions ?? [], onExecute: executeActions)
+                    StudyUIButtonView(
+                        title: item.title,
+                        icon: item.icon,
+                        variant: item.variant ?? "secondary",
+                        actions: item.actions ?? [],
+                        onExecute: executeActions
+                    )
                 }
             }
         case .unknown:
@@ -160,7 +243,10 @@ struct DynamicNodeView: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(StudyUIPalette.color(for: .muted, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 10))
+            .background(
+                StudyDesign.mutedFill(colorScheme),
+                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+            )
         }
     }
 
@@ -195,6 +281,15 @@ struct DynamicNodeView: View {
             case .jumpToAnchor:
                 if let anchor = action.anchorID, !anchor.isEmpty {
                     withAnimation(.snappy(duration: 0.22)) { activeAnchor = anchor }
+                }
+            case .jumpToPage:
+                if let targetIndex = action.pageIndex ?? action.page.map({ $0 - 1 }), targetIndex >= 0 {
+                    if let onJumpToPage {
+                        onJumpToPage(targetIndex)
+                    } else {
+                        envOnJumpToPage?(targetIndex)
+                    }
+                    onActionToast?("已跳转至第 \(targetIndex + 1) 页")
                 }
             case .openURL:
                 if let raw = action.url, let target = URL(string: raw),

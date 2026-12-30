@@ -1,8 +1,10 @@
-# StudyUI `.studyui.json` Schema Reference (v1)
+# StudyUI `.studyui.json` Schema Reference (v2.0)
 
 StudyOS supports **Server-Driven UI (SDUI)** via declarative `.studyui.json` files. Any agent or script can generate or update interactive study cards, dual-column classroom sheets, recitation drills, and checklists **without recompiling or reinstalling the iPadOS IPA**.
 
-The PDF reading / `CATiledLayer` / 240Hz `PKCanvasView` ink engine is completely decoupled from StudyUI.
+The PDF reading / `CATiledLayer` / 240Hz native vector ink engine (`StudyInkCanvasView`, SINK v2 storage) is decoupled from StudyUI; `noteArea` widgets simply embed the same engine.
+
+> **v2.0 is a strict superset of v1.** Every existing `.studyui.json` (no `schemaVersion`, or `schemaVersion: 1`) decodes and renders identically. v2 adds optional document routing fields (`targetDocumentKey`, `targetPage`, `revision`), the `jumpToPage` action, an in-app one-tap generator and a zero-dependency Python compiler. See [section 8](#8-v20-additions).
 
 ---
 
@@ -38,8 +40,9 @@ All built-in widgets and style tokens follow strict anti-AI-slop rules:
 }
 ```
 
-- `schemaVersion` *(int, optional, default `1`)*: Forward-compatibility version tag. Older IPAs never crash on newer versions.
-- `id` *(string, recommended)*: Stable card identifier (also used as prefix for persisted PencilKit `.drawing` notes and `state` persistence).
+- `schemaVersion` *(int, optional, default `1`)*: Forward-compatibility version tag (`2` for v2 cards). Older IPAs never crash on newer versions.
+- `id` *(string, recommended)*: Stable card identifier (also used as prefix for persisted ink notes and `state` persistence).
+- `targetDocumentKey`, `targetPage`, `revision` *(optional, v2)*: Companion-card routing and hot-update tracking, see [section 8](#8-v20-additions).
 - `type` *(string, required)*: Node type name. Unknown future types gracefully render a subtle fallback notice without crashing.
 - `title` *(string, optional)*: Display title in card switcher menu and headers.
 - `state` *(object, optional)*: Initial page-level key-value dictionary (`string`, `bool`, `number`, or `string[]`). Persisted locally per `docID` via `UserDefaults` for checklist/flashcard mastery/self-score continuity.
@@ -104,7 +107,8 @@ Supported on `button`, `actionRow` items, and optional post-interaction hooks:
   { "type": "openURL", "url": "https://example.com" },
   { "type": "copyText", "text": "核心公式：f'(x) = 1/x - a" },
   { "type": "resetState" },
-  { "type": "triggerAI", "prompt": "请讲解这道题的关键突破口" }
+  { "type": "triggerAI", "prompt": "请讲解这道题的关键突破口" },
+  { "type": "jumpToPage", "pageIndex": 2, "page": 3 }
 ]
 ```
 
@@ -117,6 +121,7 @@ Supported on `button`, `actionRow` items, and optional post-interaction hooks:
 | `copyText` | `text` | Copies text to iPad pasteboard with toast feedback |
 | `resetState` | *(optional `key`)* | Resets one key or entire card state back to JSON defaults |
 | `triggerAI` | `prompt` *(optional `text`)* | Copies contextual prompt + notifies toast for quick Gemini handoff |
+| `jumpToPage` *(v2)* | `pageIndex` *(0-based)* **or** `page` *(1-based)* | Scrolls the PDF reader to that page (`pageIndex` wins when both are present). Ignored by older IPAs |
 
 ---
 
@@ -146,7 +151,7 @@ Supported on `button`, `actionRow` items, and optional post-interaction hooks:
 | `highlight` | `text`, `anchorID` | Dashed accent capsule anchor tag |
 | `collapse` | `title`, `text`, `isExpandedByDefault`, `anchorID`, `children` | Accordion card synced with `activeAnchor` and global expand/collapse |
 | `quiz` | `text`, `options[]` (`{key,text}`), `answerKey`, `explanation` | Multiple-choice card with instant green/red feedback |
-| `noteArea` | `id`, `title`, `placeholder`, `noteHeight` (default `150`) | Embedded dot-grid PencilKit canvas persisted per `(docID, nodeID)` |
+| `noteArea` | `id`, `title`, `placeholder`, `noteHeight` (default `150`) | Embedded dot-grid native vector ink canvas (`StudyInkCanvasView`) persisted per `(docID, nodeID)` as SINK v2 |
 
 ### 5.3 New Reusable Study Widgets
 
@@ -269,8 +274,72 @@ Supported on `button`, `actionRow` items, and optional post-interaction hooks:
    python3 -m json.tool my_card.studyui.json > /dev/null
    ```
 2. **Place file for automatic discovery**:
-   - **Cloud hot-update**: Put `*.studyui.json` inside your mounted library's `StudyOS_Cards/` folder (or synced Drive cache `Documents/StudyOS_Cards/`).
-   - **Refresh in StudyOS**: Open the dual-column classroom view and tap the refresh icon (`arrow.clockwise`) or pull down to refresh. Newer modification dates override bundled fallback cards with the same `id`.
+   - **Cloud hot-update**: Put `*.studyui.json` anywhere inside your Google Drive library (it is auto-synced next to PDF / Markdown / HTML / TeX and validated before it is cached) or in the mounted library's `StudyOS_Cards/` folder (cache: `Documents/StudyOS_Cards/`).
+   - **LAN sync**: `tools/kb_sync_server.py` serves the compound suffix `*.studyui.json` only; plain `.json` files are still rejected.
+   - **Refresh in StudyOS**: v2 reloads open companion cards automatically when the card catalog changes (no tap needed). In the classroom view you can still tap the refresh icon (`arrow.clockwise`). Newer modification dates override bundled fallback cards with the same `id`; user state (checked items, scores, tabs) is preserved, see `mergeDefaults` below.
 3. **Backward Compatibility**:
    - All legacy `.studyui.json` files (without `schemaVersion`, `state`, `style`, or `when`) decode and render identically.
    - Any unrecognized future node `type` safely falls back to `.unknown` instead of throwing a decode error.
+
+---
+
+## 8. v2.0 Additions
+
+### 8.1 Routing & Revision Fields (all optional)
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `targetDocumentKey` | string | Logical key of the PDF this card accompanies, e.g. `"02_数学/导数专题"`. Compared after normalization (see below). |
+| `targetDocument` | string | Legacy / alternative name (file stem or relative path) with the same matching rules. |
+| `targetPage` | int (1-based) | Pins the card to one PDF page. Without it the card is document-wide. |
+| `revision` | int | Monotonic version counter so tooling can tell which copy is newer. |
+| `pages` | object | Optional map `"<1-based page>": <node>` for a multi-page card inside one file. |
+
+Example:
+
+```json
+{
+  "schemaVersion": 2,
+  "id": "deriv-p3",
+  "type": "vstack",
+  "title": "导数专题 · 第 3 页",
+  "targetDocumentKey": "02_数学/导数专题",
+  "targetPage": 3,
+  "revision": 2,
+  "children": [
+    { "id": "back", "type": "button", "title": "跳回原页 P3", "actions": [ { "type": "jumpToPage", "pageIndex": 2, "page": 3 } ] }
+  ]
+}
+```
+
+### 8.2 Companion-Card Matching
+
+When a PDF page is shown, StudyOS resolves its companion card in this order and **never falls back to a demo card** (unrelated PDFs get `nil`):
+
+1. A page-level card: file `<name>_p<N>.studyui.json` or `targetPage == N`.
+2. A multi-page card whose `pages["N"]` exists.
+3. A document-level card matched by `targetDocumentKey` / `targetDocument` / `id` / file stem / `title`.
+
+Both sides are normalized with the same rules used for annotation keys, so `2026-12-29_导数专题_v2_11页.pdf`, `导数专题.pdf` and the key `导数专题` all match the same card: date prefixes, `_v2`-style version suffixes, `_11页` page-count suffixes and `_修订版` / `_最新版` style tags are stripped.
+
+### 8.3 State-Preserving Hot Reload
+
+When a card is updated while it is open, new default `state` keys are merged in (`mergeDefaults`) but any key the user already changed (checked items, flashcard mastery, tab, self-score) is kept. `reset` still returns to the latest JSON defaults.
+
+### 8.4 Generating Cards
+
+- **In-app (offline, <50 ms)**: the companion panel's one-tap menu builds a v2 card from the current page text (and paired `.tex` snippet): headings, numbered problems, formulas and key-point callouts as collapsible sections, plus a checklist, a self-score stepper, a `noteArea` and a `jumpToPage` back-link.
+- **In-app (AI)**: the same menu can ask any OpenAI-compatible model (your own key, kept in the system Keychain) for a richer card; the response is validated with the same parser before it is saved.
+- **Command line** (Python 3 standard library only):
+
+  ```bash
+  python tools/studyui_gen.py --input handout.md --output 导数专题_p3.studyui.json \
+    --target-key "02_数学/导数专题" --target-page 3 --revision 2 --validate
+  ```
+
+  Markdown / LaTeX headings, callouts, steps, cloze blanks, quizzes, checklists and note areas are compiled into a v2 card.
+
+### 8.5 Compatibility Notes
+
+- v1 renderers ignore the new optional fields and treat `jumpToPage` as an unknown action.
+- `schemaVersion` is informational: parsing never fails because of it.

@@ -1,19 +1,29 @@
 import Foundation
-@preconcurrency import PencilKit
 import SwiftUI
 
-private struct StudyUISharedToolPickerKey: EnvironmentKey {
-    static let defaultValue: PKToolPicker? = nil
+private struct StudyUIOnJumpToPageKey: EnvironmentKey {
+    static let defaultValue: ((Int) -> Void)? = nil
+}
+
+private struct StudyUICurrentPageIndexKey: EnvironmentKey {
+    static let defaultValue: Int? = nil
 }
 
 extension EnvironmentValues {
-    var studyUISharedToolPicker: PKToolPicker? {
-        get { self[StudyUISharedToolPickerKey.self] }
-        set { self[StudyUISharedToolPickerKey.self] = newValue }
+    /// Callback fired by `.jumpToPage` actions. Receives a 0-based `pageIndex`.
+    var studyUIOnJumpToPage: ((Int) -> Void)? {
+        get { self[StudyUIOnJumpToPageKey.self] }
+        set { self[StudyUIOnJumpToPageKey.self] = newValue }
+    }
+
+    /// Optional 0-based current PDF page index used to evaluate `StudyUINode.pageRange` visibility.
+    var studyUICurrentPageIndex: Int? {
+        get { self[StudyUICurrentPageIndexKey.self] }
+        set { self[StudyUICurrentPageIndexKey.self] = newValue }
     }
 }
 
-// MARK: - Declarative Generative UI Protocol (StudyUI v1)
+// MARK: - Declarative Generative UI Protocol (StudyUI v2, 100% v1 Backward Compatible)
 
 enum StudyUITextStyle: String, Codable, Sendable {
     case title
@@ -149,6 +159,7 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         case setState
         case toggleState
         case jumpToAnchor
+        case jumpToPage
         case openURL
         case copyText
         case resetState
@@ -160,15 +171,25 @@ struct StudyUIAction: Codable, Sendable, Equatable {
     var key: String?
     var value: StudyUIValue?
     var anchorID: String?
+    /// 0-based target page index for `.jumpToPage` (v2 preferred).
+    var pageIndex: Int?
+    /// 1-based target page number for `.jumpToPage` (converted to 0-based `pageIndex` on dispatch).
+    var page: Int?
     var url: String?
     var text: String?
     var prompt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type, key, value, anchorID, pageIndex, page, url, text, prompt
+    }
 
     init(
         type: ActionType,
         key: String? = nil,
         value: StudyUIValue? = nil,
         anchorID: String? = nil,
+        pageIndex: Int? = nil,
+        page: Int? = nil,
         url: String? = nil,
         text: String? = nil,
         prompt: String? = nil
@@ -177,6 +198,8 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         self.key = key
         self.value = value
         self.anchorID = anchorID
+        self.pageIndex = pageIndex
+        self.page = page
         self.url = url
         self.text = text
         self.prompt = prompt
@@ -189,9 +212,24 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         self.key = try? c.decode(String.self, forKey: .key)
         self.value = try? c.decode(StudyUIValue.self, forKey: .value)
         self.anchorID = try? c.decode(String.self, forKey: .anchorID)
+        self.pageIndex = try? c.decode(Int.self, forKey: .pageIndex)
+        self.page = try? c.decode(Int.self, forKey: .page)
         self.url = try? c.decode(String.self, forKey: .url)
         self.text = try? c.decode(String.self, forKey: .text)
         self.prompt = try? c.decode(String.self, forKey: .prompt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type.rawValue, forKey: .type)
+        try c.encodeIfPresent(key, forKey: .key)
+        try c.encodeIfPresent(value, forKey: .value)
+        try c.encodeIfPresent(anchorID, forKey: .anchorID)
+        try c.encodeIfPresent(pageIndex, forKey: .pageIndex)
+        try c.encodeIfPresent(page, forKey: .page)
+        try c.encodeIfPresent(url, forKey: .url)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(prompt, forKey: .prompt)
     }
 }
 
@@ -242,6 +280,21 @@ struct StudyUINode: Codable, Identifiable, Sendable {
     let kind: Kind
     let rawType: String
     var schemaVersion: Int?
+    /// Logical document name or filename that this companion card targets (v1).
+    var targetDocument: String?
+    /// Stable normalized document key that this companion card targets (v2).
+    var targetDocumentKey: String?
+    /// Optional 1-based target page number for page-scoped v2 cards.
+    var targetPage: Int?
+    /// Optional monotonic revision number for hot-update tracking (v2).
+    var revision: Int?
+    /// Optional 1-based page routing table (e.g. `"1": { ... }, "2": { ... }`) for multi-page single-file cards.
+    var pages: [String: StudyUINode]?
+    /// Optional 1-based inclusive page range `[start, end]` restricting node visibility.
+    var pageRange: [Int]?
+    /// Optional ISO-8601 timestamp describing when the card was last updated.
+    var updatedAt: String?
+
     var title: String?
     var text: String?
     var textStyle: StudyUITextStyle?
@@ -288,7 +341,10 @@ struct StudyUINode: Codable, Identifiable, Sendable {
     var unit: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, type, schemaVersion, title, text, textStyle, anchorID
+        case id, type, schemaVersion
+        case targetDocument, targetDocumentKey, targetPage, revision
+        case pages, pageRange, updatedAt
+        case title, text, textStyle, anchorID
         case isExpandedByDefault, noteHeight, placeholder
         case children, left, right
         case options, answerKey, explanation
@@ -308,6 +364,13 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         kind: Kind,
         rawType: String? = nil,
         schemaVersion: Int? = nil,
+        targetDocument: String? = nil,
+        targetDocumentKey: String? = nil,
+        targetPage: Int? = nil,
+        revision: Int? = nil,
+        pages: [String: StudyUINode]? = nil,
+        pageRange: [Int]? = nil,
+        updatedAt: String? = nil,
         title: String? = nil,
         text: String? = nil,
         textStyle: StudyUITextStyle? = nil,
@@ -331,6 +394,13 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         self.kind = kind
         self.rawType = rawType ?? kind.rawValue
         self.schemaVersion = schemaVersion
+        self.targetDocument = targetDocument
+        self.targetDocumentKey = targetDocumentKey
+        self.targetPage = targetPage
+        self.revision = revision
+        self.pages = pages
+        self.pageRange = pageRange
+        self.updatedAt = updatedAt
         self.title = title
         self.text = text
         self.textStyle = textStyle
@@ -358,6 +428,13 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         self.kind = Kind(rawValue: typeStr) ?? .unknown
         self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
         self.schemaVersion = try? c.decode(Int.self, forKey: .schemaVersion)
+        self.targetDocument = try? c.decode(String.self, forKey: .targetDocument)
+        self.targetDocumentKey = try? c.decode(String.self, forKey: .targetDocumentKey)
+        self.targetPage = try? c.decode(Int.self, forKey: .targetPage)
+        self.revision = try? c.decode(Int.self, forKey: .revision)
+        self.pages = try? c.decode([String: StudyUINode].self, forKey: .pages)
+        self.pageRange = try? c.decode([Int].self, forKey: .pageRange)
+        self.updatedAt = try? c.decode(String.self, forKey: .updatedAt)
         self.title = try? c.decode(String.self, forKey: .title)
         self.text = try? c.decode(String.self, forKey: .text)
         self.textStyle = try? c.decode(StudyUITextStyle.self, forKey: .textStyle)
@@ -413,6 +490,13 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(rawType, forKey: .type)
         try c.encodeIfPresent(schemaVersion, forKey: .schemaVersion)
+        try c.encodeIfPresent(targetDocument, forKey: .targetDocument)
+        try c.encodeIfPresent(targetDocumentKey, forKey: .targetDocumentKey)
+        try c.encodeIfPresent(targetPage, forKey: .targetPage)
+        try c.encodeIfPresent(revision, forKey: .revision)
+        try c.encodeIfPresent(pages, forKey: .pages)
+        try c.encodeIfPresent(pageRange, forKey: .pageRange)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try c.encodeIfPresent(title, forKey: .title)
         try c.encodeIfPresent(text, forKey: .text)
         try c.encodeIfPresent(textStyle, forKey: .textStyle)

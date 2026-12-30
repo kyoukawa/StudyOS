@@ -103,71 +103,74 @@ enum StudyOSDebugFixtures {
             cg2.setFillColor(UIColor.white.cgColor)
             cg2.fill(pageRect)
             drawText("StudyOS · 第 2 页：双层渲染基准", at: CGPoint(x: 36, y: 50), size: 20, weight: .bold, color: .black)
-            drawText("CATiledLayer (512×512) + Live PKCanvasView", at: CGPoint(x: 36, y: 86), size: 13, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
+            drawText("CATiledLayer (512×512) + 原生 StudyInkCanvasView 240Hz 实时墨迹", at: CGPoint(x: 36, y: 86), size: 13, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
         }
 
         try? data.write(to: targetURL, options: .atomic)
         return targetURL
     }
 
+    /// Builds a native vector `StudyStroke` from sample points (12 ms sampling cadence).
+    /// When `holdEndSeconds > 0`, appends a stationary tail so Draw-and-Hold detection fires.
     static func makeSampleStroke(
         points: [CGPoint],
-        color: UIColor,
-        inkType: PKInkingTool.InkType = .pen,
+        color: StudyColorRGBA,
+        brush: StudyBrushKind = .fountain,
         width: CGFloat = 2.4,
-        holdEndSeconds: TimeInterval = 0.0
-    ) -> PKStroke {
-        let ink = PKInk(inkType, color: color)
-        let size = CGSize(width: width, height: width)
-        var controlPoints: [PKStrokePoint] = []
-        for (i, pt) in points.enumerated() {
-            controlPoints.append(
-                PKStrokePoint(
-                    location: pt,
-                    timeOffset: TimeInterval(i) * 0.012,
-                    size: size,
-                    opacity: 1.0,
-                    force: 1.0,
-                    azimuth: 0.0,
-                    altitude: .pi * 0.5
-                )
+        holdEndSeconds: TimeInterval = 0.0,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) -> StudyStroke {
+        var studyPoints: [StudyStrokePoint] = points.enumerated().map { index, pt in
+            StudyStrokePoint(
+                x: Float(pt.x),
+                y: Float(pt.y),
+                timestamp: TimeInterval(index) * 0.012,
+                force: 1.0,
+                altitude: Float.pi * 0.5,
+                azimuth: 0.0,
+                width: Float(width)
             )
         }
         if holdEndSeconds > 0, let last = points.last {
             let baseTime = TimeInterval(points.count) * 0.012
             for step in 1...6 {
-                controlPoints.append(
-                    PKStrokePoint(
-                        location: CGPoint(x: last.x + CGFloat(step % 2) * 0.4, y: last.y),
-                        timeOffset: baseTime + holdEndSeconds * Double(step) / 6.0,
-                        size: size,
-                        opacity: 1.0,
+                studyPoints.append(
+                    StudyStrokePoint(
+                        x: Float(last.x + CGFloat(step % 2) * 0.4),
+                        y: Float(last.y),
+                        timestamp: baseTime + holdEndSeconds * Double(step) / 6.0,
                         force: 1.0,
+                        altitude: Float.pi * 0.5,
                         azimuth: 0.0,
-                        altitude: .pi * 0.5
+                        width: Float(width)
                     )
                 )
             }
         }
-        let path = PKStrokePath(controlPoints: controlPoints, creationDate: Date())
-        return PKStroke(ink: ink, path: path)
+        return StudyStroke(
+            brush: brush,
+            color: color,
+            baseWidth: Float(width),
+            points: studyPoints,
+            updatedAt: updatedAt
+        )
     }
 
-    /// Creates a rich demonstration drawing for page 0 of the sample PDF.
+    /// Creates a rich demonstration `StudyInkDocument` for page 0 of the sample PDF.
     /// Deliberately appends the yellow highlighter AFTER the black pen stroke to prove Highlight Behind Ink.
-    static func makeSampleOverlayDrawing() -> PKDrawing {
-        var strokes: [PKStroke] = []
+    static func makeSampleOverlayDocument() -> StudyInkDocument {
+        var doc = StudyInkDocument()
 
         // Crisp black pen note over the conclusion line
         let blackTextLine: [CGPoint] = (0...24).map { i in
             let t = CGFloat(i) / 24.0
             return CGPoint(x: 42 + t * 280, y: 250 + sin(t * .pi * 6) * 2.5)
         }
-        strokes.append(makeSampleStroke(points: blackTextLine, color: .black, inkType: .pen, width: 2.6))
+        doc.append(makeSampleStroke(points: blackTextLine, color: .black, brush: .fountain, width: 2.6))
 
         // Red underline under x₀ = 1/a
         let redLine = [CGPoint(x: 280, y: 262), CGPoint(x: 342, y: 262)]
-        strokes.append(makeSampleStroke(points: redLine, color: .systemRed, inkType: .pen, width: 2.4))
+        doc.append(makeSampleStroke(points: redLine, color: .red, brush: .ballpoint, width: 2.4))
 
         // Blue snapped rectangle in dot-grid area
         let rectPts: [CGPoint] = [
@@ -177,19 +180,24 @@ enum StudyOSDebugFixtures {
             CGPoint(x: 68, y: 490),
             CGPoint(x: 68, y: 400)
         ]
-        strokes.append(makeSampleStroke(points: rectPts, color: .systemBlue, inkType: .pen, width: 2.5))
+        doc.append(makeSampleStroke(points: rectPts, color: .blue, brush: .ballpoint, width: 2.5))
 
         // Yellow highlighter stroke appended LAST -> still rendered BELOW black/red/blue ink!
         let highlightPts = [CGPoint(x: 38, y: 248), CGPoint(x: 350, y: 248)]
-        strokes.append(makeSampleStroke(points: highlightPts, color: UIColor.systemYellow.withAlphaComponent(0.55), inkType: .marker, width: 18))
+        doc.append(makeSampleStroke(points: highlightPts, color: .yellowMarker, brush: .marker, width: 18))
 
         // Black diagonal arrow in dot-grid area
         let shaft = [CGPoint(x: 260, y: 470), CGPoint(x: 390, y: 420)]
-        strokes.append(makeSampleStroke(points: shaft, color: .black, inkType: .pen, width: 2.5))
+        doc.append(makeSampleStroke(points: shaft, color: .black, brush: .fountain, width: 2.5))
         let head = [CGPoint(x: 374, y: 416), CGPoint(x: 390, y: 420), CGPoint(x: 380, y: 433)]
-        strokes.append(makeSampleStroke(points: head, color: .black, inkType: .pen, width: 2.5))
+        doc.append(makeSampleStroke(points: head, color: .black, brush: .fountain, width: 2.5))
 
-        return PKDrawing(strokes: strokes)
+        return doc
+    }
+
+    /// Legacy `PKDrawing` bridge kept for callers that still persist through `DrawingStore.saveDrawing`.
+    static func makeSampleOverlayDrawing() -> PKDrawing {
+        StudyInkCodec.toPKDrawing(makeSampleOverlayDocument())
     }
 
     private static func drawText(

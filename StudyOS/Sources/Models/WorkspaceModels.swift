@@ -89,18 +89,20 @@ enum DocumentKind: String, Codable, Hashable {
 
 enum WorkspaceInspectorMode: String, CaseIterable, Identifiable {
     case none
-    case companion
-    case scratchpad
-    case copilot
+    case companion   // "学案"
+    case comparePDF  // "对照"
+    case scratchpad  // "演算"
+    case copilot     // "助教"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .none: return "收起"
-        case .companion: return "伴学"
-        case .scratchpad: return "草稿"
-        case .copilot: return "AI"
+        case .companion: return "学案"
+        case .comparePDF: return "对照"
+        case .scratchpad: return "演算"
+        case .copilot: return "助教"
         }
     }
 
@@ -108,10 +110,28 @@ enum WorkspaceInspectorMode: String, CaseIterable, Identifiable {
         switch self {
         case .none: return "sidebar.right"
         case .companion: return "book.pages"
+        case .comparePDF: return "doc.on.doc"
         case .scratchpad: return "square.and.pencil"
         case .copilot: return "sparkles"
         }
     }
+}
+
+enum ScratchPaperTemplate: String, CaseIterable, Codable, Identifiable, Sendable {
+    case dot = "点阵"
+    case grid = "方格"
+    case ruled = "横线"
+    case blank = "空白"
+
+    var id: String { rawValue }
+}
+
+struct ExtractedSnippetItem: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let documentKey: String
+    let sourcePageIndex: Int
+    let imageFileName: String
+    let createdAt: Date
 }
 
 enum StableKeyBuilder {

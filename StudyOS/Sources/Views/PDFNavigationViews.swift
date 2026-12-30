@@ -63,111 +63,583 @@ struct PDFOutlineNode: Identifiable, Hashable {
     }
 }
 
-// MARK: - Outline Sheet
+// MARK: - Unified 3-in-1 Navigation Sheet
 
-struct PDFOutlineSheetView: View {
+enum PDFNavigationTab: String, CaseIterable, Identifiable {
+    case outline = "目录"
+    case thumbnails = "缩略图"
+    case viewOptions = "视图"
+
+    var id: String { rawValue }
+}
+
+struct PDFUnifiedNavigationSheet: View {
+    var initialTab: PDFNavigationTab = .outline
+    let document: PDFDocument?
+    let documentKey: String
     let outlineNodes: [PDFOutlineNode]
     let texOutline: [TeXOutlineItem]
     let totalPages: Int
     let currentPageIndex: Int
+    @ObservedObject var pdfController: PDFReaderController
+    let onSelectDestination: (PDFDestination) -> Void
+    let onSelectPage: (Int) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var cache = PDFThumbnailCache()
+    @State private var selectedTab: PDFNavigationTab
+    @State private var annotatedPages: Set<Int> = []
+    @State private var onlyAnnotatedThumbnails: Bool = false
+    @State private var pageJumpInput: String = ""
+    @State private var sliderPage: Double = 1
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 116, maximum: 156), spacing: StudyDesign.spacingL)
+    ]
+
+    init(
+        initialTab: PDFNavigationTab = .outline,
+        document: PDFDocument?,
+        documentKey: String,
+        outlineNodes: [PDFOutlineNode],
+        texOutline: [TeXOutlineItem],
+        totalPages: Int,
+        currentPageIndex: Int,
+        pdfController: PDFReaderController,
+        onSelectDestination: @escaping (PDFDestination) -> Void,
+        onSelectPage: @escaping (Int) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.initialTab = initialTab
+        self.document = document
+        self.documentKey = documentKey
+        self.outlineNodes = outlineNodes
+        self.texOutline = texOutline
+        self.totalPages = totalPages
+        self.currentPageIndex = currentPageIndex
+        self.pdfController = pdfController
+        self.onSelectDestination = onSelectDestination
+        self.onSelectPage = onSelectPage
+        self.onDismiss = onDismiss
+        _selectedTab = State(initialValue: initialTab)
+        _pageJumpInput = State(initialValue: "\(max(1, currentPageIndex + 1))")
+        _sliderPage = State(initialValue: Double(max(1, currentPageIndex + 1)))
+    }
+
+    private var safeTotalPages: Int {
+        max(1, totalPages > 0 ? totalPages : (document?.pageCount ?? 1))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                StudySegmentedPill(
+                    items: PDFNavigationTab.allCases,
+                    selection: $selectedTab,
+                    title: { $0.rawValue },
+                    systemImage: { tab in
+                        switch tab {
+                        case .outline: return "list.bullet.indent"
+                        case .thumbnails: return "square.grid.2x2"
+                        case .viewOptions: return "slider.horizontal.3"
+                        }
+                    }
+                )
+                .padding(.horizontal, StudyDesign.spacingL)
+                .padding(.vertical, StudyDesign.spacingM)
+
+                Rectangle()
+                    .fill(StudyDesign.hairline(colorScheme))
+                    .frame(height: StudyDesign.hairlineWidth)
+
+                Group {
+                    switch selectedTab {
+                    case .outline:
+                        PDFOutlineListContent(
+                            outlineNodes: outlineNodes,
+                            texOutline: texOutline,
+                            totalPages: safeTotalPages,
+                            currentPageIndex: currentPageIndex,
+                            annotatedPages: annotatedPages,
+                            onSelectDestination: onSelectDestination,
+                            onSelectPage: onSelectPage,
+                            onDismiss: onDismiss
+                        )
+                    case .thumbnails:
+                        thumbnailsTabContent
+                    case .viewOptions:
+                        viewOptionsTabContent
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(StudyOSGlassCanvasBackground())
+            .navigationTitle("导航与视图")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    StudyIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: "完成",
+                        action: onDismiss
+                    )
+                }
+            }
+            .task(id: documentKey) {
+                annotatedPages = DrawingStore.shared.annotatedPageIndices(for: documentKey)
+            }
+            .onAppear {
+                pageJumpInput = "\(min(safeTotalPages, max(1, currentPageIndex + 1)))"
+                sliderPage = Double(min(safeTotalPages, max(1, currentPageIndex + 1)))
+            }
+        }
+        .presentationCornerRadius(StudyDesign.panelRadius)
+    }
+
+    @ViewBuilder
+    private var thumbnailsTabContent: some View {
+        if let document, document.pageCount > 0 {
+            let indices: [Int] = {
+                if onlyAnnotatedThumbnails {
+                    return annotatedPages.filter { $0 >= 0 && $0 < document.pageCount }.sorted()
+                }
+                return Array(0..<document.pageCount)
+            }()
+
+            VStack(spacing: 0) {
+                if !annotatedPages.isEmpty {
+                    HStack(spacing: StudyDesign.spacingS) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(StudyDesign.accent(colorScheme))
+                                .frame(width: 7, height: 7)
+                            Text("\(annotatedPages.count) 页含批注")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                onlyAnnotatedThumbnails.toggle()
+                            }
+                        } label: {
+                            Text(onlyAnnotatedThumbnails ? "显示全部页" : "仅看批注页")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(onlyAnnotatedThumbnails ? Color.white : StudyDesign.accent(colorScheme))
+                                .padding(.horizontal, StudyDesign.spacingM)
+                                .padding(.vertical, 6)
+                                .background(
+                                    onlyAnnotatedThumbnails
+                                        ? StudyDesign.accent(colorScheme)
+                                        : StudyDesign.mutedFill(colorScheme),
+                                    in: Capsule(style: .continuous)
+                                )
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, StudyDesign.spacingL)
+                    .padding(.vertical, StudyDesign.spacingXS)
+
+                    Rectangle()
+                        .fill(StudyDesign.hairline(colorScheme))
+                        .frame(height: StudyDesign.hairlineWidth)
+                }
+
+                if indices.isEmpty {
+                    ContentUnavailableView(
+                        "暂无批注页",
+                        systemImage: "pencil.tip",
+                        description: Text("在页面上书写后，此处会显示带蓝点标记的缩略图。")
+                    )
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: StudyDesign.spacingL) {
+                                ForEach(indices, id: \.self) { index in
+                                    PDFThumbnailGridCell(
+                                        document: document,
+                                        pageIndex: index,
+                                        isCurrent: index == currentPageIndex,
+                                        hasAnnotations: annotatedPages.contains(index),
+                                        cache: cache,
+                                        onTap: {
+                                            onSelectPage(index)
+                                            onDismiss()
+                                        }
+                                    )
+                                    .id(index)
+                                }
+                            }
+                            .padding(StudyDesign.spacingL)
+                        }
+                        .onAppear {
+                            if indices.contains(currentPageIndex) {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(currentPageIndex, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ContentUnavailableView(
+                "暂无页面",
+                systemImage: "square.grid.2x2",
+                description: Text("当前 PDF 未加载或页数为 0。")
+            )
+        }
+    }
+
+    private var viewOptionsTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: StudyDesign.spacingL) {
+                // Scroll mode section
+                VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+                    Label("翻页与滚动模式", systemImage: "rectangle.portrait.on.rectangle.portrait")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    HStack(spacing: StudyDesign.spacingM) {
+                        viewModeButton(
+                            title: "连续滚动",
+                            subtitle: "纵向平滑浏览多页",
+                            systemImage: "scroll",
+                            isSelected: pdfController.isContinuousScroll
+                        ) {
+                            if !pdfController.isContinuousScroll {
+                                pdfController.toggleScrollMode()
+                            }
+                        }
+
+                        viewModeButton(
+                            title: "单页翻页",
+                            subtitle: "逐页聚焦做题",
+                            systemImage: "doc.plaintext",
+                            isSelected: !pdfController.isContinuousScroll
+                        ) {
+                            if pdfController.isContinuousScroll {
+                                pdfController.toggleScrollMode()
+                            }
+                        }
+                    }
+                }
+                .padding(StudyDesign.spacingL)
+                .background(
+                    StudyDesign.elevatedSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+
+                // Zoom section
+                VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+                    Label("视图缩放", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Button {
+                        pdfController.zoomToFit()
+                        onDismiss()
+                    } label: {
+                        HStack {
+                            Label("适合屏幕宽度", systemImage: "aspectratio")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Image(systemName: "arrow.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, StudyDesign.spacingM)
+                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                        .background(
+                            StudyDesign.mutedFill(colorScheme),
+                            in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(StudyDesign.spacingL)
+                .background(
+                    StudyDesign.elevatedSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+
+                // Page jump section
+                VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+                    HStack {
+                        Label("页码跳转", systemImage: "number")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("当前第 \(currentPageIndex + 1) / \(safeTotalPages) 页")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if safeTotalPages > 1 {
+                        Slider(
+                            value: $sliderPage,
+                            in: 1...Double(safeTotalPages),
+                            step: 1
+                        )
+                        .tint(StudyDesign.accent(colorScheme))
+                        .onChange(of: sliderPage) { _, newValue in
+                            let target = max(0, min(safeTotalPages - 1, Int(newValue.rounded()) - 1))
+                            pageJumpInput = "\(target + 1)"
+                        }
+                    }
+
+                    HStack(spacing: StudyDesign.spacingS) {
+                        TextField("输入页码", text: $pageJumpInput)
+                            .keyboardType(.numberPad)
+                            .font(.subheadline.monospacedDigit())
+                            .padding(.horizontal, StudyDesign.spacingM)
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .background(
+                                StudyDesign.mutedFill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                    .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                            )
+
+                        Button {
+                            jumpToInputPage()
+                        } label: {
+                            Text("跳转")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, StudyDesign.spacingL)
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                                .background(
+                                    StudyDesign.accent(colorScheme),
+                                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: StudyDesign.spacingS) {
+                        quickJumpButton("首页", disabled: currentPageIndex <= 0) {
+                            onSelectPage(0)
+                            onDismiss()
+                        }
+                        quickJumpButton("上一页", disabled: currentPageIndex <= 0) {
+                            onSelectPage(max(0, currentPageIndex - 1))
+                            onDismiss()
+                        }
+                        quickJumpButton("下一页", disabled: currentPageIndex >= safeTotalPages - 1) {
+                            onSelectPage(min(safeTotalPages - 1, currentPageIndex + 1))
+                            onDismiss()
+                        }
+                        quickJumpButton("末页", disabled: currentPageIndex >= safeTotalPages - 1) {
+                            onSelectPage(safeTotalPages - 1)
+                            onDismiss()
+                        }
+                    }
+                }
+                .padding(StudyDesign.spacingL)
+                .background(
+                    StudyDesign.elevatedSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+            }
+            .padding(StudyDesign.spacingL)
+        }
+    }
+
+    private func viewModeButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let accent = StudyDesign.accent(colorScheme)
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: StudyDesign.spacingXS) {
+                Image(systemName: systemImage)
+                    .font(.headline)
+                    .foregroundStyle(isSelected ? accent : .secondary)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isSelected ? accent : .primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
+            .padding(StudyDesign.spacingM)
+            .background(
+                isSelected ? accent.opacity(colorScheme == .dark ? 0.18 : 0.10) : StudyDesign.mutedFill(colorScheme),
+                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? accent.opacity(0.65) : StudyDesign.hairline(colorScheme),
+                        lineWidth: isSelected ? 1.25 : StudyDesign.hairlineWidth
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func quickJumpButton(_ title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.5) : Color.primary)
+                .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                .background(
+                    StudyDesign.mutedFill(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private func jumpToInputPage() {
+        let parsed = Int(pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? Int(sliderPage.rounded())
+        let targetIndex = max(0, min(safeTotalPages - 1, parsed - 1))
+        onSelectPage(targetIndex)
+        onDismiss()
+    }
+}
+
+// MARK: - Shared Outline List Content
+
+private struct PDFOutlineListContent: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let outlineNodes: [PDFOutlineNode]
+    let texOutline: [TeXOutlineItem]
+    let totalPages: Int
+    let currentPageIndex: Int
+    var annotatedPages: Set<Int> = []
     let onSelectDestination: (PDFDestination) -> Void
     let onSelectPage: (Int) -> Void
     let onDismiss: () -> Void
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if !outlineNodes.isEmpty {
-                    List {
-                        OutlineGroup(outlineNodes, children: \.children) { node in
-                            outlineRow(for: node)
-                                .listRowBackground(StudyOSGlassListRowSurface())
-                        }
+        Group {
+            if !outlineNodes.isEmpty {
+                List {
+                    OutlineGroup(outlineNodes, children: \.children) { node in
+                        outlineRow(for: node)
+                            .listRowBackground(StudyOSGlassListRowSurface())
                     }
-                    .listStyle(.insetGrouped)
-                    .listRowSeparatorTint(Color.primary.opacity(0.08))
-                    .studyOSGlassSheetStyle()
-                } else if !texOutline.isEmpty {
-                    List(texOutline) { item in
-                        Button {
-                            let safeTotal = max(1, totalPages)
-                            let target = min(
-                                max(0, totalPages - 1),
-                                Int((Double(safeTotal) * item.estimatedFraction).rounded())
-                            )
-                            onSelectPage(target)
-                            onDismiss()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(item.displayPrefix)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Text(item.title)
-                                    .font(item.level == 1 ? .subheadline.weight(.semibold) : .footnote)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                Spacer(minLength: 4)
-                            }
-                            .padding(.leading, CGFloat(max(0, item.level - 1) * 14))
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(StudyOSGlassListRowSurface())
-                    }
-                    .listStyle(.insetGrouped)
-                    .listRowSeparatorTint(Color.primary.opacity(0.08))
-                    .studyOSGlassSheetStyle()
-                } else {
-                    ContentUnavailableView(
-                        "暂无目录",
-                        systemImage: "list.bullet.indent",
-                        description: Text("当前 PDF 未包含大纲目录。")
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(StudyOSGlassCanvasBackground())
                 }
-            }
-            .navigationTitle("目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
+                .listStyle(.insetGrouped)
+                .listRowSeparatorTint(StudyDesign.hairline(colorScheme))
+                .scrollContentBackground(.hidden)
+            } else if !texOutline.isEmpty {
+                List(texOutline) { item in
+                    Button {
+                        let safeTotal = max(1, totalPages)
+                        let target = min(
+                            max(0, totalPages - 1),
+                            Int((Double(safeTotal) * item.estimatedFraction).rounded())
+                        )
+                        onSelectPage(target)
                         onDismiss()
+                    } label: {
+                        HStack(spacing: StudyDesign.spacingS) {
+                            Text(item.displayPrefix)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text(item.title)
+                                .font(item.level == 1 ? .subheadline.weight(.semibold) : .footnote)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Spacer(minLength: StudyDesign.spacingXS)
+                        }
+                        .padding(.leading, CGFloat(max(0, item.level - 1) * 14))
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .listRowBackground(StudyOSGlassListRowSurface())
                 }
+                .listStyle(.insetGrouped)
+                .listRowSeparatorTint(StudyDesign.hairline(colorScheme))
+                .scrollContentBackground(.hidden)
+            } else {
+                ContentUnavailableView(
+                    "暂无目录",
+                    systemImage: "list.bullet.indent",
+                    description: Text("当前 PDF 未包含大纲目录。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
     @ViewBuilder
     private func outlineRow(for node: PDFOutlineNode) -> some View {
+        let accent = StudyDesign.accent(colorScheme)
         let isCurrent = node.pageIndex == currentPageIndex
+        let isAnnotated = node.pageIndex.map { annotatedPages.contains($0) } ?? false
         let canJump = node.destination != nil || node.pageIndex != nil
 
-        let rowContent = HStack(spacing: 8) {
+        let rowContent = HStack(spacing: StudyDesign.spacingS) {
             Text(node.label)
                 .font(node.children != nil ? .subheadline.weight(.semibold) : .subheadline)
-                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                .foregroundStyle(isCurrent ? accent : Color.primary)
                 .lineLimit(2)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: StudyDesign.spacingS)
+
+            if isAnnotated {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                    .accessibilityLabel("含手写批注")
+            }
 
             if let idx = node.pageIndex {
                 Text("\(idx + 1)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(isCurrent ? Color.white : Color.secondary)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, StudyDesign.spacingS)
                     .padding(.vertical, 2)
                     .background(
-                        isCurrent ? Color.accentColor : Color.primary.opacity(0.06),
+                        isCurrent ? accent : StudyDesign.mutedFill(colorScheme),
                         in: Capsule(style: .continuous)
                     )
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .studyOSGlassSelection(isSelected: isCurrent, cornerRadius: 10)
+        .padding(.horizontal, StudyDesign.spacingS)
+        .padding(.vertical, StudyDesign.spacingXS)
+        .frame(minHeight: StudyDesign.minTapTarget)
+        .studyOSGlassSelection(isSelected: isCurrent, cornerRadius: StudyDesign.controlRadius)
         .contentShape(Rectangle())
 
         if canJump {
@@ -184,6 +656,44 @@ struct PDFOutlineSheetView: View {
             .buttonStyle(.plain)
         } else {
             rowContent
+        }
+    }
+}
+
+// MARK: - Outline Sheet (Backward Compatible)
+
+struct PDFOutlineSheetView: View {
+    let outlineNodes: [PDFOutlineNode]
+    let texOutline: [TeXOutlineItem]
+    let totalPages: Int
+    let currentPageIndex: Int
+    let onSelectDestination: (PDFDestination) -> Void
+    let onSelectPage: (Int) -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            PDFOutlineListContent(
+                outlineNodes: outlineNodes,
+                texOutline: texOutline,
+                totalPages: totalPages,
+                currentPageIndex: currentPageIndex,
+                onSelectDestination: onSelectDestination,
+                onSelectPage: onSelectPage,
+                onDismiss: onDismiss
+            )
+            .studyOSGlassSheetStyle()
+            .navigationTitle("目录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    StudyIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: "完成",
+                        action: onDismiss
+                    )
+                }
+            }
         }
     }
 }
@@ -222,7 +732,7 @@ struct NativePDFThumbnailBar: UIViewRepresentable {
     }
 }
 
-// MARK: - Thumbnail Grid Sheet
+// MARK: - Thumbnail Grid Sheet (Backward Compatible)
 
 private enum PDFThumbnailRenderLock {
     static let lock = NSLock()
@@ -253,7 +763,7 @@ struct PDFThumbnailGridSheet: View {
     @StateObject private var cache = PDFThumbnailCache()
 
     private let columns = [
-        GridItem(.adaptive(minimum: 120, maximum: 160), spacing: 16)
+        GridItem(.adaptive(minimum: 120, maximum: 160), spacing: StudyDesign.spacingL)
     ]
 
     var body: some View {
@@ -262,7 +772,7 @@ struct PDFThumbnailGridSheet: View {
                 if let document, document.pageCount > 0 {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVGrid(columns: columns, spacing: 16) {
+                            LazyVGrid(columns: columns, spacing: StudyDesign.spacingL) {
                                 ForEach(0..<document.pageCount, id: \.self) { index in
                                     PDFThumbnailGridCell(
                                         document: document,
@@ -277,7 +787,7 @@ struct PDFThumbnailGridSheet: View {
                                     .id(index)
                                 }
                             }
-                            .padding(16)
+                            .padding(StudyDesign.spacingL)
                         }
                         .onAppear {
                             if currentPageIndex >= 0 && currentPageIndex < document.pageCount {
@@ -300,9 +810,11 @@ struct PDFThumbnailGridSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        onDismiss()
-                    }
+                    StudyIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: "完成",
+                        action: onDismiss
+                    )
                 }
             }
         }
@@ -310,55 +822,89 @@ struct PDFThumbnailGridSheet: View {
 }
 
 private struct PDFThumbnailGridCell: View {
+    @Environment(\.colorScheme) private var colorScheme
     let document: PDFDocument?
     let pageIndex: Int
     let isCurrent: Bool
+    var hasAnnotations: Bool = false
     @ObservedObject var cache: PDFThumbnailCache
     let onTap: () -> Void
 
     @State private var thumbnail: UIImage?
 
     var body: some View {
+        let accent = StudyDesign.accent(colorScheme)
         Button(action: onTap) {
-            VStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
+            VStack(spacing: StudyDesign.spacingS) {
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius + 2, style: .continuous)
+                            .fill(Color.white)
+                            .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
 
-                    if let image = thumbnail ?? cache.image(for: pageIndex) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .padding(4)
-                    } else {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-                .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(
-                            isCurrent ? Color.accentColor : Color.white.opacity(0.65),
-                            lineWidth: isCurrent ? 2.2 : 0.75
-                        )
-                )
-
-                Text("\(pageIndex + 1)")
-                    .font(.caption.monospacedDigit().weight(isCurrent ? .semibold : .regular))
-                    .foregroundStyle(isCurrent ? Color.white : Color.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 2)
-                    .background {
-                        if isCurrent {
-                            Capsule(style: .continuous).fill(Color.accentColor)
+                        if let image = thumbnail ?? cache.image(for: pageIndex) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: StudyDesign.controlRadius - 1, style: .continuous))
+                                .padding(StudyDesign.spacingXS)
                         } else {
-                            Capsule(style: .continuous).fill(.ultraThinMaterial)
+                            ProgressView()
+                                .controlSize(.small)
                         }
                     }
+                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius + 2, style: .continuous)
+                            .strokeBorder(
+                                isCurrent ? accent : StudyDesign.hairline(colorScheme),
+                                lineWidth: isCurrent ? 2.2 : StudyDesign.hairlineWidth
+                            )
+                    )
+
+                    if hasAnnotations {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 10, height: 10)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white, lineWidth: 1.5)
+                            )
+                            .shadow(color: accent.opacity(0.35), radius: 3, y: 1)
+                            .padding(StudyDesign.spacingS)
+                            .accessibilityLabel("含手写批注")
+                    }
+                }
+
+                HStack(spacing: StudyDesign.spacingXS) {
+                    if hasAnnotations {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                    Text("\(pageIndex + 1)")
+                        .font(.caption.monospacedDigit().weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? Color.white : Color.primary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background {
+                    if isCurrent {
+                        Capsule(style: .continuous).fill(accent)
+                    } else {
+                        Capsule(style: .continuous).fill(.ultraThinMaterial)
+                    }
+                }
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            isCurrent ? Color.clear : StudyDesign.hairline(colorScheme),
+                            lineWidth: StudyDesign.hairlineWidth
+                        )
+                )
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .task(id: pageIndex) {

@@ -17,6 +17,22 @@ struct DriveFileListResponse: Decodable, Sendable {
     let files: [DriveFileMetadata]
 }
 
+struct DriveChangeEntry: Decodable, Sendable {
+    let fileId: String
+    let removed: Bool?
+    let file: DriveFileMetadata?
+}
+
+struct DriveChangesResponse: Decodable, Sendable {
+    let nextPageToken: String?
+    let newStartPageToken: String?
+    let changes: [DriveChangeEntry]
+}
+
+private struct DriveStartPageTokenResponse: Decodable, Sendable {
+    let startPageToken: String
+}
+
 struct DriveCreateFileBody: Encodable, Sendable {
     let name: String
     let mimeType: String
@@ -33,6 +49,7 @@ enum GoogleDriveSyncError: LocalizedError, Sendable {
     case forbidden(String)
     case notFound(String)
     case conflict(String)
+    case changeTokenExpired
     case httpStatus(Int, String)
     case unsafeRelativePath(String)
     case folderCreationFailed(String)
@@ -58,6 +75,8 @@ enum GoogleDriveSyncError: LocalizedError, Sendable {
             return "Google Drive 未找到目标资源（HTTP 404）：\(context)"
         case .conflict(let context):
             return "Google Drive 检测到版本冲突（HTTP 409/412），已保留副本：\(context)"
+        case .changeTokenExpired:
+            return "增量同步游标已失效，正在切换为全量扫描。"
         case .httpStatus(let code, let context):
             return "Google Drive API 错误（HTTP \(code)）：\(context)"
         case .unsafeRelativePath(let path):
@@ -78,6 +97,8 @@ final class GoogleDriveAPIClient: Sendable {
     static let folderMimeType = "application/vnd.google-apps.folder"
     static let filesAPIBase = "https://www.googleapis.com/drive/v3/files"
     static let uploadAPIBase = "https://www.googleapis.com/upload/drive/v3/files"
+    static let changesAPIBase = "https://www.googleapis.com/drive/v3/changes"
+    static let uploadResponseFields = "id,name,md5Checksum,modifiedTime,size"
     static let maxRetryAttempts = 2
 
     static let sharedSession: URLSession = {
@@ -99,6 +120,10 @@ final class GoogleDriveAPIClient: Sendable {
         value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "'", with: "\\'")
+    }
+
+    private static func encodedPathSegment(_ segment: String) -> String {
+        segment.addingPercentEncoding(withAllowedCharacters: SyncPathSanitizer.pathSegmentAllowed) ?? segment
     }
 
     static func isRetryable(_ error: Error) -> Bool {
@@ -164,6 +189,92 @@ final class GoogleDriveAPIClient: Sendable {
             try Self.validateResponse(retryResponse, context: context)
             return retryData
         }
+    }
+
+    func fetchStartPageToken(
+        accessToken: String,
+        refreshToken: (@Sendable () async throws -> String)? = nil
+    ) async throws -> String {
+        guard var components = URLComponents(string: "\(Self.changesAPIBase)/startPageToken") else {
+            throw GoogleDriveSyncError.invalidURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "fields", value: "startPageToken")
+        ]
+        guard let url = components.url else {
+            throw GoogleDriveSyncError.invalidURL
+        }
+        let data = try await authorizedData(
+            for: URLRequest(url: url),
+            context: "changes.startPageToken",
+            accessToken: accessToken,
+            refreshToken: refreshToken
+        )
+        let decoded = try JSONDecoder().decode(DriveStartPageTokenResponse.self, from: data)
+        guard !decoded.startPageToken.isEmpty else {
+            throw GoogleDriveSyncError.invalidResponse
+        }
+        return decoded.startPageToken
+    }
+
+    func listChanges(
+        pageToken: String,
+        pageSize: Int = 500,
+        accessToken: String,
+        refreshToken: (@Sendable () async throws -> String)? = nil
+    ) async throws -> DriveChangesResponse {
+        guard !pageToken.isEmpty else {
+            throw GoogleDriveSyncError.changeTokenExpired
+        }
+        var collected: [DriveChangeEntry] = []
+        var cursor: String? = pageToken
+        var finalStartToken: String?
+
+        repeat {
+            guard var components = URLComponents(string: Self.changesAPIBase) else {
+                throw GoogleDriveSyncError.invalidURL
+            }
+            components.queryItems = [
+                URLQueryItem(name: "pageToken", value: cursor),
+                URLQueryItem(name: "pageSize", value: String(pageSize)),
+                URLQueryItem(name: "includeRemoved", value: "true"),
+                URLQueryItem(name: "spaces", value: "drive"),
+                URLQueryItem(
+                    name: "fields",
+                    value: "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,md5Checksum,modifiedTime,size,parents,trashed))"
+                )
+            ]
+            guard let url = components.url else {
+                throw GoogleDriveSyncError.invalidURL
+            }
+
+            let data: Data
+            do {
+                data = try await authorizedData(
+                    for: URLRequest(url: url),
+                    context: "changes.list",
+                    accessToken: accessToken,
+                    refreshToken: refreshToken
+                )
+            } catch GoogleDriveSyncError.notFound,
+                    GoogleDriveSyncError.httpStatus(400, _),
+                    GoogleDriveSyncError.httpStatus(410, _) {
+                throw GoogleDriveSyncError.changeTokenExpired
+            }
+
+            let decoded = try JSONDecoder().decode(DriveChangesResponse.self, from: data)
+            collected.append(contentsOf: decoded.changes)
+            if let token = decoded.newStartPageToken, !token.isEmpty {
+                finalStartToken = token
+            }
+            cursor = decoded.nextPageToken
+        } while cursor != nil && !(cursor?.isEmpty ?? true)
+
+        return DriveChangesResponse(
+            nextPageToken: nil,
+            newStartPageToken: finalStartToken,
+            changes: collected
+        )
     }
 
     func listFiles(
@@ -288,13 +399,17 @@ final class GoogleDriveAPIClient: Sendable {
         fileID: String,
         expectedSize: Int? = nil,
         context: String? = nil,
-        accessToken: String
+        accessToken: String,
+        refreshToken: (@Sendable () async throws -> String)? = nil
     ) async throws -> Data {
         var attempt = 0
+        var activeToken = accessToken
+        var didRefresh = false
         while true {
             try Task.checkCancellation()
             do {
-                guard var components = URLComponents(string: "\(Self.filesAPIBase)/\(fileID)") else {
+                let encodedID = Self.encodedPathSegment(fileID)
+                guard var components = URLComponents(string: "\(Self.filesAPIBase)/\(encodedID)") else {
                     throw GoogleDriveSyncError.invalidURL
                 }
                 components.queryItems = [URLQueryItem(name: "alt", value: "media")]
@@ -302,13 +417,19 @@ final class GoogleDriveAPIClient: Sendable {
                     throw GoogleDriveSyncError.invalidURL
                 }
                 var request = URLRequest(url: url)
-                request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                request.setValue("Bearer \(activeToken)", forHTTPHeaderField: "Authorization")
                 let (data, response) = try await session.data(for: request)
                 try Self.validateResponse(response, context: context ?? fileID)
                 if let expectedSize, expectedSize > 0, data.count != expectedSize {
                     throw GoogleDriveSyncError.invalidResponse
                 }
                 return data
+            } catch GoogleDriveSyncError.unauthorized {
+                guard !didRefresh, let refreshToken else {
+                    throw GoogleDriveSyncError.unauthorized
+                }
+                activeToken = try await refreshToken()
+                didRefresh = true
             } catch {
                 guard attempt < Self.maxRetryAttempts, Self.isRetryable(error) else {
                     throw error
@@ -320,27 +441,36 @@ final class GoogleDriveAPIClient: Sendable {
         }
     }
 
+    @discardableResult
     func upsertFileWithRetry(
         name: String,
         parentID: String,
         existingFileID: String?,
         data: Data,
         mimeType: String,
-        accessToken: String
-    ) async throws {
+        accessToken: String,
+        refreshToken: (@Sendable () async throws -> String)? = nil
+    ) async throws -> DriveFileMetadata {
         var attempt = 0
+        var activeToken = accessToken
+        var didRefresh = false
         while true {
             try Task.checkCancellation()
             do {
-                try await upsertFileOnce(
+                return try await upsertFileOnce(
                     name: name,
                     parentID: parentID,
                     existingFileID: existingFileID,
                     data: data,
                     mimeType: mimeType,
-                    accessToken: accessToken
+                    accessToken: activeToken
                 )
-                return
+            } catch GoogleDriveSyncError.unauthorized {
+                guard !didRefresh, let refreshToken else {
+                    throw GoogleDriveSyncError.unauthorized
+                }
+                activeToken = try await refreshToken()
+                didRefresh = true
             } catch {
                 guard attempt < Self.maxRetryAttempts, Self.isRetryable(error) else {
                     throw error
@@ -359,11 +489,12 @@ final class GoogleDriveAPIClient: Sendable {
         data: Data,
         mimeType: String,
         accessToken: String
-    ) async throws {
+    ) async throws -> DriveFileMetadata {
         let request: URLRequest
         let payload: Data
         if let existingFileID {
-            guard let url = URL(string: "\(Self.uploadAPIBase)/\(existingFileID)?uploadType=media") else {
+            let encodedID = Self.encodedPathSegment(existingFileID)
+            guard let url = URL(string: "\(Self.uploadAPIBase)/\(encodedID)?uploadType=media&fields=\(Self.uploadResponseFields)") else {
                 throw GoogleDriveSyncError.invalidURL
             }
             var req = URLRequest(url: url)
@@ -373,7 +504,7 @@ final class GoogleDriveAPIClient: Sendable {
             request = req
             payload = data
         } else {
-            guard let url = URL(string: "\(Self.uploadAPIBase)?uploadType=multipart&fields=id,name") else {
+            guard let url = URL(string: "\(Self.uploadAPIBase)?uploadType=multipart&fields=\(Self.uploadResponseFields)") else {
                 throw GoogleDriveSyncError.invalidURL
             }
             let boundary = "StudyOS-\(UUID().uuidString)"
@@ -398,7 +529,12 @@ final class GoogleDriveAPIClient: Sendable {
             payload = body
         }
 
-        let (_, response) = try await session.upload(for: request, from: payload)
+        let (responseData, response) = try await session.upload(for: request, from: payload)
         try Self.validateResponse(response, context: name)
+        guard let decoded = try? JSONDecoder().decode(DriveFileMetadata.self, from: responseData),
+              !decoded.id.isEmpty else {
+            throw GoogleDriveSyncError.invalidResponse
+        }
+        return decoded
     }
 }

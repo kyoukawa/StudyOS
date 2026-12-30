@@ -274,3 +274,281 @@ struct StudyOSSyncHUD: View {
         .padding(.horizontal, 20)
     }
 }
+
+// MARK: - StudyOS v2.0 Unified Design System
+
+/// Core spacing, radius, hairline, and academic color tokens for StudyOS v2.0.
+enum StudyDesign {
+    static let spacingXS: CGFloat = 4
+    static let spacingS: CGFloat = 8
+    static let spacingM: CGFloat = 12
+    static let spacingL: CGFloat = 16
+    static let spacingXL: CGFloat = 24
+
+    static let panelRadius: CGFloat = 22
+    static let cardRadius: CGFloat = 14
+    static let controlRadius: CGFloat = 10
+    static let hairlineWidth: CGFloat = 0.75
+    static let minTapTarget: CGFloat = 44
+
+    static let accentLight = Color(red: 0x25 / 255.0, green: 0x54 / 255.0, blue: 0x80 / 255.0)
+    static let accentDark  = Color(red: 0x5B / 255.0, green: 0x9B / 255.0, blue: 0xD5 / 255.0)
+
+    static func accent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? accentDark : accentLight
+    }
+
+    static func paperSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x1A / 255.0)
+            : Color(red: 0xFC / 255.0, green: 0xFB / 255.0, blue: 0xF8 / 255.0)
+    }
+
+    static func elevatedSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0x1F / 255.0, green: 0x21 / 255.0, blue: 0x26 / 255.0)
+            : Color.white
+    }
+
+    static func mutedFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.black.opacity(0.05)
+    }
+
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.14)
+            : Color.black.opacity(0.10)
+    }
+
+    static let success = Color(red: 0x1F / 255.0, green: 0x6F / 255.0, blue: 0x4A / 255.0)
+    static let warning = Color(red: 0x9A / 255.0, green: 0x5B / 255.0, blue: 0x13 / 255.0)
+    static let danger  = Color(red: 0xB4 / 255.0, green: 0x23 / 255.0, blue: 0x18 / 255.0)
+}
+
+/// Compact icon button with a 36pt default visual chip and enforced >=44x44pt touch target.
+struct StudyIconButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    let systemImage: String
+    var isActive: Bool = false
+    var isDestructive: Bool = false
+    var activeColor: Color? = nil
+    var accessibilityLabel: String
+    var size: CGFloat = 36
+    var action: () -> Void
+
+    private var resolvedTint: Color {
+        if isDestructive {
+            return StudyDesign.danger
+        }
+        return activeColor ?? StudyDesign.accent(colorScheme)
+    }
+
+    private var foregroundColor: Color {
+        if !isEnabled {
+            return Color.secondary.opacity(0.45)
+        }
+        if isActive {
+            return resolvedTint
+        }
+        if isDestructive {
+            return StudyDesign.danger
+        }
+        return Color.primary.opacity(0.84)
+    }
+
+    private var fillColor: Color {
+        guard isActive else { return .clear }
+        return resolvedTint.opacity(colorScheme == .dark ? 0.24 : 0.14)
+    }
+
+    private var strokeColor: Color {
+        guard isActive else { return .clear }
+        return resolvedTint.opacity(colorScheme == .dark ? 0.44 : 0.28)
+    }
+
+    private var hitSize: CGFloat {
+        max(size, StudyDesign.minTapTarget)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(fillColor)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(strokeColor, lineWidth: StudyDesign.hairlineWidth)
+                    )
+                    .frame(width: size, height: size)
+
+                Image(systemName: systemImage)
+                    .font(.system(size: max(14, size * 0.43), weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(foregroundColor)
+            }
+            .frame(minWidth: hitSize, minHeight: hitSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .animation(.easeOut(duration: 0.16), value: isActive)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+}
+
+/// Animated sliding-pill segmented switcher with >=44pt touch height.
+struct StudySegmentedPill<Item: Identifiable & Hashable>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var pillNamespace
+
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    var systemImage: ((Item) -> String)? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let isSelected = selection == item
+                Button {
+                    guard selection != item else { return }
+                    if reduceMotion {
+                        selection = item
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            selection = item
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let iconName = systemImage?(item) {
+                            Image(systemName: iconName)
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(title(item))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                    .padding(.horizontal, StudyDesign.spacingM)
+                    .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget - 6)
+                    .background {
+                        if isSelected {
+                            Capsule(style: .continuous)
+                                .fill(StudyDesign.elevatedSurface(colorScheme))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                                )
+                                .shadow(
+                                    color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                                    radius: 4,
+                                    x: 0,
+                                    y: 1
+                                )
+                                .matchedGeometryEffect(id: item.id, in: pillNamespace)
+                        }
+                    }
+                    .frame(minHeight: StudyDesign.minTapTarget)
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 3)
+        .background(
+            Capsule(style: .continuous)
+                .fill(StudyDesign.mutedFill(colorScheme))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+        )
+    }
+}
+
+/// Minimal semantic status indicator dot for sync and document badges.
+struct StudyStatusDot: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    enum State: Equatable {
+        case idle
+        case syncing
+        case pending
+        case updated
+        case error
+    }
+
+    let state: State
+    var size: CGFloat = 6
+
+    @State private var isPulsing = false
+
+    private var color: Color {
+        switch state {
+        case .idle:
+            return Color.secondary.opacity(0.38)
+        case .syncing:
+            return StudyDesign.accent(colorScheme)
+        case .pending:
+            return StudyDesign.warning
+        case .updated:
+            return StudyDesign.success
+        case .error:
+            return StudyDesign.danger
+        }
+    }
+
+    private var statusLabel: String {
+        switch state {
+        case .idle: return "空闲"
+        case .syncing: return "同步中"
+        case .pending: return "待同步"
+        case .updated: return "已更新"
+        case .error: return "同步异常"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if state == .syncing && !reduceMotion {
+                Circle()
+                    .fill(color.opacity(0.35))
+                    .frame(width: size, height: size)
+                    .scaleEffect(isPulsing ? 2.1 : 1.0)
+                    .opacity(isPulsing ? 0.0 : 0.7)
+            }
+
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size, height: size)
+        .onAppear {
+            updatePulseAnimation()
+        }
+        .onChange(of: state) { _, _ in
+            updatePulseAnimation()
+        }
+        .accessibilityLabel(statusLabel)
+    }
+
+    private func updatePulseAnimation() {
+        guard state == .syncing && !reduceMotion else {
+            isPulsing = false
+            return
+        }
+        isPulsing = false
+        withAnimation(.easeOut(duration: 1.05).repeatForever(autoreverses: false)) {
+            isPulsing = true
+        }
+    }
+}

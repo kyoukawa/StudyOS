@@ -10,11 +10,13 @@ enum SidebarTab: String, CaseIterable, Identifiable {
 /// ReadOS-inspired floating Liquid Glass sidebar with subject filter chips,
 /// isolated from PDF canvas re-renders.
 struct FloatingSidebarView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
+    @ObservedObject private var cardStore = StudyUICardStore.shared
 
     @Binding var sidebarTab: SidebarTab
     @Binding var isPresented: Bool
@@ -28,18 +30,22 @@ struct FloatingSidebarView: View {
         googleDriveSync.isSyncing || kbSyncService.isSyncing
     }
 
+    private var accentColor: Color {
+        StudyDesign.accent(colorScheme)
+    }
+
     private var alertBanner: (icon: String, color: Color, text: String, dismiss: (() -> Void)?)? {
         if let err = workspaceStore.errorBanner {
-            return ("exclamationmark.triangle.fill", .orange, err, { workspaceStore.errorBanner = nil })
+            return ("exclamationmark.triangle.fill", StudyDesign.warning, err, { workspaceStore.errorBanner = nil })
         }
         if let err = googleDriveAuth.authError {
-            return ("person.crop.circle.badge.exclamationmark", .red, err, { googleDriveAuth.authError = nil })
+            return ("person.crop.circle.badge.exclamationmark", StudyDesign.danger, err, { googleDriveAuth.authError = nil })
         }
         if let err = googleDriveSync.errorMessage {
-            return ("exclamationmark.triangle.fill", .red, err, { googleDriveSync.errorMessage = nil })
+            return ("exclamationmark.triangle.fill", StudyDesign.danger, err, { googleDriveSync.errorMessage = nil })
         }
         if let err = kbSyncService.errorMessage {
-            return ("exclamationmark.triangle.fill", .red, err, { kbSyncService.errorMessage = nil })
+            return ("exclamationmark.triangle.fill", StudyDesign.danger, err, { kbSyncService.errorMessage = nil })
         }
         return nil
     }
@@ -49,61 +55,77 @@ struct FloatingSidebarView: View {
             List {
                 if let alert = alertBanner {
                     Section {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: alert.icon).font(.caption).foregroundStyle(alert.color)
-                            Text(alert.text).font(.caption).foregroundStyle(.primary).lineLimit(2)
-                            Spacer(minLength: 4)
+                        HStack(alignment: .top, spacing: StudyDesign.spacingS) {
+                            Image(systemName: alert.icon)
+                                .font(.caption)
+                                .foregroundStyle(alert.color)
+                                .padding(.top, 2)
+                            Text(alert.text)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Spacer(minLength: StudyDesign.spacingXS)
                             if let dismiss = alert.dismiss {
-                                Button(action: dismiss) {
-                                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("关闭提示")
+                                StudyIconButton(
+                                    systemImage: "xmark",
+                                    accessibilityLabel: "关闭提示",
+                                    size: 28,
+                                    action: dismiss
+                                )
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, StudyDesign.spacingXS)
                     }
                     .listRowBackground(StudyOSGlassListRowSurface())
                 }
 
                 Section {
-                    HStack(spacing: 8) {
+                    HStack(spacing: StudyDesign.spacingXS) {
                         Label(workspaceStore.mountedFolderName, systemImage: "folder")
                             .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Button(action: onTriggerSync) {
-                            if isAnySyncing {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath").font(.callout.weight(.medium))
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(isAnySyncing)
-                        .accessibilityLabel("立即同步")
+                        Spacer(minLength: StudyDesign.spacingXS)
 
-                        Button(action: onShowFileImporter) {
-                            Image(systemName: "plus").font(.callout.weight(.medium))
+                        if isAnySyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: StudyDesign.minTapTarget, height: StudyDesign.minTapTarget)
+                                .accessibilityLabel("同步中")
+                        } else {
+                            StudyIconButton(
+                                systemImage: "arrow.triangle.2.circlepath",
+                                accessibilityLabel: "立即同步",
+                                size: 34,
+                                action: onTriggerSync
+                            )
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("导入文件")
 
-                        Button(action: onShowFolderImporter) {
-                            Image(systemName: "folder.badge.plus").font(.callout.weight(.medium))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("挂载文件夹")
+                        StudyIconButton(
+                            systemImage: "plus",
+                            accessibilityLabel: "导入文件",
+                            size: 34,
+                            action: onShowFileImporter
+                        )
+
+                        StudyIconButton(
+                            systemImage: "folder.badge.plus",
+                            accessibilityLabel: "挂载文件夹",
+                            size: 34,
+                            action: onShowFolderImporter
+                        )
                     }
 
-                    Picker("视图", selection: $sidebarTab) {
-                        ForEach(SidebarTab.allCases) { tab in
-                            Text(tab == .bookmarks ? "书签 (\(workspaceStore.bookmarks.count))" : tab.rawValue)
-                                .tag(tab)
+                    StudySegmentedPill(
+                        items: SidebarTab.allCases,
+                        selection: $sidebarTab,
+                        title: { tab in
+                            tab == .bookmarks ? "书签 (\(workspaceStore.bookmarks.count))" : tab.rawValue
+                        },
+                        systemImage: { tab in
+                            tab == .bookmarks ? "bookmark" : "books.vertical"
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    )
 
                     subjectFilterStrip
                 }
@@ -116,6 +138,7 @@ struct FloatingSidebarView: View {
                 }
             }
             .listStyle(.sidebar)
+            .listRowSeparatorTint(StudyDesign.hairline(colorScheme))
             .studyOSGlassSheetStyle()
             .refreshable { workspaceStore.rescanWorkspace() }
             .searchable(text: $workspaceStore.searchQuery, prompt: sidebarTab == .bookmarks ? "搜索书签" : "搜索讲义")
@@ -124,33 +147,34 @@ struct FloatingSidebarView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
+                    StudyIconButton(
+                        systemImage: "sidebar.left",
+                        accessibilityLabel: "收起侧边栏"
+                    ) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                             isPresented = false
                         }
-                    } label: {
-                        Image(systemName: "sidebar.left").frame(minWidth: 36, minHeight: 36)
                     }
-                    .accessibilityLabel("收起侧边栏")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onShowSettings) {
-                        Image(systemName: "gearshape").frame(minWidth: 36, minHeight: 36)
-                    }
-                    .accessibilityLabel("设置")
+                    StudyIconButton(
+                        systemImage: "gearshape",
+                        accessibilityLabel: "设置",
+                        action: onShowSettings
+                    )
                 }
             }
         }
         .frame(width: 328)
-        .clipShape(RoundedRectangle(cornerRadius: StudyOSGlassMetrics.panelRadius, style: .continuous))
-        .studyOSGlassCard(cornerRadius: StudyOSGlassMetrics.panelRadius, prominent: true)
-        .padding(.leading, 12)
-        .padding(.vertical, 12)
+        .clipShape(RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous))
+        .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
+        .padding(.leading, StudyDesign.spacingM)
+        .padding(.vertical, StudyDesign.spacingM)
     }
 
     private var subjectFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: StudyDesign.spacingS - 2) {
                 filterChip(title: "全部", subject: nil)
                 ForEach(SubjectTag.allCases.filter { $0 != .other }) { subject in
                     filterChip(title: subject.shortName, subject: subject)
@@ -170,13 +194,22 @@ struct FloatingSidebarView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.78))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.82))
+                .padding(.horizontal, StudyDesign.spacingM)
+                .padding(.vertical, 6)
                 .background(
-                    isSelected ? Color.accentColor : Color.primary.opacity(0.06),
+                    isSelected ? accentColor : StudyDesign.mutedFill(colorScheme),
                     in: Capsule(style: .continuous)
                 )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            isSelected ? accentColor.opacity(0.25) : StudyDesign.hairline(colorScheme),
+                            lineWidth: StudyDesign.hairlineWidth
+                        )
+                )
+                .frame(minHeight: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -185,31 +218,52 @@ struct FloatingSidebarView: View {
     private var bookmarksSection: some View {
         Section("已收藏") {
             if workspaceStore.filteredBookmarks.isEmpty {
-                ContentUnavailableView("暂无书签", systemImage: "bookmark", description: Text("阅读时点右上角书签即可收藏错题页。"))
+                ContentUnavailableView(
+                    "暂无书签",
+                    systemImage: "bookmark",
+                    description: Text("阅读时点右上角书签即可收藏错题页。")
+                )
             } else {
                 ForEach(workspaceStore.filteredBookmarks) { item in
                     Button {
                         workspaceStore.openBookmark(item)
                     } label: {
-                        HStack {
+                        HStack(spacing: StudyDesign.spacingS) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.documentTitle).font(.subheadline).lineLimit(1)
+                                Text(item.documentTitle)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
                                 if !item.note.isEmpty {
-                                    Text(item.note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(item.note)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
-                            Spacer()
-                            Text(item.pageBadge).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            Spacer(minLength: StudyDesign.spacingS)
+                            Text(item.pageBadge)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, StudyDesign.spacingS)
+                                .padding(.vertical, 3)
+                                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
                         }
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) { workspaceStore.deleteBookmark(id: item.id) } label: {
+                        Button(role: .destructive) {
+                            workspaceStore.deleteBookmark(id: item.id)
+                        } label: {
                             Label("删除", systemImage: "trash")
                         }
-                        Button { onEditBookmark(item) } label: {
+                        Button {
+                            onEditBookmark(item)
+                        } label: {
                             Label("备注", systemImage: "square.and.pencil")
                         }
-                        .tint(.blue)
+                        .tint(accentColor)
                     }
                     .listRowBackground(Color.clear)
                 }
@@ -225,14 +279,20 @@ struct FloatingSidebarView: View {
                     Button {
                         workspaceStore.openRecent(entry)
                     } label: {
-                        HStack {
+                        HStack(spacing: StudyDesign.spacingS) {
                             Label(entry.name, systemImage: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
                                 .font(.subheadline)
                                 .lineLimit(1)
-                            Spacer()
-                            Text("\(entry.lastPageIndex + 1)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            Spacer(minLength: StudyDesign.spacingXS)
+                            Text("\(entry.lastPageIndex + 1)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
                         }
-                        .padding(.vertical, 2)
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(Color.clear)
@@ -242,11 +302,17 @@ struct FloatingSidebarView: View {
 
         Section("资料库") {
             if workspaceStore.filteredNodes.isEmpty {
-                ContentUnavailableView("暂无资料", systemImage: "doc", description: Text("请挂载包含 PDF / HTML / TeX 的文件夹。"))
+                ContentUnavailableView(
+                    "暂无资料",
+                    systemImage: "doc",
+                    description: Text("请挂载包含 PDF / HTML / TeX 的文件夹。")
+                )
             } else {
                 OutlineGroup(workspaceStore.filteredNodes, children: \.children) { node in
                     if node.isDirectory {
-                        Label(node.name, systemImage: "folder").font(.subheadline)
+                        Label(node.name, systemImage: "folder")
+                            .font(.subheadline)
+                            .frame(minHeight: StudyDesign.minTapTarget - 6, alignment: .leading)
                     } else {
                         documentRow(for: node)
                     }
@@ -258,58 +324,105 @@ struct FloatingSidebarView: View {
     private func documentRow(for node: DocumentNode) -> some View {
         let isSelected = workspaceStore.selectedDocument?.logicalKey == node.logicalKey
         let normPath = node.relativePath.precomposedStringWithCanonicalMapping
+        let hasCompanion = cardStore.hasCompanionCard(for: node)
+        let rowStatus: StudyStatusDot.State? = {
+            if googleDriveSync.uploadingDocumentPaths.contains(normPath) { return .syncing }
+            if offlineQueue.entriesByPath[normPath] != nil { return .pending }
+            if node.isRecentlyUpdated { return .updated }
+            return nil
+        }()
+
         return Button {
             workspaceStore.openDocument(node)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: StudyDesign.spacingS - 2) {
                 Label(node.name, systemImage: node.kind.iconName)
                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .foregroundStyle(isSelected ? accentColor : Color.primary)
                     .lineLimit(1)
-                Spacer(minLength: 4)
-                if googleDriveSync.uploadingDocumentPaths.contains(normPath) {
-                    Circle().fill(Color(red: 0x4E / 255.0, green: 0x67 / 255.0, blue: 0x7D / 255.0)).frame(width: 6, height: 6)
-                        .accessibilityLabel("上传中")
-                } else if offlineQueue.entriesByPath[normPath] != nil {
-                    Circle().fill(Color.orange.opacity(0.85)).frame(width: 6, height: 6)
-                        .accessibilityLabel("待补传")
-                } else if node.isRecentlyUpdated {
-                    Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
-                        .accessibilityLabel("最近更新")
+
+                Spacer(minLength: StudyDesign.spacingXS)
+
+                if hasCompanion {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accentColor.opacity(0.85))
+                        .padding(4)
+                        .background(accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Circle())
+                        .accessibilityLabel("含配套学案")
+                }
+
+                if let rowStatus {
+                    StudyStatusDot(state: rowStatus, size: 6)
+                        .accessibilityLabel(statusAccessibilityLabel(rowStatus))
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .studyOSGlassSelection(isSelected: isSelected, cornerRadius: 10)
+            .padding(.horizontal, StudyDesign.spacingS)
+            .padding(.vertical, StudyDesign.spacingXS)
+            .frame(minHeight: StudyDesign.minTapTarget)
+            .studyOSGlassSelection(isSelected: isSelected, cornerRadius: StudyDesign.controlRadius)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowBackground(Color.clear)
     }
 
-    private var syncFooter: some View {
-        HStack(spacing: 6) {
-            if isAnySyncing {
-                ProgressView().controlSize(.mini)
-                Text("同步中…").font(.caption2).foregroundStyle(.secondary)
-            } else if googleDriveSync.errorMessage != nil || kbSyncService.errorMessage != nil {
-                Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
-                Text("同步异常").font(.caption2).foregroundStyle(.secondary)
-            } else if let duration = googleDriveSync.lastSyncDurationSeconds {
-                Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(.green.opacity(0.8))
-                Text(String(format: "已同步 · %.1fs", duration)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-            } else if googleDriveSync.lastSyncAt != nil {
-                Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(.green.opacity(0.8))
-                Text("已同步").font(.caption2).foregroundStyle(.secondary)
-            } else {
-                Text("未同步").font(.caption2).foregroundStyle(.tertiary)
-            }
-            Spacer()
+    private func statusAccessibilityLabel(_ state: StudyStatusDot.State) -> String {
+        switch state {
+        case .syncing: return "上传中"
+        case .pending: return "待补传"
+        case .updated: return "最近更新"
+        case .error: return "同步异常"
+        case .idle: return "已同步"
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+    }
+
+    private var syncFooterState: (dot: StudyStatusDot.State, text: String) {
+        if isAnySyncing {
+            if googleDriveSync.isSyncing && !googleDriveSync.isManualSyncActive {
+                return (.syncing, "后台增量同步中…")
+            }
+            return (.syncing, "同步中…")
+        }
+        if googleDriveSync.errorMessage != nil || kbSyncService.errorMessage != nil {
+            return (.error, "同步异常")
+        }
+        let pendingCount = offlineQueue.entriesByPath.count
+        if pendingCount > 0 {
+            return (.pending, "待补传 \(pendingCount) 项")
+        }
+        if let duration = googleDriveSync.lastSyncDurationSeconds {
+            return (.updated, String(format: "增量已同步 · %.1fs", duration))
+        }
+        if googleDriveSync.lastSyncAt != nil {
+            return (.idle, "增量已同步")
+        }
+        return (.idle, "未同步")
+    }
+
+    private var syncFooter: some View {
+        let status = syncFooterState
+        return HStack(spacing: StudyDesign.spacingS) {
+            StudyStatusDot(state: status.dot, size: 7)
+            Text(status.text)
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(status.dot == .error ? StudyDesign.danger : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if googleDriveSync.lastSyncAt != nil && !isAnySyncing {
+                Text(googleDriveSync.lastSyncAt!, style: .time)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, StudyDesign.spacingM)
+        .padding(.vertical, StudyDesign.spacingS)
         .studyOSGlassCapsule()
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
+        .padding(.horizontal, StudyDesign.spacingM)
+        .padding(.bottom, StudyDesign.spacingM - 2)
     }
 }
