@@ -814,6 +814,88 @@ final class WorkspaceStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
     }
 
+    func findDocumentNode(logicalKey: String) -> DocumentNode? {
+        if let openHit = openTabs.first(where: { $0.logicalKey == logicalKey }) {
+            return openHit
+        }
+        return findNode(logicalKey: logicalKey, in: rootNodes)
+    }
+
+    func allLibraryDocuments(ofKind kind: DocumentKind? = nil) -> [DocumentNode] {
+        var collected: [DocumentNode] = []
+        var seenKeys = Set<String>()
+        func walk(_ nodes: [DocumentNode]) {
+            for node in nodes {
+                if node.isDirectory {
+                    if let children = node.children { walk(children) }
+                } else {
+                    if let kind, node.kind != kind { continue }
+                    if seenKeys.insert(node.logicalKey).inserted {
+                        collected.append(node)
+                    }
+                }
+            }
+        }
+        walk(rootNodes)
+        return collected
+    }
+
+    func savedPageIndex(for logicalKey: String) -> Int {
+        recents.first(where: {
+            ($0.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)) == logicalKey
+        })?.lastPageIndex ?? 0
+    }
+
+    func registerOpenedDocument(_ node: DocumentNode, pageIndex: Int) {
+        guard !node.isDirectory else { return }
+        LibraryWatcher.ensureLocalDownload(for: node.url)
+        if let texURL = node.pairedTeXURL {
+            LibraryWatcher.ensureLocalDownload(for: texURL)
+        }
+        if let tabIdx = openTabs.firstIndex(where: { $0.logicalKey == node.logicalKey }) {
+            openTabs[tabIdx] = node
+        } else {
+            openTabs.append(node)
+        }
+        DrawingStore.shared.registerDocumentContext(
+            documentKey: node.logicalKey,
+            relativePath: node.relativePath,
+            subject: node.subject.rawValue
+        )
+        if let mtime = node.modifiedAt {
+            lastSeenDates[node.logicalKey] = mtime.timeIntervalSince1970
+            persistSeenDates()
+        }
+        var updated = recents.filter {
+            ($0.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)) != node.logicalKey
+        }
+        updated.insert(
+            RecentEntry(
+                relativePath: node.relativePath,
+                documentKey: node.logicalKey,
+                name: node.name,
+                kindRaw: node.kind.rawValue,
+                subjectRaw: node.subject.rawValue,
+                lastOpenedAt: Date(),
+                lastPageIndex: max(0, pageIndex)
+            ),
+            at: 0
+        )
+        recents = Array(updated.prefix(12))
+        schedulePersistRecents()
+    }
+
+    func recordRecentPage(for node: DocumentNode, pageIndex: Int) {
+        if let idx = recents.firstIndex(where: {
+            ($0.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)) == node.logicalKey
+        }) {
+            if recents[idx].lastPageIndex != pageIndex {
+                recents[idx].lastPageIndex = max(0, pageIndex)
+                schedulePersistRecents()
+            }
+        }
+    }
+
     private func findNode(logicalKey: String, in nodes: [DocumentNode]) -> DocumentNode? {
         for node in nodes {
             if !node.isDirectory && node.logicalKey == logicalKey { return node }

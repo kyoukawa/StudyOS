@@ -48,10 +48,14 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.studyos.app.openDocument</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict>
@@ -124,10 +128,10 @@
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.plain-text</string>
-				<string>public.text</string>
+				<string>public.source-code</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>LaTeX Document</string>
+			<string>LaTeX Source File</string>
 			<key>UTTypeIdentifier</key>
 			<string>org.tug.tex</string>
 			<key>UTTypeTagSpecification</key>

@@ -64,6 +64,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
     var onSelectionActiveChanged: ((Bool) -> Void)?
+    var onInteractionBegan: (() -> Void)?
 
     // MARK: - Internal State
 
@@ -368,6 +369,48 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         setNeedsDisplay()
     }
 
+    private static func makeCRDTTransition(from before: StudyInkDocument, to target: StudyInkDocument) -> StudyInkDocument {
+        let now = Date().timeIntervalSince1970
+        var resolved = target
+        for (id, ts) in before.deletedStrokeIDs {
+            resolved.deletedStrokeIDs[id] = max(resolved.deletedStrokeIDs[id] ?? ts, ts)
+        }
+        let targetIDs = Set(resolved.strokes.map(\.id))
+        for removed in before.strokes where !targetIDs.contains(removed.id) {
+            let tombTS = max(now, removed.updatedAt + 0.001, resolved.deletedStrokeIDs[removed.id] ?? 0)
+            resolved.deletedStrokeIDs[removed.id] = tombTS
+        }
+        for idx in resolved.strokes.indices {
+            let id = resolved.strokes[idx].id
+            if let tombTS = resolved.deletedStrokeIDs.removeValue(forKey: id) {
+                if resolved.strokes[idx].updatedAt <= tombTS {
+                    resolved.strokes[idx].updatedAt = max(now, tombTS + 0.001)
+                }
+            }
+        }
+        return resolved
+    }
+
+    /// Merges remote strokes/tombstones from a sibling window editing the same PDF page
+    /// without firing `onDocumentChanged` or interrupting an active wet stroke.
+    @discardableResult
+    func mergeRemoteDocument(_ remoteDoc: StudyInkDocument) -> CGRect? {
+        let merged = StudyInkMerger.merge(local: _document, remote: remoteDoc)
+        guard merged != _document else { return nil }
+        if !isDraggingSelection && !isScalingSelection && !isDrawingLasso && !selectedIndices.isEmpty {
+            clearSelection()
+        }
+        let dirty = unionBounds(_document.combinedBounds, merged.combinedBounds)
+        _document = merged
+        if !_document.strokes.isEmpty {
+            _document.rebuildIndex()
+        }
+        if !usesExternalCommittedLayer {
+            setNeedsDisplay()
+        }
+        return dirty.isNull ? nil : dirty
+    }
+
     @discardableResult
     func performUndo() -> Bool {
         cancelHoldTimer()
@@ -375,9 +418,11 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         clearSelection()
 
         guard let previous = undoStack.popLast() else { return false }
-        redoStack.append(_document)
-        let dirty = unionBounds(_document.combinedBounds, previous.combinedBounds)
-        _document = previous
+        let before = _document
+        redoStack.append(before)
+        let transitioned = Self.makeCRDTTransition(from: before, to: previous)
+        let dirty = unionBounds(before.combinedBounds, transitioned.combinedBounds)
+        _document = transitioned
         if !_document.strokes.isEmpty {
             _document.rebuildIndex()
         }
@@ -394,9 +439,11 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         clearSelection()
 
         guard let next = redoStack.popLast() else { return false }
-        undoStack.append(_document)
-        let dirty = unionBounds(_document.combinedBounds, next.combinedBounds)
-        _document = next
+        let before = _document
+        undoStack.append(before)
+        let transitioned = Self.makeCRDTTransition(from: before, to: next)
+        let dirty = unionBounds(before.combinedBounds, transitioned.combinedBounds)
+        _document = transitioned
         if !_document.strokes.isEmpty {
             _document.rebuildIndex()
         }
@@ -523,6 +570,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Ink / Eraser / Lasso Touch Pipeline
 
     fileprivate func handleStrokeBegan(_ touch: UITouch, event: UIEvent) {
+        onInteractionBegan?()
         let loc = touch.preciseLocation(in: self)
         switch activeTool {
         case let .pen(brush, colorRGBA, width):

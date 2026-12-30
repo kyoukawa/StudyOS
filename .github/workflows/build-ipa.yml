@@ -189,6 +189,7 @@ jobs:
           capture_scenario "02-sidebar-open.png" 5 --debug-open-sidebar
           capture_scenario "03-pdf-reader-toolbar.png" 7 --debug-open-sample-pdf
           capture_scenario "08-classroom-dual-column.png" 6 --debug-open-classroom
+          capture_scenario "09-dual-window-same-pdf.png" 7 --debug-open-dual-pdf
 
           echo "=== All captured screenshots ==="
           ls -lh sim-screenshots/

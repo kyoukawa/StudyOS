@@ -1557,4 +1557,249 @@ final class StudyOSFunctionalTests: XCTestCase {
         stateStore.flushPersist()
         UserDefaults.standard.removeObject(forKey: "studyui.state.\(stateDocID)")
     }
+
+    // MARK: - v2.1 Multi-Document Workbench, Flexible 25%–75% Ratio & Concurrent Dual-Window Same-PDF Editing
+
+    func testMultiDocumentWorkbenchRatioAndConcurrentSamePDFDualWindowEditing() {
+        // 1. Flexible window ratio clamping (25%–75%), magnetic detents, and swap formatting
+        XCTAssertEqual(SplitRatioAllocator.clamp(0.10), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.clamp(0.90), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.348).ratio, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.408).ratio, 0.40, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.509).ratio, 0.50, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.605).ratio, 0.60, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.665).ratio, 0.66, accuracy: 0.0001)
+        XCTAssertNil(SplitRatioAllocator.snap(0.28).snappedDetent)
+        XCTAssertEqual(SplitRatioAllocator.snap(0.28).ratio, 0.28, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40, isSwapped: false), "40:60")
+        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40, isSwapped: true), "60:40")
+
+        // 2. Multi-document tabs & independent dual-window page tracking on the exact same PDF
+        let readingURL = makeTextPDF(
+            pages: [
+                "Reading Passage Page 1: Modern Cognitive Architecture",
+                "Reading Passage Page 2: Experimental Evidence",
+                "Questions Page 3: Multiple Choice 21-23",
+                "Questions Page 4: Open Response 24"
+            ],
+            name: "english-reading"
+        )
+        let answerURL = makeTextPDF(
+            pages: ["Reference Answer Key Page 1", "Scoring Rubric Page 2"],
+            name: "english-answers"
+        )
+        defer {
+            try? FileManager.default.removeItem(at: readingURL)
+            try? FileManager.default.removeItem(at: answerURL)
+        }
+
+        let readingNode = DocumentNode(
+            id: "03_英语/阅读理解专项.pdf",
+            name: "阅读理解专项.pdf",
+            url: readingURL,
+            relativePath: "03_英语/阅读理解专项.pdf",
+            logicalKey: StableKeyBuilder.logicalKey(for: "03_英语/阅读理解专项.pdf"),
+            kind: .pdf,
+            subject: .english,
+            fileSize: 1024,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
+        let answerNode = DocumentNode(
+            id: "03_英语/阅读理解答案.pdf",
+            name: "阅读理解答案.pdf",
+            url: answerURL,
+            relativePath: "03_英语/阅读理解答案.pdf",
+            logicalKey: StableKeyBuilder.logicalKey(for: "03_英语/阅读理解答案.pdf"),
+            kind: .pdf,
+            subject: .english,
+            fileSize: 512,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
+
+        let store = WorkspaceStore()
+        let workbench = MultiDocWorkbenchController()
+
+        workbench.openDocument(readingNode, in: .primary, atPage: 0, workspaceStore: store)
+        workbench.primaryPane.recordScrollPageChange(
+            pageIndex: 0,
+            totalPages: 4,
+            pageText: "Reading Passage Page 1",
+            for: readingNode.logicalKey
+        )
+        XCTAssertFalse(workbench.isSplitActive)
+        XCTAssertEqual(workbench.primaryPane.tabs.count, 1)
+        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0)
+
+        // One-tap same-PDF dual split: Left stays on P.1 passage (index 0), Right opens at P.2 (index 1)
+        let splitPages = workbench.splitCurrentDocumentForReadingAndAnswering(workspaceStore: store)
+        XCTAssertEqual(splitPages?.leftPage, 1)
+        XCTAssertEqual(splitPages?.rightPage, 2)
+        XCTAssertTrue(workbench.isSplitActive)
+        XCTAssertTrue(workbench.isSamePDFDualEditing)
+        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0)
+        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 1)
+
+        // Right window scrolls independently to Questions Page 4 (index 3); Left window stays anchored on Page 1 (index 0)
+        workbench.secondaryPane.recordScrollPageChange(
+            pageIndex: 1,
+            totalPages: 4,
+            pageText: "Reading Passage Page 2",
+            for: readingNode.logicalKey
+        )
+        workbench.secondaryPane.jumpToPage(3)
+        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 3)
+        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0, "Left passage window must never jump when right question window scrolls")
+
+        // Open a second distinct tab in the right window, switch tabs, and collapse split merging tabs cleanly
+        workbench.openDocument(answerNode, in: .secondary, atPage: 1, workspaceStore: store)
+        XCTAssertEqual(workbench.secondaryPane.tabs.count, 2)
+        XCTAssertEqual(store.openTabs.count, 2)
+        workbench.secondaryPane.selectTab(readingNode)
+        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 3, "Per-pane page memory restores Page 4 on tab switch")
+
+        workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: store)
+        XCTAssertFalse(workbench.isSplitActive)
+        XCTAssertEqual(workbench.primaryPane.tabs.count, 2, "Closing split merges unique tabs into primary window")
+
+        // 3. Live Concurrent Dual-Window Ink Editing on the SAME (documentKey, pageIndex)
+        let sharedDocKey = "unit_test_dual_window_live_\(UUID().uuidString.prefix(8))"
+        let sharedPage = 0
+        defer {
+            DrawingStore.shared.clearPage(documentKey: sharedDocKey, pageIndex: sharedPage)
+        }
+
+        let editorA = UUID()
+        let editorB = UUID()
+        let overlayA = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 360, height: 260))
+        let overlayB = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 360, height: 260))
+
+        var isApplyingRemoteA = false
+        var isApplyingRemoteB = false
+
+        overlayA.onDocumentChanged = { updatedDoc, _ in
+            guard !isApplyingRemoteA else { return }
+            _ = DrawingStore.shared.publishLiveInkUpdate(
+                updatedDoc,
+                documentKey: sharedDocKey,
+                pageIndex: sharedPage,
+                editorID: editorA
+            )
+        }
+        overlayB.onDocumentChanged = { updatedDoc, _ in
+            guard !isApplyingRemoteB else { return }
+            _ = DrawingStore.shared.publishLiveInkUpdate(
+                updatedDoc,
+                documentKey: sharedDocKey,
+                pageIndex: sharedPage,
+                editorID: editorB
+            )
+        }
+
+        let token = NotificationCenter.default.addObserver(
+            forName: .studyOSPageInkDidChange,
+            object: nil,
+            queue: .main
+        ) { note in
+            MainActor.assumeIsolated {
+                guard let info = note.userInfo,
+                      let key = info[StudyOSPageInkNotificationKey.documentKey] as? String,
+                      key == sharedDocKey,
+                      let pageIdx = info[StudyOSPageInkNotificationKey.pageIndex] as? Int,
+                      pageIdx == sharedPage else { return }
+                let sender = info[StudyOSPageInkNotificationKey.editorID] as? UUID
+                let isClear = (info[StudyOSPageInkNotificationKey.isExplicitClear] as? Bool) ?? false
+
+                if sender != editorA {
+                    isApplyingRemoteA = true
+                    if isClear {
+                        overlayA.applyRemoteClear()
+                    } else if let doc = info[StudyOSPageInkNotificationKey.mergedDocument] as? StudyInkDocument {
+                        _ = overlayA.applyRemoteMergedDocument(doc)
+                    }
+                    isApplyingRemoteA = false
+                }
+                if sender != editorB {
+                    isApplyingRemoteB = true
+                    if isClear {
+                        overlayB.applyRemoteClear()
+                    } else if let doc = info[StudyOSPageInkNotificationKey.mergedDocument] as? StudyInkDocument {
+                        _ = overlayB.applyRemoteMergedDocument(doc)
+                    }
+                    isApplyingRemoteB = false
+                }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // Window A highlights a key sentence in the passage + adds a red underline
+        let highlightStroke = makeStroke(
+            points: [CGPoint(x: 24, y: 56), CGPoint(x: 260, y: 56)],
+            color: .yellowMarker,
+            brush: .marker,
+            width: 16.0,
+            updatedAt: 1_000.0
+        )
+        let redUnderline = makeStroke(
+            points: [CGPoint(x: 28, y: 70), CGPoint(x: 240, y: 70)],
+            color: .red,
+            brush: .ballpoint,
+            width: 2.4,
+            updatedAt: 1_010.0
+        )
+        overlayA.loadDocument(StudyInkDocument(strokes: [highlightStroke]))
+        _ = DrawingStore.shared.publishLiveInkUpdate(
+            overlayA.currentDocument,
+            documentKey: sharedDocKey,
+            pageIndex: sharedPage,
+            editorID: editorA
+        )
+        XCTAssertEqual(overlayB.currentDocument.strokes.map(\.id), [highlightStroke.id], "Window B receives live passage highlight immediately")
+
+        // Simulate Undoable stroke addition in Window A while Window B simultaneously writes an answer stroke
+        var docAWithRed = overlayA.currentDocument
+        docAWithRed.append(redUnderline)
+        // Push undo snapshot in Window A by loading baseline then mutating via liveCanvas
+        overlayA.liveCanvas.loadDocument(overlayA.currentDocument, clearUndoStack: true)
+        let blueAnswer = makeStroke(
+            points: [CGPoint(x: 32, y: 150), CGPoint(x: 180, y: 150), CGPoint(x: 260, y: 175)],
+            color: .blue,
+            brush: .fountain,
+            width: 2.6,
+            updatedAt: 1_020.0
+        )
+
+        // Window B commits blueAnswer concurrently with Window A committing redUnderline
+        var docBWithBlue = overlayB.currentDocument
+        docBWithBlue.append(blueAnswer)
+        overlayB.loadDocument(docBWithBlue)
+        _ = DrawingStore.shared.publishLiveInkUpdate(
+            overlayB.currentDocument,
+            documentKey: sharedDocKey,
+            pageIndex: sharedPage,
+            editorID: editorB
+        )
+        _ = DrawingStore.shared.publishLiveInkUpdate(
+            docAWithRed,
+            documentKey: sharedDocKey,
+            pageIndex: sharedPage,
+            editorID: editorA
+        )
+        _ = overlayA.applyRemoteMergedDocument(DrawingStore.shared.loadInkDocument(documentKey: sharedDocKey, pageIndex: sharedPage))
+
+        let expectedThree: Set<UUID> = [highlightStroke.id, redUnderline.id, blueAnswer.id]
+        XCTAssertEqual(Set(overlayA.currentDocument.strokes.map(\.id)), expectedThree, "Window A converges to all 3 concurrent strokes")
+        XCTAssertEqual(Set(overlayB.currentDocument.strokes.map(\.id)), expectedThree, "Window B converges to all 3 concurrent strokes")
+        XCTAssertEqual(Set(DrawingStore.shared.loadInkDocument(documentKey: sharedDocKey, pageIndex: sharedPage).strokes.map(\.id)), expectedThree)
+
+        // Explicit page clear in Window B propagates immediately to Window A
+        DrawingStore.shared.clearPage(documentKey: sharedDocKey, pageIndex: sharedPage, editorID: editorB)
+        XCTAssertTrue(overlayA.currentDocument.isEmpty, "Explicit page clear in Window B clears Window A live")
+        XCTAssertTrue(overlayB.currentDocument.isEmpty)
+    }
 }

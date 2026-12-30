@@ -89,6 +89,18 @@ private struct DirtyMetaFlags: OptionSet {
     static let all: DirtyMetaFlags = [.annotations, .fingerprints, .scratch, .notebook, .uploadedInk]
 }
 
+extension Notification.Name {
+    static let studyOSPageInkDidChange = Notification.Name("studyos.pageInkDidChange")
+}
+
+enum StudyOSPageInkNotificationKey {
+    static let documentKey = "documentKey"
+    static let pageIndex = "pageIndex"
+    static let editorID = "editorID"
+    static let mergedDocument = "mergedDocument"
+    static let isExplicitClear = "isExplicitClear"
+}
+
 @MainActor
 final class DrawingStore {
     static let shared = DrawingStore()
@@ -256,20 +268,82 @@ final class DrawingStore {
         return doc
     }
 
+    /// Synchronously merges a live stroke/eraser/lasso mutation into the in-memory cache
+    /// and broadcasts `.studyOSPageInkDidChange` so sibling windows/panes editing the same
+    /// PDF page update within <1ms without waiting for disk I/O.
+    @discardableResult
+    func publishLiveInkUpdate(
+        _ incoming: StudyInkDocument,
+        documentKey: String,
+        pageIndex: Int,
+        editorID: UUID
+    ) -> StudyInkDocument {
+        guard !documentKey.isEmpty else { return incoming }
+        let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
+        let existing = loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+        let merged = StudyInkMerger.merge(local: existing, remote: incoming)
+        if merged.strokes.isEmpty && merged.deletedStrokeIDs.isEmpty {
+            inkMemoryCache.removeObject(forKey: memKey)
+        } else {
+            inkMemoryCache.setObject(StudyInkDocumentCacheBox(merged), forKey: memKey)
+        }
+        postPageInkDidChange(
+            documentKey: documentKey,
+            pageIndex: pageIndex,
+            editorID: editorID,
+            mergedDocument: merged,
+            isExplicitClear: false
+        )
+        return merged
+    }
+
+    private func postPageInkDidChange(
+        documentKey: String,
+        pageIndex: Int,
+        editorID: UUID?,
+        mergedDocument: StudyInkDocument,
+        isExplicitClear: Bool
+    ) {
+        var info: [String: Any] = [
+            StudyOSPageInkNotificationKey.documentKey: documentKey,
+            StudyOSPageInkNotificationKey.pageIndex: pageIndex,
+            StudyOSPageInkNotificationKey.mergedDocument: mergedDocument,
+            StudyOSPageInkNotificationKey.isExplicitClear: isExplicitClear
+        ]
+        if let editorID {
+            info[StudyOSPageInkNotificationKey.editorID] = editorID
+        }
+        NotificationCenter.default.post(name: .studyOSPageInkDidChange, object: self, userInfo: info)
+    }
+
     func saveInkDocument(
         _ doc: StudyInkDocument,
         documentKey: String,
         pageIndex: Int,
         anchorText: String = "",
         contentFingerprint: String = "",
-        pdfURL: URL? = nil
+        pdfURL: URL? = nil,
+        editorID: UUID? = nil,
+        mergeWithExisting: Bool = false
     ) {
         let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
         let url = drawingFileURL(documentKey: documentKey, pageIndex: pageIndex)
         let metaKey = "\(documentKey)_p\(pageIndex)"
 
-        if doc.strokes.isEmpty {
-            inkMemoryCache.removeObject(forKey: memKey)
+        let resolvedDoc: StudyInkDocument
+        if mergeWithExisting {
+            let existing = loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+            resolvedDoc = StudyInkMerger.merge(local: existing, remote: doc)
+        } else {
+            resolvedDoc = doc
+        }
+
+        if resolvedDoc.strokes.isEmpty {
+            if resolvedDoc.deletedStrokeIDs.isEmpty {
+                inkMemoryCache.removeObject(forKey: memKey)
+            } else {
+                inkMemoryCache.setObject(StudyInkDocumentCacheBox(resolvedDoc), forKey: memKey)
+            }
             let pngURL = documentDirectory(for: documentKey).appendingPathComponent("page-\(pageIndex + 1).png")
             saveQueue.async {
                 try? FileManager.default.removeItem(at: url)
@@ -278,12 +352,21 @@ final class DrawingStore {
             metadataCache.removeValue(forKey: metaKey)
             schedulePersistMetadata(.annotations)
             scheduleGeminiExport(documentKey: documentKey, pageIndex: nil, pdfURL: pdfURL)
+            if let editorID {
+                postPageInkDidChange(
+                    documentKey: documentKey,
+                    pageIndex: pageIndex,
+                    editorID: editorID,
+                    mergedDocument: resolvedDoc,
+                    isExplicitClear: false
+                )
+            }
             return
         }
 
-        inkMemoryCache.setObject(StudyInkDocumentCacheBox(doc), forKey: memKey)
-        let strokeCount = doc.strokes.count
-        let docSnapshot = doc
+        inkMemoryCache.setObject(StudyInkDocumentCacheBox(resolvedDoc), forKey: memKey)
+        let strokeCount = resolvedDoc.strokes.count
+        let docSnapshot = resolvedDoc
         saveQueue.async {
             let data = StudyInkCodec.encode(docSnapshot)
             Self.coordinatedAtomicWrite(data: data, to: url)
@@ -304,6 +387,15 @@ final class DrawingStore {
         }
         schedulePersistMetadata(flags)
         scheduleGeminiExport(documentKey: documentKey, pageIndex: pageIndex, pdfURL: pdfURL)
+        if let editorID {
+            postPageInkDidChange(
+                documentKey: documentKey,
+                pageIndex: pageIndex,
+                editorID: editorID,
+                mergedDocument: resolvedDoc,
+                isExplicitClear: false
+            )
+        }
     }
 
     func loadDrawing(documentKey: String, pageIndex: Int) -> PKDrawing {
@@ -328,8 +420,17 @@ final class DrawingStore {
         )
     }
 
-    func clearPage(documentKey: String, pageIndex: Int) {
+    func clearPage(documentKey: String, pageIndex: Int, editorID: UUID? = nil) {
+        let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
+        inkMemoryCache.removeObject(forKey: memKey)
         saveInkDocument(StudyInkDocument(), documentKey: documentKey, pageIndex: pageIndex)
+        postPageInkDidChange(
+            documentKey: documentKey,
+            pageIndex: pageIndex,
+            editorID: editorID,
+            mergedDocument: StudyInkDocument(),
+            isExplicitClear: true
+        )
     }
 
     func annotatedPageIndices(for documentKey: String) -> Set<Int> {

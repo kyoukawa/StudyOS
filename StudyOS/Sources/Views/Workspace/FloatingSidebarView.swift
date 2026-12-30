@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum SidebarTab: String, CaseIterable, Identifiable {
     case library = "资料"
@@ -25,6 +26,8 @@ struct FloatingSidebarView: View {
     let onShowFolderImporter: () -> Void
     let onEditBookmark: (BookmarkItem) -> Void
     let onTriggerSync: () -> Void
+    var onOpenInPrimaryPane: ((DocumentNode, Int?) -> Void)? = nil
+    var onOpenInSecondaryPane: ((DocumentNode, Int?) -> Void)? = nil
 
     private var isAnySyncing: Bool {
         googleDriveSync.isSyncing || kbSyncService.isSyncing
@@ -276,25 +279,43 @@ struct FloatingSidebarView: View {
         if !workspaceStore.recents.isEmpty && workspaceStore.searchQuery.isEmpty && workspaceStore.selectedSubjectFilter == nil {
             Section("最近") {
                 ForEach(workspaceStore.recents.prefix(4)) { entry in
-                    Button {
-                        workspaceStore.openRecent(entry)
-                    } label: {
-                        HStack(spacing: StudyDesign.spacingS) {
-                            Label(entry.name, systemImage: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer(minLength: StudyDesign.spacingXS)
-                            Text("\(entry.lastPageIndex + 1)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                    let resolvedKey = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
+                    let matchedNode = workspaceStore.findDocumentNode(logicalKey: resolvedKey)
+                    HStack(spacing: 4) {
+                        Button {
+                            if let matchedNode, let onOpenInPrimaryPane {
+                                onOpenInPrimaryPane(matchedNode, entry.lastPageIndex)
+                            } else {
+                                workspaceStore.openRecent(entry)
+                            }
+                        } label: {
+                            HStack(spacing: StudyDesign.spacingS) {
+                                Label(entry.name, systemImage: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Spacer(minLength: StudyDesign.spacingXS)
+                                Text("P.\(entry.lastPageIndex + 1)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                            }
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: StudyDesign.minTapTarget)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        if let matchedNode, let onOpenInSecondaryPane {
+                            StudyIconButton(
+                                systemImage: "rectangle.righthalf.inset.filled",
+                                accessibilityLabel: "在右侧分屏打开 \(entry.name)",
+                                size: 28
+                            ) {
+                                onOpenInSecondaryPane(matchedNode, entry.lastPageIndex)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                     .listRowBackground(Color.clear)
                 }
             }
@@ -332,38 +353,85 @@ struct FloatingSidebarView: View {
             return nil
         }()
 
-        return Button {
-            workspaceStore.openDocument(node)
-        } label: {
-            HStack(spacing: StudyDesign.spacingS - 2) {
-                Label(node.name, systemImage: node.kind.iconName)
-                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? accentColor : Color.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: StudyDesign.spacingXS)
-
-                if hasCompanion {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(accentColor.opacity(0.85))
-                        .padding(4)
-                        .background(accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Circle())
-                        .accessibilityLabel("含配套学案")
+        return HStack(spacing: 2) {
+            Button {
+                if let onOpenInPrimaryPane {
+                    onOpenInPrimaryPane(node, nil)
+                } else {
+                    workspaceStore.openDocument(node)
                 }
+            } label: {
+                HStack(spacing: StudyDesign.spacingS - 2) {
+                    Label(node.name, systemImage: node.kind.iconName)
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? accentColor : Color.primary)
+                        .lineLimit(1)
 
-                if let rowStatus {
-                    StudyStatusDot(state: rowStatus, size: 6)
-                        .accessibilityLabel(statusAccessibilityLabel(rowStatus))
+                    Spacer(minLength: StudyDesign.spacingXS)
+
+                    if hasCompanion {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(accentColor.opacity(0.85))
+                            .padding(4)
+                            .background(accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Circle())
+                            .accessibilityLabel("含配套学案")
+                    }
+
+                    if let rowStatus {
+                        StudyStatusDot(state: rowStatus, size: 6)
+                            .accessibilityLabel(statusAccessibilityLabel(rowStatus))
+                    }
+                }
+                .padding(.leading, StudyDesign.spacingS)
+                .padding(.trailing, 4)
+                .padding(.vertical, StudyDesign.spacingXS)
+                .frame(minHeight: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let onOpenInSecondaryPane {
+                StudyIconButton(
+                    systemImage: "rectangle.righthalf.inset.filled",
+                    accessibilityLabel: "在右侧分屏并排打开 \(node.name)",
+                    size: 28
+                ) {
+                    onOpenInSecondaryPane(node, nil)
                 }
             }
-            .padding(.horizontal, StudyDesign.spacingS)
-            .padding(.vertical, StudyDesign.spacingXS)
-            .frame(minHeight: StudyDesign.minTapTarget)
-            .studyOSGlassSelection(isSelected: isSelected, cornerRadius: StudyDesign.controlRadius)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .studyOSGlassSelection(isSelected: isSelected, cornerRadius: StudyDesign.controlRadius)
+        .contextMenu {
+            Button {
+                if let onOpenInPrimaryPane {
+                    onOpenInPrimaryPane(node, nil)
+                } else {
+                    workspaceStore.openDocument(node)
+                }
+            } label: {
+                Label("在当前窗口打开", systemImage: "doc.text")
+            }
+
+            if let onOpenInSecondaryPane {
+                Button {
+                    onOpenInSecondaryPane(node, nil)
+                } label: {
+                    Label("在副窗口分屏并排打开", systemImage: "rectangle.split.2x1")
+                }
+            }
+
+            if UIApplication.shared.supportsMultipleScenes {
+                Button {
+                    StudyOSSceneActivity.requestNewWindow(
+                        for: node,
+                        pageIndex: workspaceStore.savedPageIndex(for: node.logicalKey)
+                    )
+                } label: {
+                    Label("在新系统窗口打开", systemImage: "macwindow.badge.plus")
+                }
+            }
+        }
         .listRowBackground(Color.clear)
     }
 

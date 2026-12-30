@@ -9,10 +9,11 @@ enum DebugLaunchScenario: String {
     case openSidebar = "--debug-open-sidebar"
     case openSamplePDF = "--debug-open-sample-pdf"
     case openClassroom = "--debug-open-classroom"
+    case openDualSamePDF = "--debug-open-dual-pdf"
 
     static var active: DebugLaunchScenario? {
         let args = Set(ProcessInfo.processInfo.arguments)
-        for scenario in [openClassroom, openSamplePDF, openSidebar] {
+        for scenario in [openDualSamePDF, openClassroom, openSamplePDF, openSidebar] {
             if args.contains(scenario.rawValue) {
                 return scenario
             }
@@ -97,13 +98,22 @@ enum StudyOSDebugFixtures {
                 y += spacing
             }
 
-            // Page 2: Zoom reference page
+            // Page 2: Reading / Question Answering page for same-PDF dual-window verification
             ctx.beginPage()
             let cg2 = ctx.cgContext
             cg2.setFillColor(UIColor.white.cgColor)
             cg2.fill(pageRect)
-            drawText("StudyOS · 第 2 页：双层渲染基准", at: CGPoint(x: 36, y: 50), size: 20, weight: .bold, color: .black)
-            drawText("CATiledLayer (512×512) + 原生 StudyInkCanvasView 240Hz 实时墨迹", at: CGPoint(x: 36, y: 86), size: 13, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
+            cg2.setFillColor(UIColor(red: 0.12, green: 0.28, blue: 0.54, alpha: 1.0).cgColor)
+            cg2.fill(CGRect(x: 36, y: 36, width: 523, height: 4))
+            drawText("StudyOS · 第 2 页：同卷双窗阅读与答题区", at: CGPoint(x: 36, y: 50), size: 20, weight: .bold, color: .black)
+            drawText("左窗锁定第 1 页题干原文 · 右窗独立翻至第 2 页手写做题（双窗 CRDT 实时同步）", at: CGPoint(x: 36, y: 82), size: 12, weight: .regular, color: UIColor(white: 0.35, alpha: 1.0))
+            drawText("解答题作答区：请结合左窗例题 1 的单调性结论，写出极值点偏移的对称构造过程。", at: CGPoint(x: 36, y: 122), size: 13, weight: .semibold, color: .black)
+            let ansRect = CGRect(x: 36, y: 158, width: 523, height: 638)
+            cg2.setFillColor(UIColor(white: 0.985, alpha: 1.0).cgColor)
+            cg2.fill(ansRect)
+            cg2.setStrokeColor(UIColor(white: 0.86, alpha: 1.0).cgColor)
+            cg2.setLineWidth(0.75)
+            cg2.stroke(ansRect)
         }
 
         try? data.write(to: targetURL, options: .atomic)

@@ -146,6 +146,7 @@ final class StudyOSPageOverlayView: UIView {
     var onDocumentChanged: ((StudyInkDocument, CGRect?) -> Void)?
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
+    var onInteractionBegan: (() -> Void)?
 
     var committedDrawing: PKDrawing {
         StudyInkCodec.toPKDrawing(currentDocument)
@@ -196,6 +197,9 @@ final class StudyOSPageOverlayView: UIView {
         liveCanvas.onExtractSelectionSnapshot = { [weak self] image in
             self?.onExtractSelectionSnapshot?(image)
         }
+        liveCanvas.onInteractionBegan = { [weak self] in
+            self?.onInteractionBegan?()
+        }
         addSubview(liveCanvas)
     }
 
@@ -208,6 +212,27 @@ final class StudyOSPageOverlayView: UIView {
         tiledView.isHidden = false
         tiledView.updateDocument(doc, invalidateRect: nil)
         liveCanvas.loadDocument(doc, clearUndoStack: true)
+    }
+
+    /// Merges live ink updates committed from another window/pane viewing the same PDF page
+    /// without interrupting ongoing wet strokes, wiping local undo history, or echoing `onDocumentChanged`.
+    @discardableResult
+    func applyRemoteMergedDocument(_ remoteDoc: StudyInkDocument) -> Bool {
+        let dirty = liveCanvas.mergeRemoteDocument(remoteDoc)
+        let updated = liveCanvas.document
+        guard updated != currentDocument || dirty != nil else { return false }
+        currentDocument = updated
+        tiledView.isHidden = false
+        tiledView.updateDocument(updated, invalidateRect: dirty)
+        return true
+    }
+
+    /// Clears the page silently when another window explicitly triggers "清空本页".
+    func applyRemoteClear() {
+        currentDocument = StudyInkDocument()
+        tiledView.isHidden = false
+        tiledView.updateDocument(currentDocument, invalidateRect: nil)
+        liveCanvas.loadDocument(currentDocument, clearUndoStack: true)
     }
 
     /// Backward-compatibility shim loading a legacy `PKDrawing`.

@@ -2,6 +2,7 @@ import Combine
 import PDFKit
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 @MainActor
 final class PDFReaderController: ObservableObject {
@@ -189,6 +190,24 @@ final class PDFReaderController: ObservableObject {
     }
 }
 
+/// Non-interfering touch observer that notifies multi-pane workbench focus immediately
+/// on finger or Apple Pencil touch-down without delaying or cancelling 240Hz ink or scroll gestures.
+private final class StudyOSFocusPassthroughRecognizer: UIGestureRecognizer {
+    var onTouchBegan: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        onTouchBegan?()
+        state = .failed
+    }
+}
+
 struct PDFAnnotatorView: View {
     let documentNode: DocumentNode
     @ObservedObject var controller: PDFReaderController
@@ -198,6 +217,11 @@ struct PDFAnnotatorView: View {
     let onPDFUpdated: (Int) -> Void
     var toolStore: StudyInkToolStore = .shared
     var onExtractSelectionToScratchpad: ((UIImage) -> Void)? = nil
+    var requestedPageIndex: Int? = nil
+    var isFocusedPane: Bool = true
+    var onPageLocationChanged: ((Int, Int, String) -> Void)? = nil
+    var onSelectionTextChanged: ((String) -> Void)? = nil
+    var onUserInteraction: (() -> Void)? = nil
 
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @State private var currentPageIndex: Int = 0
@@ -209,29 +233,37 @@ struct PDFAnnotatorView: View {
             documentNode: documentNode,
             pencilOnly: pencilOnly,
             showToolPicker: showToolPicker,
-            requestedPageIndex: workspaceStore.activeContext.pageIndex,
+            requestedPageIndex: requestedPageIndex ?? workspaceStore.activeContext.pageIndex,
+            isFocusedPane: isFocusedPane,
             controller: controller,
             toolStore: toolStore,
             onPageChanged: { index, total, pageText in
                 currentPageIndex = index
                 totalPages = total
-                workspaceStore.updateContext(
-                    pageIndex: index,
-                    totalPages: total,
-                    pageTextSnippet: pageText
-                )
+                onPageLocationChanged?(index, total, pageText)
+                if isFocusedPane {
+                    workspaceStore.updateContext(
+                        pageIndex: index,
+                        totalPages: total,
+                        pageTextSnippet: pageText
+                    )
+                }
             },
             onSelectionChanged: { selectedText in
-                workspaceStore.updateContext(
-                    pageIndex: currentPageIndex,
-                    totalPages: totalPages,
-                    selectedText: selectedText
-                )
+                onSelectionTextChanged?(selectedText)
+                if isFocusedPane {
+                    workspaceStore.updateContext(
+                        pageIndex: currentPageIndex,
+                        totalPages: totalPages,
+                        selectedText: selectedText
+                    )
+                }
             },
             onPDFUpdated: { realignedCount in
                 onPDFUpdated(realignedCount)
             },
-            onExtractSelectionToScratchpad: onExtractSelectionToScratchpad
+            onExtractSelectionToScratchpad: onExtractSelectionToScratchpad,
+            onUserInteraction: onUserInteraction
         )
         .ignoresSafeArea(edges: [.bottom])
         .onAppear {
@@ -270,12 +302,14 @@ private struct PDFInkRepresentable: UIViewRepresentable {
     let pencilOnly: Bool
     let showToolPicker: Bool
     let requestedPageIndex: Int
+    let isFocusedPane: Bool
     let controller: PDFReaderController
     let toolStore: StudyInkToolStore
     let onPageChanged: (Int, Int, String) -> Void
     let onSelectionChanged: (String) -> Void
     let onPDFUpdated: (Int) -> Void
     let onExtractSelectionToScratchpad: ((UIImage) -> Void)?
+    let onUserInteraction: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -324,6 +358,12 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         threeFingerRedo.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         threeFingerRedo.cancelsTouchesInView = false
         pdfView.addGestureRecognizer(threeFingerRedo)
+
+        let focusObserver = StudyOSFocusPassthroughRecognizer(target: nil, action: nil)
+        focusObserver.onTouchBegan = { [weak coordinator = context.coordinator] in
+            coordinator?.notifyUserInteraction()
+        }
+        pdfView.addGestureRecognizer(focusObserver)
 
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
@@ -385,8 +425,13 @@ private struct PDFInkRepresentable: UIViewRepresentable {
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
         let coordinator = context.coordinator
+        let wasFocused = coordinator.lastIsFocusedPane
         coordinator.parent = self
+        coordinator.lastIsFocusedPane = isFocusedPane
         coordinator.bindToolStore(toolStore)
+        if isFocusedPane && !wasFocused {
+            coordinator.syncUndoStateForCurrentPage()
+        }
 
         let desiredContinuous = controller.isContinuousScroll
         if coordinator.lastIsContinuousScroll != desiredContinuous {
@@ -461,6 +506,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, PDFPageOverlayViewProvider, UIPencilInteractionDelegate {
+        let editorID = UUID()
         var parent: PDFInkRepresentable
         weak var pdfView: PDFView?
 
@@ -469,6 +515,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         private(set) var currentPageIndex: Int = 0
         var lastRequestedPageIndex: Int = 0
         var lastIsContinuousScroll: Bool = true
+        var lastIsFocusedPane: Bool = true
         var lastPencilOnly: Bool?
         private var lastScaleBoundsSize: CGSize = .zero
         private var lastScaleDisplayMode: PDFDisplayMode?
@@ -495,6 +542,19 @@ private struct PDFInkRepresentable: UIViewRepresentable {
 
         init(parent: PDFInkRepresentable) {
             self.parent = parent
+            self.lastIsFocusedPane = parent.isFocusedPane
+        }
+
+        func notifyUserInteraction() {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.parent.onUserInteraction?()
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onUserInteraction?()
+                }
+            }
         }
 
         deinit {
@@ -558,6 +618,52 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                     self.scheduleBackingScaleUpdate(for: pdfView)
                 }
             )
+            observers.append(
+                center.addObserver(forName: .studyOSPageInkDidChange, object: nil, queue: .main) { [weak self] note in
+                    MainActor.assumeIsolated {
+                        self?.handleRemotePageInkDidChange(note)
+                    }
+                }
+            )
+        }
+
+        private func handleRemotePageInkDidChange(_ note: Notification) {
+            guard !currentDocumentKey.isEmpty,
+                  let info = note.userInfo,
+                  let changedKey = info[StudyOSPageInkNotificationKey.documentKey] as? String,
+                  changedKey == currentDocumentKey,
+                  let pageIndex = info[StudyOSPageInkNotificationKey.pageIndex] as? Int else {
+                return
+            }
+            if let senderID = info[StudyOSPageInkNotificationKey.editorID] as? UUID,
+               senderID == editorID {
+                return
+            }
+
+            let isExplicitClear = (info[StudyOSPageInkNotificationKey.isExplicitClear] as? Bool) ?? false
+            if isExplicitClear {
+                pendingSaveWorkItems[pageIndex]?.cancel()
+                pendingSaveWorkItems.removeValue(forKey: pageIndex)
+                dirtyPages.remove(pageIndex)
+                if let overlay = overlayByPageIndex[pageIndex] {
+                    loadingPages.insert(pageIndex)
+                    overlay.applyRemoteClear()
+                    loadingPages.remove(pageIndex)
+                    if pageIndex == currentPageIndex {
+                        syncUndoState(from: overlay)
+                    }
+                }
+                return
+            }
+
+            guard let mergedDoc = info[StudyOSPageInkNotificationKey.mergedDocument] as? StudyInkDocument,
+                  let overlay = overlayByPageIndex[pageIndex] else {
+                return
+            }
+
+            loadingPages.insert(pageIndex)
+            _ = overlay.applyRemoteMergedDocument(mergedDoc)
+            loadingPages.remove(pageIndex)
         }
 
         func teardownObservers() {
@@ -598,8 +704,10 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             dirtyPages.removeAll()
             MainActor.assumeIsolated {
                 self.parent.controller.activeCanvasView = nil
-                self.parent.toolStore.canUndo = false
-                self.parent.toolStore.canRedo = false
+                if self.parent.isFocusedPane {
+                    self.parent.toolStore.canUndo = false
+                    self.parent.toolStore.canRedo = false
+                }
             }
 
             currentDocumentKey = node.logicalKey
@@ -822,7 +930,12 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             syncUndoState(from: overlay)
         }
 
+        func syncUndoStateForCurrentPage() {
+            syncUndoState(from: overlayByPageIndex[currentPageIndex])
+        }
+
         private func syncUndoState(from overlay: StudyOSPageOverlayView?) {
+            guard parent.isFocusedPane else { return }
             let canUndo = overlay?.canUndo ?? false
             let canRedo = overlay?.canRedo ?? false
             MainActor.assumeIsolated {
@@ -905,23 +1018,40 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             MainActor.assumeIsolated {
                 overlay.activeTool = self.parent.toolStore.activeTool
             }
-            overlay.onDocumentChanged = { [weak self] _, _ in
+            overlay.onInteractionBegan = { [weak self] in
+                self?.notifyUserInteraction()
+            }
+            overlay.onDocumentChanged = { [weak self] updatedDoc, _ in
                 guard let self,
                       !self.loadingPages.contains(pageIndex),
                       !self.currentDocumentKey.isEmpty else {
                     return
                 }
+                self.notifyUserInteraction()
+                let key = self.currentDocumentKey
+                let senderID = self.editorID
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        _ = DrawingStore.shared.publishLiveInkUpdate(
+                            updatedDoc,
+                            documentKey: key,
+                            pageIndex: pageIndex,
+                            editorID: senderID
+                        )
+                    }
+                }
                 self.dirtyPages.insert(pageIndex)
                 self.scheduleDebouncedSave(forPageIndex: pageIndex)
             }
             overlay.onUndoStateChanged = { [weak self] canUndo, canRedo in
-                guard let self, pageIndex == self.currentPageIndex else { return }
+                guard let self, pageIndex == self.currentPageIndex, self.parent.isFocusedPane else { return }
                 MainActor.assumeIsolated {
                     self.parent.toolStore.canUndo = canUndo
                     self.parent.toolStore.canRedo = canRedo
                 }
             }
             overlay.onExtractSelectionSnapshot = { [weak self] image in
+                self?.notifyUserInteraction()
                 self?.parent.onExtractSelectionToScratchpad?(image)
             }
         }
@@ -1081,14 +1211,15 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             }
 
             let key = currentDocumentKey
+            let senderID = editorID
             guard !key.isEmpty else { return }
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    DrawingStore.shared.clearPage(documentKey: key, pageIndex: pageIdx)
+                    DrawingStore.shared.clearPage(documentKey: key, pageIndex: pageIdx, editorID: senderID)
                 }
             } else {
                 Task { @MainActor in
-                    DrawingStore.shared.clearPage(documentKey: key, pageIndex: pageIdx)
+                    DrawingStore.shared.clearPage(documentKey: key, pageIndex: pageIdx, editorID: senderID)
                 }
             }
         }
@@ -1131,6 +1262,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             let fp = currentFingerprint
             let anchorText = cachedPageTextByIndex[pageIndex] ?? ""
             let pdfURL = currentURL
+            let senderID = editorID
 
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -1140,7 +1272,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                         pageIndex: pageIndex,
                         anchorText: anchorText,
                         contentFingerprint: fp,
-                        pdfURL: pdfURL
+                        pdfURL: pdfURL,
+                        editorID: senderID,
+                        mergeWithExisting: true
                     )
                 }
             } else {
@@ -1151,7 +1285,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                         pageIndex: pageIndex,
                         anchorText: anchorText,
                         contentFingerprint: fp,
-                        pdfURL: pdfURL
+                        pdfURL: pdfURL,
+                        editorID: senderID,
+                        mergeWithExisting: true
                     )
                 }
             }
