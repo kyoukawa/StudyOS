@@ -490,7 +490,7 @@ struct StudyStatusDot: View {
     let state: State
     var size: CGFloat = 6
 
-    @State private var isPulsing = false
+    @SwiftUI.State private var isPulsing = false
 
     private var color: Color {
         switch state {
