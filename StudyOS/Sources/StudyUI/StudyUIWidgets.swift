@@ -118,6 +118,7 @@ private struct StudyUINoteInkCanvasRepresentable: UIViewRepresentable {
         coordinator.flushPendingSave()
     }
 
+    @MainActor
     final class Coordinator {
         var currentKey: String
         var onDrawingChanged: ((Bool) -> Void)?
