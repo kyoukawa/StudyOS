@@ -1857,4 +1857,449 @@ final class StudyOSFunctionalTests: XCTestCase {
         try InteractiveCardStore.deleteCard(id: savedCard.id)
         XCTAssertFalse(InteractiveCardStore.listCards().contains(where: { $0.id == savedCard.id }))
     }
+
+    // MARK: - v2.3 19. Vector PDF Export, CropBox Preservation & Multiply Highlighter
+
+    func testVectorPDFExportSharpnessCropBoxAndMultiplyHighlighter() {
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vector-export-\(UUID().uuidString.prefix(6)).pdf")
+        let mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let customCrop = CGRect(x: 36, y: 48, width: 520, height: 680)
+
+        let rawData = UIGraphicsPDFRenderer(bounds: mediaBox).pdfData { ctx in
+            ctx.beginPage()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                .foregroundColor: UIColor.black
+            ]
+            ("矢量导出验证 f'(x) = 1/x - a" as NSString).draw(
+                in: CGRect(x: 80, y: 180, width: 420, height: 60),
+                withAttributes: attrs
+            )
+            ctx.beginPage()
+            ("第二页对照内容" as NSString).draw(
+                in: CGRect(x: 80, y: 120, width: 300, height: 40),
+                withAttributes: attrs
+            )
+        }
+        guard let srcDoc = PDFDocument(data: rawData),
+              let firstPage = srcDoc.page(at: 0) else {
+            XCTFail("Failed to build source PDF")
+            return
+        }
+        firstPage.setBounds(customCrop, for: .cropBox)
+        XCTAssertTrue(srcDoc.write(to: sourceURL))
+
+        let docKey = "unit_test_vec_pdf_\(UUID().uuidString.prefix(8))"
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            DrawingStore.shared.clearPage(documentKey: docKey, pageIndex: 0)
+        }
+
+        // Yellow highlighter crosses directly over the dark printed text line.
+        let marker = makeStroke(
+            points: [CGPoint(x: 40, y: 150), CGPoint(x: 260, y: 150), CGPoint(x: 440, y: 150)],
+            color: StudyColorRGBA(r: 1.0, g: 0.86, b: 0.08, a: 0.50),
+            brush: .marker,
+            width: 34.0
+        )
+        let redPen = makeStroke(
+            points: [CGPoint(x: 60, y: 240), CGPoint(x: 200, y: 260), CGPoint(x: 340, y: 240)],
+            color: .red,
+            brush: .fountain,
+            width: 2.8
+        )
+        let inkDoc = StudyInkDocument(strokes: [redPen, marker])
+
+        guard let exportedURL = DrawingStore.shared.exportSingleAnnotatedPageVectorPDF(
+            documentKey: docKey,
+            sourcePDFURL: sourceURL,
+            pageIndex: 0,
+            liveInk: inkDoc,
+            suggestedTitle: "导出测试"
+        ) else {
+            XCTFail("Vector PDF export must succeed")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: exportedURL) }
+
+        guard let exportedData = try? Data(contentsOf: exportedURL) else {
+            XCTFail("Exported PDF must be readable")
+            return
+        }
+        XCTAssertEqual(String(data: exportedData.prefix(4), encoding: .ascii), "%PDF")
+
+        guard let exportedDoc = PDFDocument(data: exportedData),
+              exportedDoc.pageCount == 1,
+              let exportedPage = exportedDoc.page(at: 0) else {
+            XCTFail("Exported PDF must contain exactly 1 valid page")
+            return
+        }
+
+        let exportedCrop = exportedPage.bounds(for: .cropBox)
+        XCTAssertEqual(exportedCrop.width, customCrop.width, accuracy: 1.0)
+        XCTAssertEqual(exportedCrop.height, customCrop.height, accuracy: 1.0)
+
+        // Render exported page at 2x to verify highlighter pixels exist and dark text shows through.
+        let renderSize = CGSize(width: exportedCrop.width * 2.0, height: exportedCrop.height * 2.0)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: renderSize, format: fmt).image { rctx in
+            let cg = rctx.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(origin: .zero, size: renderSize))
+            cg.saveGState()
+            cg.translateBy(x: 0, y: renderSize.height)
+            cg.scaleBy(x: 2.0, y: -2.0)
+            cg.translateBy(x: -exportedCrop.origin.x, y: -exportedCrop.origin.y)
+            exportedPage.draw(with: .cropBox, to: cg)
+            cg.restoreGState()
+        }
+
+        guard let cg = rendered.cgImage else {
+            XCTFail("Missing rendered CGImage")
+            return
+        }
+        let w = cg.width
+        let h = cg.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        guard let scan = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate pixel buffer")
+            return
+        }
+        scan.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var yellowPixels = 0
+        var darkPixels = 0
+        var redPixels = 0
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+            if r > 200 && g > 170 && b < 185 { yellowPixels += 1 }
+            if r < 65 && g < 65 && b < 65 { darkPixels += 1 }
+            if r > 150 && g < 100 && b < 100 { redPixels += 1 }
+        }
+        XCTAssertGreaterThan(yellowPixels, 300, "Exported PDF must contain yellow highlighter")
+        XCTAssertGreaterThan(darkPixels, 200, "Dark text must stay crisp under multiply highlighter")
+        XCTAssertGreaterThan(redPixels, 100, "Exported PDF must contain vector red pen stroke")
+    }
+
+    // MARK: - v2.3 20. Incremental UUID CRDT Undo + Two-Step Draw-and-Hold Shape Undo
+
+    func testDualWindowSamePageIncrementalUndoPreservesRemoteStrokesAndTwoStepShapeUndo() {
+        let canvasA = StudyInkCanvasView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        let canvasB = StudyInkCanvasView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        canvasA.usesExternalCommittedLayer = true
+        canvasB.usesExternalCommittedLayer = true
+        XCTAssertNil(canvasA.layer.contents, "Zero-idle-VRAM wet ink canvas must not allocate backing store")
+
+        // Window A commits stroke A (no hold tail -> single undo step).
+        let ptsA: [StudyStrokePoint] = (0...6).map { i in
+            StudyStrokePoint(x: Float(20 + i * 16), y: 40, timestamp: Double(i) * 0.012, force: 0.7, width: 2.4)
+        }
+        XCTAssertFalse(canvasA.commitPointsForTesting(ptsA, brush: .ballpoint, color: .black, baseWidth: 2.4))
+        XCTAssertEqual(canvasA.document.strokes.count, 1)
+        let strokeAID = canvasA.document.strokes[0].id
+
+        // Window B receives A, then commits stroke B concurrently.
+        _ = canvasB.mergeRemoteDocument(canvasA.document)
+        let ptsB: [StudyStrokePoint] = (0...6).map { i in
+            StudyStrokePoint(x: Float(20 + i * 16), y: 120, timestamp: Double(i) * 0.012, force: 0.8, width: 2.4)
+        }
+        XCTAssertFalse(canvasB.commitPointsForTesting(ptsB, brush: .fountain, color: .blue, baseWidth: 2.4))
+        XCTAssertEqual(canvasB.document.strokes.count, 2)
+        let strokeBID = canvasB.document.strokes.first(where: { $0.id != strokeAID })!.id
+
+        // Window A merges remote stroke B; A's Undo stack must stay intact and NOT delete B.
+        _ = canvasA.mergeRemoteDocument(canvasB.document)
+        XCTAssertEqual(Set(canvasA.document.strokes.map(\.id)), [strokeAID, strokeBID])
+        XCTAssertTrue(canvasA.canUndo)
+
+        // Undo in Window A removes ONLY stroke A, preserving remote stroke B.
+        XCTAssertTrue(canvasA.performUndo())
+        XCTAssertEqual(canvasA.document.strokes.map(\.id), [strokeBID], "Incremental UUID undo must preserve remote stroke B")
+        XCTAssertNotNil(canvasA.document.deletedStrokeIDs[strokeAID])
+        XCTAssertNil(canvasA.document.deletedStrokeIDs[strokeBID])
+
+        // Redo in Window A restores stroke A with updatedAt > tombstone while keeping B.
+        XCTAssertTrue(canvasA.performRedo())
+        XCTAssertEqual(Set(canvasA.document.strokes.map(\.id)), [strokeAID, strokeBID])
+        XCTAssertNil(canvasA.document.deletedStrokeIDs[strokeAID])
+
+        // Merge back into B confirms CRDT convergence.
+        _ = canvasB.mergeRemoteDocument(canvasA.document)
+        XCTAssertEqual(Set(canvasB.document.strokes.map(\.id)), [strokeAID, strokeBID])
+
+        // Two-step Draw-and-Hold Undo test.
+        let canvasC = StudyInkCanvasView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        canvasC.usesExternalCommittedLayer = true
+        canvasC.drawAndHoldEnabled = true
+
+        var linePts: [StudyStrokePoint] = (0...16).map { i in
+            let t = Float(i) / 16.0
+            return StudyStrokePoint(
+                x: 20 + t * 180,
+                y: 80 + t * 4 + sin(t * .pi * 3) * 1.2,
+                timestamp: Double(i) * 0.012,
+                force: 0.75,
+                width: 2.6
+            )
+        }
+        // Stationary hold tail >= 0.28s to trigger Draw-and-Hold snap.
+        if let last = linePts.last {
+            linePts.append(
+                StudyStrokePoint(
+                    x: last.x,
+                    y: last.y,
+                    timestamp: last.timestamp + 0.36,
+                    force: last.force,
+                    width: last.width
+                )
+            )
+        }
+        let didSnap = canvasC.commitPointsForTesting(linePts, brush: .ballpoint, color: .red, baseWidth: 2.6)
+        XCTAssertTrue(didSnap, "Straight held stroke must trigger Draw-and-Hold snapping")
+        let snappedIDs = Set(canvasC.document.strokes.map(\.id))
+        XCTAssertFalse(snappedIDs.isEmpty)
+
+        // 1st Undo reverts snapped shape back to the raw freehand stroke.
+        XCTAssertTrue(canvasC.performUndo())
+        XCTAssertEqual(canvasC.document.strokes.count, 1)
+        let rawRestored = canvasC.document.strokes[0]
+        XCTAssertFalse(snappedIDs.contains(rawRestored.id))
+        XCTAssertEqual(rawRestored.points.count, linePts.count)
+
+        // 2nd Undo removes the raw freehand stroke completely.
+        XCTAssertTrue(canvasC.performUndo())
+        XCTAssertTrue(canvasC.document.isEmpty)
+        XCTAssertNotNil(canvasC.document.deletedStrokeIDs[rawRestored.id])
+
+        // Redo restores raw, second Redo restores snapped geometry.
+        XCTAssertTrue(canvasC.performRedo())
+        XCTAssertEqual(canvasC.document.strokes.map(\.id), [rawRestored.id])
+        XCTAssertTrue(canvasC.performRedo())
+        XCTAssertEqual(Set(canvasC.document.strokes.map(\.id)), snappedIDs)
+    }
+
+    // MARK: - v2.3 21. Offline Hybrid OCR Index, Search & Spotlight
+
+    func testOfflineHybridOCRIndexSearchAndSpotlight() async {
+        let docKey = "unit_test_ocr_\(UUID().uuidString.prefix(8))"
+        let fp = "fp-ocr-v1"
+        let pdfURL = makeTextPDF(
+            pages: [
+                "第一章 导数专题 极值点偏移与隐零点构造法 讨论单调区间",
+                "第二章 立体几何 法向量与二面角余弦值求解 注意建系符号"
+            ],
+            name: "ocr-search-fixture"
+        )
+        defer {
+            StudyOCRIndexService.shared.clearIndex(documentKey: docKey)
+            try? FileManager.default.removeItem(at: pdfURL)
+        }
+
+        await StudyOCRIndexService.shared.indexAllPages(
+            sourcePDFURL: pdfURL,
+            documentKey: docKey,
+            contentFingerprint: fp,
+            priorityPageIndex: 1,
+            documentTitle: "数学压轴专题.pdf",
+            subject: "数学"
+        )
+
+        let cachedP0 = StudyOCRIndexService.shared.cachedPageText(documentKey: docKey, pageIndex: 0)
+        XCTAssertTrue(cachedP0?.contains("极值点偏移") == true)
+
+        let hitsP0 = StudyOCRIndexService.shared.search(query: "极值点偏移", documentKey: docKey, contentFingerprint: fp)
+        XCTAssertEqual(hitsP0.count, 1)
+        XCTAssertEqual(hitsP0.first?.pageIndex, 0)
+        XCTAssertEqual(hitsP0.first?.source, .pdf)
+
+        let hitsP1 = StudyOCRIndexService.shared.search(query: "二面角", documentKey: docKey, contentFingerprint: fp)
+        XCTAssertEqual(hitsP1.count, 1)
+        XCTAssertEqual(hitsP1.first?.pageIndex, 1)
+        if let box = hitsP1.first?.wordBox {
+            XCTAssertGreaterThanOrEqual(box.x, 0.0)
+            XCTAssertGreaterThanOrEqual(box.y, 0.0)
+            XCTAssertLessThanOrEqual(box.x + box.width, 1.01)
+            XCTAssertLessThanOrEqual(box.y + box.height, 1.01)
+        }
+
+        let missing = StudyOCRIndexService.shared.search(query: "不存在的关键词xyz", documentKey: docKey, contentFingerprint: fp)
+        XCTAssertTrue(missing.isEmpty)
+
+        // Spotlight helper round-trip & indexing call safety
+        StudySpotlightIndexer.indexRecognizedPage(
+            documentKey: docKey,
+            documentTitle: "数学压轴专题.pdf",
+            subject: "数学",
+            pageIndex: 0,
+            recognizedText: cachedP0 ?? ""
+        )
+        let id = StudySpotlightIndexer.spotlightIdentifier(logicalKey: docKey, pageIndex: 0)
+        let parsed = StudySpotlightIndexer.parseSpotlightIdentifier(id)
+        XCTAssertEqual(parsed?.logicalKey, docKey)
+        XCTAssertEqual(parsed?.pageIndex, 0)
+    }
+
+    // MARK: - v2.3 22. Scene Snapshot Filtering, StudyUI Unknown Fields & Offline Math Typesetter
+
+    func testWorkbenchSceneSnapshotFilteringAndStudyUIUnknownFieldsAndMathTypesetter() {
+        // 1. WorkbenchSceneSnapshot JSON round-trip & deleted-document filtering
+        let docAURL = URL(fileURLWithPath: "/tmp/scene_doc_a_\(UUID().uuidString.prefix(6)).pdf")
+        let docA = DocumentNode(
+            id: "02_数学/导数讲义.pdf",
+            name: "导数讲义.pdf",
+            url: docAURL,
+            relativePath: "02_数学/导数讲义.pdf",
+            logicalKey: StableKeyBuilder.logicalKey(for: "02_数学/导数讲义.pdf"),
+            kind: .pdf,
+            subject: .math,
+            fileSize: 2048,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
+        let snapshot = WorkbenchSceneSnapshot(
+            primaryTabKeys: [docA.logicalKey, "02_数学/已删除讲义"],
+            primarySelectedKey: docA.logicalKey,
+            primaryPageByKey: [docA.logicalKey: 5, "02_数学/已删除讲义": 2],
+            secondaryTabKeys: ["02_数学/已删除讲义"],
+            secondarySelectedKey: "02_数学/已删除讲义",
+            secondaryPageByKey: ["02_数学/已删除讲义": 3],
+            focusedPaneRaw: WorkspacePaneID.secondary.rawValue,
+            isSplitActive: true,
+            isSplitSwapped: false,
+            splitRatio: 0.62,
+            auxiliaryModeRaw: WorkspaceInspectorMode.none.rawValue
+        )
+        let jsonStr = snapshot.encodeToJSON()
+        XCTAssertEqual(WorkbenchSceneSnapshot.decode(from: jsonStr), snapshot)
+
+        let store = WorkspaceStore()
+        let workbench = MultiDocWorkbenchController()
+        let didRestore = workbench.restore(
+            from: snapshot,
+            availableDocumentsByKey: [docA.logicalKey: docA],
+            workspaceStore: store
+        )
+        XCTAssertTrue(didRestore)
+        XCTAssertEqual(workbench.primaryPane.tabs.map(\.logicalKey), [docA.logicalKey])
+        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 5)
+        XCTAssertTrue(workbench.secondaryPane.tabs.isEmpty)
+        XCTAssertFalse(workbench.isSplitActive, "Empty secondary tabs with auxiliaryMode == .none must collapse split")
+        XCTAssertEqual(workbench.focusedPaneID, .primary)
+
+        // 2. StudyUI unknownFields lossless round-trip on node & action
+        let futureJSON = """
+        {
+          "schemaVersion": 2,
+          "id": "future-root",
+          "type": "vstack",
+          "futureHint": "keep-me",
+          "futureMeta": { "tier": 3, "enabled": true },
+          "children": [
+            {
+              "id": "btn-1",
+              "type": "button",
+              "label": "未来按钮",
+              "actions": [
+                {
+                  "type": "jumpToPage",
+                  "pageIndex": 1,
+                  "telemetryTag": "v9"
+                }
+              ]
+            }
+          ]
+        }
+        """
+        guard let futureData = futureJSON.data(using: .utf8),
+              let parsedNode = StudyUIParser.validate(data: futureData) else {
+            XCTFail("Future StudyUI JSON with unknown fields must decode cleanly")
+            return
+        }
+        XCTAssertEqual(parsedNode.unknownFields?["futureHint"], .string("keep-me"))
+        XCTAssertEqual(
+            parsedNode.unknownFields?["futureMeta"],
+            .object(["tier": .number(3), "enabled": .bool(true)])
+        )
+        XCTAssertEqual(parsedNode.children?.first?.actions?.first?.unknownFields?["telemetryTag"], .string("v9"))
+
+        guard let reencoded = try? JSONEncoder().encode(parsedNode),
+              let reparsed = StudyUIParser.validate(data: reencoded) else {
+            XCTFail("Re-encoding StudyUINode must preserve unknown fields")
+            return
+        }
+        XCTAssertEqual(reparsed.unknownFields?["futureHint"], .string("keep-me"))
+        XCTAssertEqual(reparsed.children?.first?.actions?.first?.unknownFields?["telemetryTag"], .string("v9"))
+
+        // 3. Offline pure CoreText/CoreGraphics vector LaTeX typesetter
+        let mathPic = StudyMathTypesetter.render(
+            latex: #"f'(x) = \frac{1}{x} - a + \sqrt{x^2 + 1}"#,
+            fontSize: 18,
+            isDark: false
+        )
+        XCTAssertFalse(mathPic.pdfData.isEmpty)
+        XCTAssertFalse(mathPic.usedFallback)
+        XCTAssertGreaterThan(mathPic.size.width, 10)
+        XCTAssertGreaterThan(mathPic.size.height, 10)
+        XCTAssertEqual(PDFDocument(data: mathPic.pdfData)?.pageCount, 1)
+
+        let darkPic = StudyMathTypesetter.render(latex: #"\int_0^1 x^2 \, dx"#, fontSize: 18, isDark: true)
+        XCTAssertFalse(darkPic.pdfData.isEmpty)
+        XCTAssertEqual(PDFDocument(data: darkPic.pdfData)?.pageCount, 1)
+
+        let fallbackPic = StudyMathTypesetter.render(latex: #"\frac{broken"#, fontSize: 16, isDark: false)
+        XCTAssertFalse(fallbackPic.pdfData.isEmpty)
+        XCTAssertTrue(fallbackPic.usedFallback)
+    }
+
+    // MARK: - v2.3 23. Soft-Delete Page Trash Restore & Idempotent Mount
+
+    func testSoftDeletePageTrashRestoreAndIdempotentMount() async {
+        let tempMount = FileManager.default.temporaryDirectory
+            .appendingPathComponent("studyos-mount-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempMount, withIntermediateDirectories: true)
+        defer {
+            DrawingStore.shared.configureMountedFolder(nil)
+            try? FileManager.default.removeItem(at: tempMount)
+        }
+
+        DrawingStore.shared.configureMountedFolder(tempMount)
+        let docKey = "unit_test_trash_\(UUID().uuidString.prefix(8))"
+        let s1 = makeStroke(points: [CGPoint(x: 15, y: 20), CGPoint(x: 120, y: 20)], color: .black, width: 2.5, updatedAt: 100)
+        let s2 = makeStroke(points: [CGPoint(x: 15, y: 50), CGPoint(x: 120, y: 70)], color: .blue, width: 2.8, updatedAt: 105)
+        DrawingStore.shared.saveInkDocument(StudyInkDocument(strokes: [s1, s2]), documentKey: docKey, pageIndex: 0)
+
+        // Second mount on the exact same folder must be idempotent and keep cached ink intact.
+        DrawingStore.shared.configureMountedFolder(tempMount)
+        XCTAssertEqual(Set(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 0).strokes.map(\.id)), [s1.id, s2.id])
+
+        // Wait for async disk write before soft-deleting page 0 into .trash/.
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        DrawingStore.shared.clearPage(documentKey: docKey, pageIndex: 0)
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        XCTAssertTrue(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 0).isEmpty)
+        XCTAssertTrue(DrawingStore.shared.canRestoreClearedPage(documentKey: docKey, pageIndex: 0))
+
+        guard let restored = DrawingStore.shared.restoreLastClearedPage(documentKey: docKey, pageIndex: 0) else {
+            XCTFail("restoreLastClearedPage must recover the soft-deleted ink snapshot")
+            return
+        }
+        XCTAssertEqual(Set(restored.strokes.map(\.id)), [s1.id, s2.id])
+        XCTAssertEqual(
+            Set(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 0).strokes.map(\.id)),
+            [s1.id, s2.id]
+        )
+    }
 }

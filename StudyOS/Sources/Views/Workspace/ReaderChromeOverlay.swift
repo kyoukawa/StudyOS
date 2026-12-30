@@ -36,7 +36,10 @@ struct UnifiedReaderTopBar: View {
     let onCopyReference: (DocumentNode) -> Void
     let onCopyImage: () -> Void
     let onShare: () -> Void
+    let onExportVectorPDF: (() -> Void)?
     let onShowInteractiveCard: () -> Void
+    let canRestoreClearedPage: Bool
+    let onRestoreClearedPage: (() -> Void)?
     let onShowToast: (String) -> Void
 
     private var activeDocument: DocumentNode? {
@@ -335,7 +338,8 @@ struct UnifiedReaderTopBar: View {
                     onCopyReference: { onCopyReference(doc) },
                     onCopyImage: onCopyImage,
                     onShowInteractiveCard: onShowInteractiveCard,
-                    onShare: onShare
+                    onShare: onShare,
+                    onExportVectorPDF: doc.kind == .pdf ? onExportVectorPDF : nil
                 )
 
                 MoreMenuButton(
@@ -372,7 +376,9 @@ struct UnifiedReaderTopBar: View {
                     onShowShiftPopover: onShowShiftPopover,
                     onClearPage: onClearPage,
                     onManualSync: onManualSync,
-                    onShowSettings: onShowSettings
+                    onShowSettings: onShowSettings,
+                    canRestoreClearedPage: doc.kind == .pdf && canRestoreClearedPage,
+                    onRestoreClearedPage: doc.kind == .pdf ? onRestoreClearedPage : nil
                 )
             }
         }

@@ -1,13 +1,14 @@
 import CoreGraphics
 import Foundation
+import QuartzCore
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
 /// Pure native `UIView` 240Hz vector ink canvas (zero `PKCanvasView`, zero `PKToolPicker`, not a `UIScrollView`).
-/// Handles coalesced + predicted wet ink, hardware pencil-only filtering so finger pan/pinch/zoom
-/// pass straight through to `PDFView`, Draw-and-Hold 0.28s shape snapping, direct vector erasing,
-/// interactive marching-ants Lasso with drag/scale/recolor/duplicate/extract/delete capsule menu,
-/// and a 50-step Undo/Redo stack.
+/// Renders active wet ink & eraser cursor through reusable `CAShapeLayer` instances with zero idle backing store
+/// (`draw(_:)` is intentionally omitted so no per-page `CABackingStore` is allocated).
+/// Supports incremental UUID-based CRDT Undo/Redo (safe for concurrent dual-window editing),
+/// two-step Draw-and-Hold shape snapping undo, direct vector erasing, and interactive Lasso editing.
 final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Public Contract
 
@@ -19,7 +20,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 _document.rebuildIndex()
             }
             if !usesExternalCommittedLayer {
-                setNeedsDisplay()
+                syncFallbackCommittedLayer(invalidateRect: nil)
             }
         }
     }
@@ -34,7 +35,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                     clearSelection()
                 }
                 eraserCursorPoint = nil
-                setNeedsDisplay()
+                updateEraserCursorLayer()
             }
         }
     }
@@ -47,12 +48,17 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     var drawAndHoldEnabled: Bool = true
 
-    /// When true, only active wet ink, eraser cursor, and lasso overlay are drawn in this view;
+    /// When true, only active wet ink, eraser cursor, and lasso overlay live in this view;
     /// committed strokes are rendered underneath by `StudyOSInkTiledView`.
+    /// When false (standalone usage), a lazy internal `StudyOSInkTiledView` is inserted at index 0.
     var usesExternalCommittedLayer: Bool = false {
         didSet {
-            if oldValue != usesExternalCommittedLayer {
-                setNeedsDisplay()
+            guard oldValue != usesExternalCommittedLayer else { return }
+            if usesExternalCommittedLayer {
+                fallbackTiledView?.removeFromSuperview()
+                fallbackTiledView = nil
+            } else {
+                syncFallbackCommittedLayer(invalidateRect: nil)
             }
         }
     }
@@ -65,17 +71,41 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
     var onSelectionActiveChanged: ((Bool) -> Void)?
     var onInteractionBegan: (() -> Void)?
+    var onPencilStrokeBegan: (() -> Void)?
+    var onPencilStrokeEnded: (() -> Void)?
 
-    // MARK: - Internal State
+    // MARK: - Incremental CRDT Undo Stack
+
+    private enum InkUndoCommand {
+        case addStrokes([StudyStroke])
+        case removeStrokes([StudyStroke])
+        case replaceStrokes(removed: [StudyStroke], added: [StudyStroke])
+        case transformStrokes(before: [StudyStroke], after: [StudyStroke])
+        case recolorStrokes(before: [StudyStroke], after: [StudyStroke])
+    }
 
     private var _document: StudyInkDocument = StudyInkDocument()
-    private var undoStack: [StudyInkDocument] = []
-    private var redoStack: [StudyInkDocument] = []
+    private var undoStack: [InkUndoCommand] = []
+    private var redoStack: [InkUndoCommand] = []
+    private var lastMutationTimestamp: TimeInterval = 0
     private static let maxUndoDepth = 50
+
+    // MARK: - Gesture & Layer State
 
     private let inkRecognizer = StudyInkStrokeGestureRecognizer()
     private var pointFilter = OneEuroFilter2D(minCutoff: 1.8, beta: 0.03, dCutoff: 1.0)
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .light)
+    private var isTrackingPencilTouch = false
+
+    // Lazy fallback committed layer used only when `usesExternalCommittedLayer == false`.
+    private var fallbackTiledView: StudyOSInkTiledView?
+
+    // Zero-idle-VRAM wet ink & eraser cursor layers (no CABackingStore).
+    private let wetLayerContainer = CALayer()
+    private let wetPrimaryShapeLayer = CAShapeLayer()
+    private let wetCoreShapeLayer = CAShapeLayer()
+    private var wetSnappedLayerPool: [CAShapeLayer] = []
+    private let eraserCursorLayer = CAShapeLayer()
 
     // Active stroke capture
     private var isDrawingStroke = false
@@ -93,13 +123,15 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorTimestamp: TimeInterval = 0
     private var didSnapCurrentStroke = false
 
-    // Direct vector eraser state
+    // Direct vector eraser state (aggregated into a single undo command per gesture)
     private var isErasing = false
     private var lastErasePoint: CGPoint?
-    private var eraseDidPushUndo = false
     private var eraserCursorPoint: CGPoint?
+    private var eraseRemovedByID: [UUID: StudyStroke] = [:]
+    private var eraseAddedIDs: Set<UUID> = []
+    private var eraseAddedByID: [UUID: StudyStroke] = [:]
 
-    // Lasso state
+    // Lasso state (UUID-keyed snapshots preserve concurrent remote strokes)
     private var isDrawingLasso = false
     private var lassoPathPoints: [CGPoint] = []
     private var selectedIndices: Set<Int> = []
@@ -107,14 +139,13 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private var isDraggingSelection = false
     private var lastSelectionDragPoint: CGPoint = .zero
     private var selectionDragDidMutate = false
-    private var selectionUndoSnapshot: StudyInkDocument?
+    private var dragInitialStrokesByID: [UUID: StudyStroke] = [:]
 
     private var isScalingSelection = false
     private var scaleAnchorOrigin: CGPoint = .zero
     private var scaleStartBounds: CGRect = .null
-    private var scaleStartDocument: StudyInkDocument?
-    private var scaleStartIndices: [Int] = []
-    private var scaleUndoSnapshot: StudyInkDocument?
+    private var scaleInitialStrokesByID: [UUID: StudyStroke] = [:]
+    private var scaleTargetOrder: [UUID] = []
 
     // Lasso overlays (marching ants + corner scale handle + floating capsule pill menu)
     private let lassoLoopLayer = CAShapeLayer()
@@ -126,6 +157,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private static let lassoMenuHeight: CGFloat = 46
     private static let scaleHandleVisualSize: CGFloat = 18
     private static let scaleHandleHitSize: CGFloat = 44
+    private static let previewStrokeID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private static let quickRecolorPalette: [StudyColorRGBA] = [
         .black,
@@ -150,13 +182,25 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         holdTimer?.cancel()
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && !usesExternalCommittedLayer && !_document.isEmpty {
+            syncFallbackCommittedLayer(invalidateRect: nil)
+        }
+    }
+
     override func removeFromSuperview() {
         cancelHoldTimer()
+        finishPencilTouchTrackingIfNeeded()
         super.removeFromSuperview()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        wetLayerContainer.frame = bounds
+        if let tv = fallbackTiledView {
+            tv.frame = bounds
+        }
         if !selectedIndices.isEmpty {
             updateSelectionOverlayGeometry()
         }
@@ -166,7 +210,8 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         isOpaque = false
         backgroundColor = .clear
         clipsToBounds = false
-        contentMode = .redraw
+
+        configureWetInkLayers()
 
         inkRecognizer.owner = self
         inkRecognizer.delegate = self
@@ -177,6 +222,52 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         updateAllowedTouchTypes()
 
         configureLassoOverlays()
+    }
+
+    private func configureWetInkLayers() {
+        wetLayerContainer.frame = bounds
+        wetLayerContainer.backgroundColor = nil
+        wetLayerContainer.isOpaque = false
+        layer.addSublayer(wetLayerContainer)
+
+        wetPrimaryShapeLayer.fillRule = .nonZero
+        wetPrimaryShapeLayer.strokeColor = nil
+        wetPrimaryShapeLayer.isHidden = true
+        wetLayerContainer.addSublayer(wetPrimaryShapeLayer)
+
+        wetCoreShapeLayer.fillColor = nil
+        wetCoreShapeLayer.lineCap = .round
+        wetCoreShapeLayer.lineJoin = .round
+        wetCoreShapeLayer.isHidden = true
+        wetLayerContainer.addSublayer(wetCoreShapeLayer)
+
+        eraserCursorLayer.fillColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.25)
+        eraserCursorLayer.strokeColor = CGColor(srgbRed: 0.22, green: 0.26, blue: 0.34, alpha: 0.65)
+        eraserCursorLayer.lineWidth = 1.25
+        eraserCursorLayer.isHidden = true
+        layer.addSublayer(eraserCursorLayer)
+    }
+
+    private func ensureFallbackTiledView() -> StudyOSInkTiledView {
+        if let existing = fallbackTiledView {
+            return existing
+        }
+        let tv = StudyOSInkTiledView(frame: bounds)
+        tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        tv.isHidden = false
+        insertSubview(tv, at: 0)
+        fallbackTiledView = tv
+        return tv
+    }
+
+    private func syncFallbackCommittedLayer(invalidateRect: CGRect?) {
+        guard !usesExternalCommittedLayer else { return }
+        if _document.isEmpty && fallbackTiledView == nil {
+            return
+        }
+        let tv = ensureFallbackTiledView()
+        tv.isHidden = false
+        tv.updateDocument(_document, invalidateRect: invalidateRect)
     }
 
     private func configureLassoOverlays() {
@@ -355,6 +446,9 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
+        clearWetInkLayers()
+        eraserCursorPoint = nil
+        updateEraserCursorLayer()
 
         _document = doc
         if !_document.strokes.isEmpty {
@@ -366,33 +460,11 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             redoStack.removeAll()
             onUndoStateChanged?(false, false)
         }
-        setNeedsDisplay()
-    }
-
-    private static func makeCRDTTransition(from before: StudyInkDocument, to target: StudyInkDocument) -> StudyInkDocument {
-        let now = Date().timeIntervalSince1970
-        var resolved = target
-        for (id, ts) in before.deletedStrokeIDs {
-            resolved.deletedStrokeIDs[id] = max(resolved.deletedStrokeIDs[id] ?? ts, ts)
-        }
-        let targetIDs = Set(resolved.strokes.map(\.id))
-        for removed in before.strokes where !targetIDs.contains(removed.id) {
-            let tombTS = max(now, removed.updatedAt + 0.001, resolved.deletedStrokeIDs[removed.id] ?? 0)
-            resolved.deletedStrokeIDs[removed.id] = tombTS
-        }
-        for idx in resolved.strokes.indices {
-            let id = resolved.strokes[idx].id
-            if let tombTS = resolved.deletedStrokeIDs.removeValue(forKey: id) {
-                if resolved.strokes[idx].updatedAt <= tombTS {
-                    resolved.strokes[idx].updatedAt = max(now, tombTS + 0.001)
-                }
-            }
-        }
-        return resolved
+        syncFallbackCommittedLayer(invalidateRect: nil)
     }
 
     /// Merges remote strokes/tombstones from a sibling window editing the same PDF page
-    /// without firing `onDocumentChanged` or interrupting an active wet stroke.
+    /// without firing `onDocumentChanged`, wiping local undo history, or interrupting wet strokes.
     @discardableResult
     func mergeRemoteDocument(_ remoteDoc: StudyInkDocument) -> CGRect? {
         let merged = StudyInkMerger.merge(local: _document, remote: remoteDoc)
@@ -405,10 +477,14 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         if !_document.strokes.isEmpty {
             _document.rebuildIndex()
         }
-        if !usesExternalCommittedLayer {
-            setNeedsDisplay()
+        if isDraggingSelection {
+            refreshSelectedIndices(for: Set(dragInitialStrokesByID.keys))
+        } else if isScalingSelection {
+            refreshSelectedIndices(for: Set(scaleInitialStrokesByID.keys))
         }
-        return dirty.isNull ? nil : dirty
+        let resultDirty = dirty.isNull ? nil : dirty
+        syncFallbackCommittedLayer(invalidateRect: resultDirty)
+        return resultDirty
     }
 
     @discardableResult
@@ -416,19 +492,17 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
+        clearWetInkLayers()
+        eraserCursorPoint = nil
+        updateEraserCursorLayer()
 
-        guard let previous = undoStack.popLast() else { return false }
-        let before = _document
-        redoStack.append(before)
-        let transitioned = Self.makeCRDTTransition(from: before, to: previous)
-        let dirty = unionBounds(before.combinedBounds, transitioned.combinedBounds)
-        _document = transitioned
-        if !_document.strokes.isEmpty {
-            _document.rebuildIndex()
-        }
+        guard let command = undoStack.popLast() else { return false }
+        redoStack.append(command)
+        let dirty = applyUndoCommand(command, isUndo: true)
+        let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
         onUndoStateChanged?(canUndo, canRedo)
-        onDocumentChanged?(_document, dirty)
-        setNeedsDisplay()
+        syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+        onDocumentChanged?(_document, paddedDirty)
         return true
     }
 
@@ -437,19 +511,17 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
+        clearWetInkLayers()
+        eraserCursorPoint = nil
+        updateEraserCursorLayer()
 
-        guard let next = redoStack.popLast() else { return false }
-        let before = _document
-        undoStack.append(before)
-        let transitioned = Self.makeCRDTTransition(from: before, to: next)
-        let dirty = unionBounds(before.combinedBounds, transitioned.combinedBounds)
-        _document = transitioned
-        if !_document.strokes.isEmpty {
-            _document.rebuildIndex()
-        }
+        guard let command = redoStack.popLast() else { return false }
+        undoStack.append(command)
+        let dirty = applyUndoCommand(command, isUndo: false)
+        let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
         onUndoStateChanged?(canUndo, canRedo)
-        onDocumentChanged?(_document, dirty)
-        setNeedsDisplay()
+        syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+        onDocumentChanged?(_document, paddedDirty)
         return true
     }
 
@@ -457,17 +529,32 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
+        clearWetInkLayers()
+        eraserCursorPoint = nil
+        updateEraserCursorLayer()
 
         let hadStrokes = !_document.isEmpty
         let oldBounds = _document.combinedBounds
+        var tombstones = _document.deletedStrokeIDs
+        let now = nextMutationTimestamp()
+        for stroke in _document.strokes {
+            let tombTS = max(now, stroke.updatedAt + 0.001, tombstones[stroke.id] ?? 0)
+            tombstones[stroke.id] = tombTS
+            lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
+        }
         undoStack.removeAll()
         redoStack.removeAll()
-        _document = StudyInkDocument()
+        _document = StudyInkDocument(
+            schemaVersion: _document.schemaVersion,
+            strokes: [],
+            deletedStrokeIDs: tombstones
+        )
         onUndoStateChanged?(false, false)
+        let dirty = oldBounds.isNull ? nil : oldBounds.insetBy(dx: -16, dy: -16)
+        syncFallbackCommittedLayer(invalidateRect: dirty)
         if hadStrokes {
-            onDocumentChanged?(_document, oldBounds.isNull ? nil : oldBounds)
+            onDocumentChanged?(_document, dirty)
         }
-        setNeedsDisplay()
     }
 
     func clearSelection() {
@@ -478,10 +565,9 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         lassoPathPoints.removeAll()
         selectedIndices.removeAll()
         selectionBounds = .null
-        selectionUndoSnapshot = nil
-        scaleStartDocument = nil
-        scaleUndoSnapshot = nil
-        scaleStartIndices.removeAll()
+        dragInitialStrokesByID.removeAll()
+        scaleInitialStrokesByID.removeAll()
+        scaleTargetOrder.removeAll()
 
         stopMarchingAnts(lassoLoopLayer)
         stopMarchingAnts(selectionBoxLayer)
@@ -495,54 +581,309 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: - Drawing (Wet Ink + Optional Committed Layer + Eraser Cursor)
+    /// Commits a stroke sequence through the exact same pipeline as `endPenStroke`
+    /// (including Draw-and-Hold detection and two-step shape undo). Returns `true` if snapped.
+    @discardableResult
+    func commitPointsForTesting(
+        _ points: [StudyStrokePoint],
+        brush: StudyBrushKind = .ballpoint,
+        color: StudyColorRGBA = .black,
+        baseWidth: Float = 2.4
+    ) -> Bool {
+        commitPenPoints(
+            points,
+            brush: brush,
+            color: color,
+            baseWidth: baseWidth,
+            preSnappedStrokes: nil,
+            prevDirty: .null
+        )
+    }
 
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let scale = currentDisplayScale()
+    // MARK: - Incremental CRDT Command Execution
 
-        if !usesExternalCommittedLayer && !_document.isEmpty {
-            StudyInkRenderer.draw(_document, in: ctx, clipRect: rect, scale: scale)
-        }
+    private func nextMutationTimestamp() -> TimeInterval {
+        let now = Date().timeIntervalSince1970
+        let ts = max(now, lastMutationTimestamp + 0.001)
+        lastMutationTimestamp = ts
+        return ts
+    }
 
-        // Active wet ink stroke (or live snapped shape preview).
-        if isDrawingStroke {
-            if let snapped = activeSnappedStrokes {
-                for stroke in snapped {
-                    StudyInkRenderer.drawStroke(stroke, in: ctx, scale: scale)
-                }
-            } else if !activePoints.isEmpty {
-                var previewPoints = activePoints
-                if !activePredictedPoints.isEmpty {
-                    previewPoints.append(contentsOf: activePredictedPoints)
-                }
-                let preview = StudyStroke(
-                    id: Self.previewStrokeID,
-                    brush: activeBrush,
-                    color: activeColor,
-                    baseWidth: activeBaseWidth,
-                    points: previewPoints,
-                    transform: .identity,
-                    updatedAt: 0
-                )
-                StudyInkRenderer.drawStroke(preview, in: ctx, scale: scale)
+    private func applyUndoCommand(_ command: InkUndoCommand, isUndo: Bool) -> CGRect {
+        switch command {
+        case let .addStrokes(strokes):
+            return isUndo ? removeStrokesByID(strokes) : restoreStrokes(strokes)
+
+        case let .removeStrokes(strokes):
+            return isUndo ? restoreStrokes(strokes) : removeStrokesByID(strokes)
+
+        case let .replaceStrokes(removed, added):
+            if isUndo {
+                let d1 = removeStrokesByID(added)
+                let d2 = restoreStrokes(removed)
+                return unionBounds(d1, d2)
+            } else {
+                let d1 = removeStrokesByID(removed)
+                let d2 = restoreStrokes(added)
+                return unionBounds(d1, d2)
             }
-        }
 
-        // Subtle eraser radius cursor while actively erasing.
-        if isErasing, let cursor = eraserCursorPoint, case let .eraser(_, radius) = activeTool {
-            ctx.saveGState()
-            let ringRect = CGRect(x: cursor.x - radius, y: cursor.y - radius, width: radius * 2.0, height: radius * 2.0)
-            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.25))
-            ctx.fillEllipse(in: ringRect)
-            ctx.setStrokeColor(CGColor(srgbRed: 0.22, green: 0.26, blue: 0.34, alpha: 0.65))
-            ctx.setLineWidth(1.25)
-            ctx.strokeEllipse(in: ringRect)
-            ctx.restoreGState()
+        case let .transformStrokes(before, after):
+            return applyExactStrokeStates(isUndo ? before : after)
+
+        case let .recolorStrokes(before, after):
+            return applyExactStrokeStates(isUndo ? before : after)
         }
     }
 
-    private static let previewStrokeID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    private func removeStrokesByID(_ targets: [StudyStroke]) -> CGRect {
+        guard !targets.isEmpty else { return .null }
+        let targetIDs = Set(targets.map(\.id))
+        let ts = nextMutationTimestamp()
+        var dirty: CGRect = .null
+
+        var kept: [StudyStroke] = []
+        kept.reserveCapacity(_document.strokes.count)
+        for stroke in _document.strokes {
+            if targetIDs.contains(stroke.id) {
+                dirty = unionBounds(dirty, stroke.boundingBox)
+                let tombTS = max(ts, stroke.updatedAt + 0.001, _document.deletedStrokeIDs[stroke.id] ?? 0)
+                _document.deletedStrokeIDs[stroke.id] = tombTS
+                lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
+            } else {
+                kept.append(stroke)
+            }
+        }
+
+        // Ensure tombstones are recorded and monotonic even if a target was already removed remotely.
+        for stroke in targets {
+            let existingTomb = _document.deletedStrokeIDs[stroke.id] ?? 0
+            let tombTS = max(ts, stroke.updatedAt + 0.001, existingTomb)
+            if _document.deletedStrokeIDs[stroke.id] == nil || tombTS > existingTomb {
+                _document.deletedStrokeIDs[stroke.id] = tombTS
+                lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
+            }
+        }
+
+        _document.strokes = kept
+        _document.rebuildIndex()
+        return dirty
+    }
+
+    private func restoreStrokes(_ targets: [StudyStroke]) -> CGRect {
+        guard !targets.isEmpty else { return .null }
+        var dirty: CGRect = .null
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(_document.strokes.count)
+        for (idx, s) in _document.strokes.enumerated() {
+            indexByID[s.id] = idx
+        }
+
+        for stroke in targets {
+            let tombTS = _document.deletedStrokeIDs.removeValue(forKey: stroke.id) ?? 0
+            let existingTS = indexByID[stroke.id].map { _document.strokes[$0].updatedAt } ?? 0
+            let baseTS = nextMutationTimestamp()
+            let freshTS = max(baseTS, tombTS + 0.001, existingTS + 0.001, stroke.updatedAt + 0.001)
+            lastMutationTimestamp = max(lastMutationTimestamp, freshTS)
+
+            var restored = stroke
+            restored.updatedAt = freshTS
+            restored.recomputeBounds()
+            dirty = unionBounds(dirty, restored.boundingBox)
+
+            if let existingIdx = indexByID[stroke.id] {
+                dirty = unionBounds(dirty, _document.strokes[existingIdx].boundingBox)
+                _document.strokes[existingIdx] = restored
+            } else {
+                indexByID[stroke.id] = _document.strokes.count
+                _document.strokes.append(restored)
+            }
+        }
+
+        _document.rebuildIndex()
+        return dirty
+    }
+
+    private func applyExactStrokeStates(_ targets: [StudyStroke]) -> CGRect {
+        guard !targets.isEmpty else { return .null }
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(_document.strokes.count)
+        for (idx, s) in _document.strokes.enumerated() {
+            indexByID[s.id] = idx
+        }
+
+        var dirty: CGRect = .null
+        var mutated = false
+        for target in targets {
+            guard let idx = indexByID[target.id] else { continue }
+            let existing = _document.strokes[idx]
+            let tombTS = _document.deletedStrokeIDs[target.id] ?? 0
+            let ts = max(nextMutationTimestamp(), existing.updatedAt + 0.001, target.updatedAt + 0.001, tombTS + 0.001)
+            lastMutationTimestamp = max(lastMutationTimestamp, ts)
+
+            var updated = target
+            updated.updatedAt = ts
+            updated.recomputeBounds()
+            dirty = unionBounds(dirty, existing.boundingBox)
+            dirty = unionBounds(dirty, updated.boundingBox)
+            _document.strokes[idx] = updated
+            mutated = true
+        }
+
+        if mutated {
+            _document.rebuildIndex()
+        }
+        return dirty
+    }
+
+    // MARK: - Zero-Idle-VRAM Wet Ink & Eraser Layer Updates
+
+    private func updateWetInkLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard isDrawingStroke else {
+            hideAllWetInkLayers()
+            return
+        }
+
+        let scale = currentDisplayScale()
+
+        if let snapped = activeSnappedStrokes, !snapped.isEmpty {
+            wetPrimaryShapeLayer.isHidden = true
+            wetPrimaryShapeLayer.path = nil
+            wetCoreShapeLayer.isHidden = true
+            wetCoreShapeLayer.path = nil
+
+            while wetSnappedLayerPool.count < snapped.count {
+                let shape = CAShapeLayer()
+                shape.fillRule = .nonZero
+                shape.strokeColor = nil
+                shape.isHidden = true
+                wetLayerContainer.addSublayer(shape)
+                wetSnappedLayerPool.append(shape)
+            }
+
+            for (idx, stroke) in snapped.enumerated() {
+                let shape = wetSnappedLayerPool[idx]
+                shape.path = StudyInkRenderer.buildRibbonPath(for: stroke, scale: scale)
+                shape.fillColor = wetFillCGColor(for: stroke.color, brush: stroke.brush)
+                shape.strokeColor = nil
+                shape.isHidden = false
+            }
+
+            if wetSnappedLayerPool.count > snapped.count {
+                for idx in snapped.count..<wetSnappedLayerPool.count {
+                    wetSnappedLayerPool[idx].isHidden = true
+                    wetSnappedLayerPool[idx].path = nil
+                }
+            }
+            return
+        }
+
+        for shape in wetSnappedLayerPool {
+            shape.isHidden = true
+            shape.path = nil
+        }
+
+        guard !activePoints.isEmpty else {
+            wetPrimaryShapeLayer.isHidden = true
+            wetPrimaryShapeLayer.path = nil
+            wetCoreShapeLayer.isHidden = true
+            wetCoreShapeLayer.path = nil
+            return
+        }
+
+        var previewPoints = activePoints
+        if !activePredictedPoints.isEmpty {
+            previewPoints.append(contentsOf: activePredictedPoints)
+        }
+        let preview = StudyStroke(
+            id: Self.previewStrokeID,
+            brush: activeBrush,
+            color: activeColor,
+            baseWidth: activeBaseWidth,
+            points: previewPoints,
+            transform: .identity,
+            updatedAt: 0
+        )
+
+        wetPrimaryShapeLayer.path = StudyInkRenderer.buildRibbonPath(for: preview, scale: scale)
+        wetPrimaryShapeLayer.fillColor = wetFillCGColor(for: activeColor, brush: activeBrush)
+        wetPrimaryShapeLayer.isHidden = false
+
+        if activeBrush == .pencil {
+            let baseAlpha = max(0.05, min(1.0, CGFloat(activeColor.a)))
+            wetCoreShapeLayer.path = StudyInkRenderer.buildCorePath(for: preview, scale: scale)
+            wetCoreShapeLayer.strokeColor = srgbCGColor(activeColor, overrideAlpha: baseAlpha * 0.34)
+            wetCoreShapeLayer.lineWidth = max(0.6, CGFloat(activeBaseWidth) * 0.42)
+            wetCoreShapeLayer.isHidden = false
+        } else {
+            wetCoreShapeLayer.isHidden = true
+            wetCoreShapeLayer.path = nil
+        }
+    }
+
+    private func clearWetInkLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hideAllWetInkLayers()
+        CATransaction.commit()
+    }
+
+    private func hideAllWetInkLayers() {
+        wetPrimaryShapeLayer.isHidden = true
+        wetPrimaryShapeLayer.path = nil
+        wetCoreShapeLayer.isHidden = true
+        wetCoreShapeLayer.path = nil
+        for shape in wetSnappedLayerPool {
+            shape.isHidden = true
+            shape.path = nil
+        }
+    }
+
+    private func updateEraserCursorLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard isErasing, let cursor = eraserCursorPoint, case let .eraser(_, radius) = activeTool else {
+            eraserCursorLayer.isHidden = true
+            eraserCursorLayer.path = nil
+            return
+        }
+
+        let ringRect = CGRect(
+            x: cursor.x - radius,
+            y: cursor.y - radius,
+            width: radius * 2.0,
+            height: radius * 2.0
+        )
+        eraserCursorLayer.path = CGPath(ellipseIn: ringRect, transform: nil)
+        eraserCursorLayer.isHidden = false
+    }
+
+    private func wetFillCGColor(for color: StudyColorRGBA, brush: StudyBrushKind) -> CGColor {
+        switch brush {
+        case .ballpoint, .fountain:
+            return srgbCGColor(color)
+        case .marker:
+            let alpha = min(0.55, max(0.08, CGFloat(color.a)))
+            return srgbCGColor(color, overrideAlpha: alpha)
+        case .pencil:
+            let baseAlpha = max(0.05, min(1.0, CGFloat(color.a)))
+            return srgbCGColor(color, overrideAlpha: baseAlpha * 0.68)
+        }
+    }
+
+    private func srgbCGColor(_ color: StudyColorRGBA, overrideAlpha: CGFloat? = nil) -> CGColor {
+        let r = max(0.0, min(1.0, CGFloat(color.r.isFinite ? color.r : 0)))
+        let g = max(0.0, min(1.0, CGFloat(color.g.isFinite ? color.g : 0)))
+        let b = max(0.0, min(1.0, CGFloat(color.b.isFinite ? color.b : 0)))
+        let a = overrideAlpha ?? max(0.0, min(1.0, CGFloat(color.a.isFinite ? color.a : 1)))
+        return CGColor(srgbRed: r, green: g, blue: b, alpha: a)
+    }
 
     // MARK: - UIGestureRecognizerDelegate
 
@@ -570,6 +911,13 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Ink / Eraser / Lasso Touch Pipeline
 
     fileprivate func handleStrokeBegan(_ touch: UITouch, event: UIEvent) {
+        if touch.type == .pencil {
+            if isTrackingPencilTouch {
+                onPencilStrokeEnded?()
+            }
+            isTrackingPencilTouch = true
+            onPencilStrokeBegan?()
+        }
         onInteractionBegan?()
         let loc = touch.preciseLocation(in: self)
         switch activeTool {
@@ -580,7 +928,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         case let .eraser(mode, radius):
             clearSelection()
             isErasing = true
-            eraseDidPushUndo = false
+            resetEraseAggregation()
             lastErasePoint = loc
             eraserCursorPoint = loc
             let coalesced = event.coalescedTouches(for: touch) ?? [touch]
@@ -590,14 +938,18 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 lastErasePoint = p
                 eraserCursorPoint = p
             }
-            requestCursorRedraw(around: loc, radius: radius)
+            updateEraserCursorLayer()
 
         case .lasso:
             if !selectedIndices.isEmpty && selectionBounds.insetBy(dx: -12, dy: -12).contains(loc) {
                 isDraggingSelection = true
                 lastSelectionDragPoint = loc
                 selectionDragDidMutate = false
-                selectionUndoSnapshot = _document
+                dragInitialStrokesByID.removeAll()
+                for idx in selectedIndices where idx >= 0 && idx < _document.strokes.count {
+                    let s = _document.strokes[idx]
+                    dragInitialStrokesByID[s.id] = s
+                }
             } else {
                 clearSelection()
                 isDrawingLasso = true
@@ -615,7 +967,6 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
         case let .eraser(mode, radius):
             guard isErasing else { return }
-            let oldCursor = eraserCursorPoint
             let coalesced = event.coalescedTouches(for: touch) ?? [touch]
             for sample in coalesced {
                 let p = sample.preciseLocation(in: self)
@@ -623,12 +974,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 lastErasePoint = p
                 eraserCursorPoint = p
             }
-            if let prev = oldCursor {
-                requestCursorRedraw(around: prev, radius: radius)
-            }
-            if let cur = eraserCursorPoint {
-                requestCursorRedraw(around: cur, radius: radius)
-            }
+            updateEraserCursorLayer()
 
         case .lasso:
             let loc = touch.preciseLocation(in: self)
@@ -637,16 +983,32 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 let dy = loc.y - lastSelectionDragPoint.y
                 guard abs(dx) > 0.1 || abs(dy) > 0.1 else { return }
                 lastSelectionDragPoint = loc
+                refreshSelectedIndices(for: Set(dragInitialStrokesByID.keys))
                 let indices = Array(selectedIndices).sorted()
+                guard !indices.isEmpty else { return }
+                let prevUpdatedAtByID = Dictionary(
+                    indices.map { (_document.strokes[$0].id, _document.strokes[$0].updatedAt) },
+                    uniquingKeysWith: { max($0, $1) }
+                )
                 let delta = CGAffineTransform(translationX: dx, y: dy)
                 if let dirty = _document.updateStrokes(at: indices, transform: delta) {
+                    let baseTS = nextMutationTimestamp()
+                    for idx in indices where idx >= 0 && idx < _document.strokes.count {
+                        let id = _document.strokes[idx].id
+                        let prevTS = prevUpdatedAtByID[id] ?? 0
+                        let tombTS = _document.deletedStrokeIDs[id] ?? 0
+                        let freshTS = max(baseTS, prevTS + 0.001, tombTS + 0.001)
+                        if _document.strokes[idx].updatedAt < freshTS {
+                            _document.strokes[idx].updatedAt = freshTS
+                        }
+                        lastMutationTimestamp = max(lastMutationTimestamp, _document.strokes[idx].updatedAt)
+                    }
                     selectionDragDidMutate = true
                     selectionBounds = selectionBounds.offsetBy(dx: dx, dy: dy)
                     updateSelectionOverlayGeometry()
-                    onDocumentChanged?(_document, dirty)
-                    if !usesExternalCommittedLayer {
-                        setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
-                    }
+                    let padded = dirty.insetBy(dx: -16, dy: -16)
+                    syncFallbackCommittedLayer(invalidateRect: padded)
+                    onDocumentChanged?(_document, padded)
                 }
             } else if isDrawingLasso {
                 if let last = lassoPathPoints.last, hypot(loc.x - last.x, loc.y - last.y) < 2.5 {
@@ -659,30 +1021,27 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     fileprivate func handleStrokeEnded(_ touch: UITouch, event: UIEvent) {
+        defer { finishPencilTouchTrackingIfNeeded() }
+
         switch activeTool {
         case .pen:
             guard isDrawingStroke else { return }
             endPenStroke(touch: touch, event: event)
 
-        case let .eraser(_, radius):
+        case .eraser:
             guard isErasing else { return }
-            let oldCursor = eraserCursorPoint
+            finalizeEraseUndo()
             isErasing = false
             lastErasePoint = nil
             eraserCursorPoint = nil
-            eraseDidPushUndo = false
-            if let prev = oldCursor {
-                requestCursorRedraw(around: prev, radius: radius)
-            }
+            updateEraserCursorLayer()
 
         case .lasso:
             if isDraggingSelection {
+                finalizeDragUndo()
                 isDraggingSelection = false
-                if selectionDragDidMutate, let snap = selectionUndoSnapshot {
-                    pushUndo(snap)
-                }
                 selectionDragDidMutate = false
-                selectionUndoSnapshot = nil
+                dragInitialStrokesByID.removeAll()
             } else if isDrawingLasso {
                 finishLassoLoop()
             }
@@ -690,29 +1049,32 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     fileprivate func handleStrokeCancelled() {
+        defer { finishPencilTouchTrackingIfNeeded() }
         cancelHoldTimer()
+
         if isDrawingStroke {
-            let dirty = activeWetBounds
             resetActiveGestureState()
-            if !dirty.isNull && !dirty.isEmpty {
-                setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
-            }
+            clearWetInkLayers()
         } else if isErasing {
-            let prev = eraserCursorPoint
+            finalizeEraseUndo()
             isErasing = false
             lastErasePoint = nil
             eraserCursorPoint = nil
-            eraseDidPushUndo = false
-            if let prev, case let .eraser(_, radius) = activeTool {
-                requestCursorRedraw(around: prev, radius: radius)
-            }
+            updateEraserCursorLayer()
         } else if isDraggingSelection {
+            finalizeDragUndo()
             isDraggingSelection = false
             selectionDragDidMutate = false
-            selectionUndoSnapshot = nil
+            dragInitialStrokesByID.removeAll()
         } else if isDrawingLasso {
             clearSelection()
         }
+    }
+
+    private func finishPencilTouchTrackingIfNeeded() {
+        guard isTrackingPencilTouch else { return }
+        isTrackingPencilTouch = false
+        onPencilStrokeEnded?()
     }
 
     // MARK: - Pen Capture & Draw-and-Hold
@@ -752,15 +1114,11 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             scheduleHoldTimer()
         }
 
-        let bounds = computeActiveWetBounds()
-        activeWetBounds = bounds
-        if !bounds.isNull {
-            setNeedsDisplay(bounds.insetBy(dx: -16, dy: -16))
-        }
+        activeWetBounds = computeActiveWetBounds()
+        updateWetInkLayers()
     }
 
     private func movePenStroke(touch: UITouch, event: UIEvent) {
-        let prevDirty = activeWetBounds
         let coalesced = event.coalescedTouches(for: touch) ?? [touch]
         var movedFar = false
 
@@ -785,12 +1143,8 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             scheduleHoldTimer()
         }
 
-        let newDirty = computeActiveWetBounds()
-        activeWetBounds = newDirty
-        let redraw = unionBounds(prevDirty, newDirty)
-        if !redraw.isNull && !redraw.isEmpty {
-            setNeedsDisplay(redraw.insetBy(dx: -16, dy: -16))
-        }
+        activeWetBounds = computeActiveWetBounds()
+        updateWetInkLayers()
     }
 
     private func endPenStroke(touch: UITouch, event: UIEvent) {
@@ -805,51 +1159,100 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         }
         activePredictedPoints.removeAll(keepingCapacity: true)
 
-        let committedStrokes: [StudyStroke]
-        if let snapped = activeSnappedStrokes, !snapped.isEmpty {
-            committedStrokes = snapped
-        } else if !activePoints.isEmpty {
-            let now = Date().timeIntervalSince1970
-            let rawStroke = StudyStroke(
-                id: UUID(),
-                brush: activeBrush,
-                color: activeColor,
-                baseWidth: activeBaseWidth,
-                points: activePoints,
-                transform: .identity,
-                updatedAt: now
-            )
-            // Final stationary hold check on lift in case lift occurred right after timer threshold.
-            if drawAndHoldEnabled &&
-                StudyOSShapeRecognizer.didHoldAtEnd(of: activePoints, minHoldDuration: 0.28, maxDrift: 10.0),
-               let recognized = StudyOSShapeRecognizer.recognize(rawStroke) {
-                committedStrokes = recognized.strokes
-            } else {
-                committedStrokes = [rawStroke]
-            }
-        } else {
-            committedStrokes = []
-        }
+        let rawPoints = activePoints
+        let brush = activeBrush
+        let color = activeColor
+        let width = activeBaseWidth
+        let preSnapped = activeSnappedStrokes
 
         resetActiveGestureState()
+        clearWetInkLayers()
 
-        if !committedStrokes.isEmpty {
-            pushUndo(_document)
-            var dirty = prevDirty
-            for s in committedStrokes {
-                _document.append(s)
-                dirty = unionBounds(dirty, s.boundingBox)
-            }
-            let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
-            onDocumentChanged?(_document, paddedDirty)
-            if let paddedDirty, !paddedDirty.isEmpty {
-                setNeedsDisplay(paddedDirty)
-            } else {
-                setNeedsDisplay()
-            }
-        } else if !prevDirty.isNull {
-            setNeedsDisplay(prevDirty.insetBy(dx: -16, dy: -16))
+        _ = commitPenPoints(
+            rawPoints,
+            brush: brush,
+            color: color,
+            baseWidth: width,
+            preSnappedStrokes: preSnapped,
+            prevDirty: prevDirty
+        )
+    }
+
+    @discardableResult
+    private func commitPenPoints(
+        _ rawPoints: [StudyStrokePoint],
+        brush: StudyBrushKind,
+        color: StudyColorRGBA,
+        baseWidth: Float,
+        preSnappedStrokes: [StudyStroke]?,
+        prevDirty: CGRect
+    ) -> Bool {
+        guard !rawPoints.isEmpty || !(preSnappedStrokes?.isEmpty ?? true) else {
+            return false
         }
+
+        let rawTS = nextMutationTimestamp()
+        let rawStroke = StudyStroke(
+            id: UUID(),
+            brush: brush,
+            color: color,
+            baseWidth: max(0.5, baseWidth),
+            points: rawPoints,
+            transform: .identity,
+            updatedAt: rawTS
+        )
+
+        var resolvedSnapped: [StudyStroke]?
+        if let pre = preSnappedStrokes, !pre.isEmpty {
+            resolvedSnapped = pre
+        } else if drawAndHoldEnabled &&
+                    !rawPoints.isEmpty &&
+                    StudyOSShapeRecognizer.didHoldAtEnd(of: rawPoints, minHoldDuration: 0.28, maxDrift: 10.0),
+                  let recognized = StudyOSShapeRecognizer.recognize(rawStroke),
+                  !recognized.strokes.isEmpty {
+            resolvedSnapped = recognized.strokes
+        }
+
+        if let snappedInput = resolvedSnapped, !snappedInput.isEmpty {
+            // Two-step Undo:
+            // Step 1 records the original freehand stroke.
+            // Step 2 tombstones the freehand stroke and replaces it with snapped geometric strokes.
+            undoStack.append(.addStrokes([rawStroke]))
+
+            let tombTS = max(nextMutationTimestamp(), rawStroke.updatedAt + 0.001, _document.deletedStrokeIDs[rawStroke.id] ?? 0)
+            _document.deletedStrokeIDs[rawStroke.id] = tombTS
+            lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
+
+            var dirty = unionBounds(prevDirty, rawStroke.boundingBox)
+            var snappedStrokes: [StudyStroke] = []
+            snappedStrokes.reserveCapacity(snappedInput.count)
+
+            for item in snappedInput {
+                var stroke = item
+                stroke.id = UUID()
+                let sTS = max(nextMutationTimestamp(), tombTS + 0.001)
+                stroke.updatedAt = sTS
+                lastMutationTimestamp = max(lastMutationTimestamp, sTS)
+                stroke.recomputeBounds()
+                snappedStrokes.append(stroke)
+                _document.append(stroke)
+                dirty = unionBounds(dirty, stroke.boundingBox)
+            }
+
+            pushUndo(.replaceStrokes(removed: [rawStroke], added: snappedStrokes))
+            let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
+            syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+            onDocumentChanged?(_document, paddedDirty)
+            return true
+        }
+
+        _document.append(rawStroke)
+        pushUndo(.addStrokes([rawStroke]))
+        let dirty = unionBounds(prevDirty, rawStroke.boundingBox)
+        let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
+        syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+        onDocumentChanged?(_document, paddedDirty)
+        return false
     }
 
     @discardableResult
@@ -971,8 +1374,8 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private func attemptDrawAndHoldSnap() {
         guard isDrawingStroke, !didSnapCurrentStroke, activePoints.count >= 6 else { return }
 
-        // Append a synthetic trailing stationary sample with the elapsed timestamp so
-        // `didHoldAtEnd` succeeds even when Apple Pencil sends zero move events while held still.
+        // Append a synthetic trailing stationary sample on a copy so `activePoints` remains
+        // strictly raw (free of synthetic tail points) for two-step Undo.
         var candidatePoints = activePoints
         if let last = candidatePoints.last {
             let syntheticTime = max(last.timestamp + 0.29, holdAnchorTimestamp + 0.29)
@@ -1007,18 +1410,13 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             return
         }
 
-        let prevDirty = activeWetBounds
         didSnapCurrentStroke = true
         activeSnappedStrokes = recognized.strokes
         activePredictedPoints.removeAll(keepingCapacity: true)
         hapticGenerator.impactOccurred()
 
-        let newDirty = computeActiveWetBounds()
-        activeWetBounds = newDirty
-        let redraw = unionBounds(prevDirty, newDirty)
-        if !redraw.isNull && !redraw.isEmpty {
-            setNeedsDisplay(redraw.insetBy(dx: -16, dy: -16))
-        }
+        activeWetBounds = computeActiveWetBounds()
+        updateWetInkLayers()
     }
 
     private func resetActiveGestureState() {
@@ -1057,10 +1455,38 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         return CGRect(x: minX - pad, y: minY - pad, width: max(1, maxX - minX + pad * 2.0), height: max(1, maxY - minY + pad * 2.0))
     }
 
-    // MARK: - Direct Vector Erasing
+    // MARK: - Direct Vector Erasing (Aggregated Incremental Undo)
+
+    private func resetEraseAggregation() {
+        eraseRemovedByID.removeAll()
+        eraseAddedIDs.removeAll()
+        eraseAddedByID.removeAll()
+    }
+
+    private func finalizeEraseUndo() {
+        let removed = Array(eraseRemovedByID.values)
+        let added = Array(eraseAddedByID.values)
+        resetEraseAggregation()
+        guard !removed.isEmpty || !added.isEmpty else { return }
+        if added.isEmpty {
+            pushUndo(.removeStrokes(removed))
+        } else {
+            pushUndo(.replaceStrokes(removed: removed, added: added))
+        }
+    }
 
     private func applyEraserSegment(from a: CGPoint, to b: CGPoint, mode: StudyEraserMode, radius: CGFloat) {
-        let before = eraseDidPushUndo ? nil : _document
+        let candidateIndices = _document.spatialGrid.query(from: a, to: b, radius: max(radius, 0.5))
+        guard !candidateIndices.isEmpty else { return }
+
+        var beforeCandidateMap: [UUID: StudyStroke] = [:]
+        beforeCandidateMap.reserveCapacity(candidateIndices.count)
+        for idx in candidateIndices where idx >= 0 && idx < _document.strokes.count {
+            let s = _document.strokes[idx]
+            beforeCandidateMap[s.id] = s
+        }
+        let beforeIDs = Set(_document.strokes.map(\.id))
+
         let dirty: CGRect?
         switch mode {
         case .stroke:
@@ -1070,22 +1496,64 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         }
         guard let dirty else { return }
 
-        if let before, !eraseDidPushUndo {
-            eraseDidPushUndo = true
-            pushUndo(before)
+        let afterIDs = Set(_document.strokes.map(\.id))
+        let eraseTS = nextMutationTimestamp()
+        var maxRemovedTS = eraseTS
+        for (id, oldStroke) in beforeCandidateMap where !afterIDs.contains(id) {
+            let existingTomb = _document.deletedStrokeIDs[id] ?? 0
+            let tombTS = max(eraseTS, oldStroke.updatedAt + 0.001, existingTomb)
+            _document.deletedStrokeIDs[id] = tombTS
+            lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
+            maxRemovedTS = max(maxRemovedTS, tombTS)
+            if eraseAddedIDs.remove(id) != nil {
+                eraseAddedByID.removeValue(forKey: id)
+            } else if eraseRemovedByID[id] == nil {
+                eraseRemovedByID[id] = oldStroke
+            }
         }
-        onDocumentChanged?(_document, dirty.insetBy(dx: -12, dy: -12))
-        if !usesExternalCommittedLayer {
-            setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
+        let maxOldCandidateTS = beforeCandidateMap.values.map(\.updatedAt).max() ?? 0
+        let fragBaseTS = max(nextMutationTimestamp(), maxRemovedTS + 0.001, maxOldCandidateTS + 0.001)
+        for idx in _document.strokes.indices where !beforeIDs.contains(_document.strokes[idx].id) {
+            let id = _document.strokes[idx].id
+            let tombTS = _document.deletedStrokeIDs[id] ?? 0
+            let prevTS = _document.strokes[idx].updatedAt
+            let freshTS = max(fragBaseTS, prevTS + 0.001, tombTS + 0.001)
+            _document.strokes[idx].updatedAt = freshTS
+            lastMutationTimestamp = max(lastMutationTimestamp, freshTS)
+            eraseAddedIDs.insert(id)
+            eraseAddedByID[id] = _document.strokes[idx]
         }
-    }
 
-    private func requestCursorRedraw(around center: CGPoint, radius: CGFloat) {
-        let pad = radius + 6.0
-        setNeedsDisplay(CGRect(x: center.x - pad, y: center.y - pad, width: pad * 2.0, height: pad * 2.0))
+        let padded = dirty.insetBy(dx: -12, dy: -12)
+        syncFallbackCommittedLayer(invalidateRect: padded)
+        onDocumentChanged?(_document, padded)
     }
 
     // MARK: - Lasso Selection, Scale & Floating Pill Actions
+
+    private func refreshSelectedIndices(for ids: Set<UUID>) {
+        var rebuilt: Set<Int> = []
+        for (idx, stroke) in _document.strokes.enumerated() where ids.contains(stroke.id) {
+            rebuilt.insert(idx)
+        }
+        selectedIndices = rebuilt
+    }
+
+    private func finalizeDragUndo() {
+        guard selectionDragDidMutate, !dragInitialStrokesByID.isEmpty else { return }
+        var before: [StudyStroke] = []
+        var after: [StudyStroke] = []
+        for stroke in _document.strokes {
+            guard let initial = dragInitialStrokesByID[stroke.id] else { continue }
+            if initial.transform != stroke.transform {
+                before.append(initial)
+                after.append(stroke)
+            }
+        }
+        if !before.isEmpty {
+            pushUndo(.transformStrokes(before: before, after: after))
+        }
+    }
 
     private func updateLassoLoopLayer() {
         guard lassoPathPoints.count >= 2 else { return }
@@ -1177,12 +1645,16 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             isScalingSelection = true
             scaleAnchorOrigin = CGPoint(x: selectionBounds.minX, y: selectionBounds.minY)
             scaleStartBounds = selectionBounds
-            scaleStartDocument = _document
-            scaleStartIndices = Array(selectedIndices).sorted()
-            scaleUndoSnapshot = _document
+            scaleInitialStrokesByID.removeAll()
+            scaleTargetOrder.removeAll()
+            for idx in Array(selectedIndices).sorted() where idx >= 0 && idx < _document.strokes.count {
+                let s = _document.strokes[idx]
+                scaleInitialStrokesByID[s.id] = s
+                scaleTargetOrder.append(s.id)
+            }
 
         case .changed:
-            guard isScalingSelection, let baseDoc = scaleStartDocument else { return }
+            guard isScalingSelection, !scaleInitialStrokesByID.isEmpty else { return }
             let startW = max(16.0, scaleStartBounds.width)
             let startH = max(16.0, scaleStartBounds.height)
             let curW = max(16.0, loc.x - scaleAnchorOrigin.x)
@@ -1196,27 +1668,55 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 .scaledBy(x: s, y: s)
                 .translatedBy(x: -tx, y: -ty)
 
-            let prevBounds = _document.combinedBounds
-            var updatedDoc = baseDoc
-            let dirtyUpdate = updatedDoc.updateStrokes(at: scaleStartIndices, transform: transform)
-            _document = updatedDoc
+            // Mutate only the targeted UUIDs on top of the live `_document`, preserving any
+            // concurrent remote strokes merged during the drag.
+            let ts = nextMutationTimestamp()
+            var dirty: CGRect = .null
+            var updatedIndices: Set<Int> = []
+            for idx in _document.strokes.indices {
+                let id = _document.strokes[idx].id
+                guard let initial = scaleInitialStrokesByID[id] else { continue }
+                dirty = unionBounds(dirty, _document.strokes[idx].boundingBox)
+                var scaled = initial
+                scaled.transform = initial.transform.concatenating(transform)
+                let tombTS = _document.deletedStrokeIDs[id] ?? 0
+                scaled.updatedAt = max(ts, _document.strokes[idx].updatedAt + 0.001, tombTS + 0.001)
+                lastMutationTimestamp = max(lastMutationTimestamp, scaled.updatedAt)
+                scaled.recomputeBounds()
+                _document.strokes[idx] = scaled
+                dirty = unionBounds(dirty, scaled.boundingBox)
+                updatedIndices.insert(idx)
+            }
+            _document.rebuildIndex()
+            selectedIndices = updatedIndices
             recomputeSelectionBounds()
             updateSelectionOverlayGeometry()
 
-            let dirty = unionBounds(dirtyUpdate ?? .null, unionBounds(prevBounds, _document.combinedBounds))
-            onDocumentChanged?(_document, dirty.isNull ? nil : dirty)
-            if !usesExternalCommittedLayer {
-                setNeedsDisplay()
-            }
+            let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
+            syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+            onDocumentChanged?(_document, paddedDirty)
 
         case .ended, .cancelled:
-            if isScalingSelection, let snap = scaleUndoSnapshot, snap != _document {
-                pushUndo(snap)
+            if isScalingSelection && !scaleInitialStrokesByID.isEmpty {
+                var before: [StudyStroke] = []
+                var after: [StudyStroke] = []
+                for id in scaleTargetOrder {
+                    guard let initial = scaleInitialStrokesByID[id],
+                          let current = _document.strokes.first(where: { $0.id == id }) else {
+                        continue
+                    }
+                    if initial.transform != current.transform {
+                        before.append(initial)
+                        after.append(current)
+                    }
+                }
+                if !before.isEmpty {
+                    pushUndo(.transformStrokes(before: before, after: after))
+                }
             }
             isScalingSelection = false
-            scaleStartDocument = nil
-            scaleUndoSnapshot = nil
-            scaleStartIndices.removeAll()
+            scaleInitialStrokesByID.removeAll()
+            scaleTargetOrder.removeAll()
 
         default:
             break
@@ -1228,14 +1728,26 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
               sender.tag >= 0,
               sender.tag < Self.quickRecolorPalette.count else { return }
         let newColor = Self.quickRecolorPalette[sender.tag]
-        let indices = Array(selectedIndices).sorted()
-        let before = _document
+        let indices = Array(selectedIndices).sorted().filter { $0 >= 0 && $0 < _document.strokes.count }
+        guard !indices.isEmpty else { return }
+        let before = indices.map { _document.strokes[$0] }
         if let dirty = _document.recolorStrokes(at: indices, color: newColor) {
-            pushUndo(before)
-            onDocumentChanged?(_document, dirty.insetBy(dx: -12, dy: -12))
-            if !usesExternalCommittedLayer {
-                setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
+            let baseTS = nextMutationTimestamp()
+            for (offset, idx) in indices.enumerated() {
+                let id = _document.strokes[idx].id
+                let prevTS = before[offset].updatedAt
+                let tombTS = _document.deletedStrokeIDs[id] ?? 0
+                let freshTS = max(baseTS, prevTS + 0.001, tombTS + 0.001)
+                if _document.strokes[idx].updatedAt < freshTS {
+                    _document.strokes[idx].updatedAt = freshTS
+                }
+                lastMutationTimestamp = max(lastMutationTimestamp, _document.strokes[idx].updatedAt)
             }
+            let after = indices.map { _document.strokes[$0] }
+            pushUndo(.recolorStrokes(before: before, after: after))
+            let padded = dirty.insetBy(dx: -12, dy: -12)
+            syncFallbackCommittedLayer(invalidateRect: padded)
+            onDocumentChanged?(_document, padded)
         }
     }
 
@@ -1243,36 +1755,41 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         guard !selectedIndices.isEmpty else { return }
         let indices = Array(selectedIndices).sorted()
         let offset = CGAffineTransform(translationX: 18, y: 18)
-        let now = Date().timeIntervalSince1970
 
-        pushUndo(_document)
         var newIndices: Set<Int> = []
+        var clones: [StudyStroke] = []
         var dirty: CGRect = .null
 
         for idx in indices where idx >= 0 && idx < _document.strokes.count {
             let src = _document.strokes[idx]
+            let cloneID = UUID()
+            let tombTS = _document.deletedStrokeIDs[cloneID] ?? 0
+            let cloneTS = max(nextMutationTimestamp(), src.updatedAt + 0.001, tombTS + 0.001)
+            lastMutationTimestamp = max(lastMutationTimestamp, cloneTS)
             let clone = StudyStroke(
-                id: UUID(),
+                id: cloneID,
                 brush: src.brush,
                 color: src.color,
                 baseWidth: src.baseWidth,
                 points: src.points,
                 transform: src.transform.concatenating(offset),
-                updatedAt: now
+                updatedAt: cloneTS
             )
             let newIdx = _document.strokes.count
             _document.append(clone)
+            clones.append(clone)
             newIndices.insert(newIdx)
             dirty = unionBounds(dirty, clone.boundingBox)
         }
 
+        guard !clones.isEmpty else { return }
+        pushUndo(.addStrokes(clones))
         selectedIndices = newIndices
         recomputeSelectionBounds()
         updateSelectionOverlayGeometry()
-        onDocumentChanged?(_document, dirty.isNull ? nil : dirty.insetBy(dx: -12, dy: -12))
-        if !usesExternalCommittedLayer {
-            setNeedsDisplay()
-        }
+        let padded = dirty.isNull ? nil : dirty.insetBy(dx: -12, dy: -12)
+        syncFallbackCommittedLayer(invalidateRect: padded)
+        onDocumentChanged?(_document, padded)
     }
 
     @objc private func didTapExtractSelection() {
@@ -1293,15 +1810,26 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func didTapDeleteSelection() {
         guard !selectedIndices.isEmpty else { return }
-        let before = _document
         let indices = selectedIndices
+        let removed = Array(indices).sorted().compactMap { idx -> StudyStroke? in
+            guard idx >= 0 && idx < _document.strokes.count else { return nil }
+            return _document.strokes[idx]
+        }
         clearSelection()
         if let dirty = _document.removeStrokes(at: indices) {
-            pushUndo(before)
-            onDocumentChanged?(_document, dirty.insetBy(dx: -12, dy: -12))
-            if !usesExternalCommittedLayer {
-                setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
+            let baseTS = nextMutationTimestamp()
+            for stroke in removed {
+                let existingTomb = _document.deletedStrokeIDs[stroke.id] ?? 0
+                let tombTS = max(baseTS, stroke.updatedAt + 0.001, existingTomb)
+                _document.deletedStrokeIDs[stroke.id] = tombTS
+                lastMutationTimestamp = max(lastMutationTimestamp, tombTS)
             }
+            if !removed.isEmpty {
+                pushUndo(.removeStrokes(removed))
+            }
+            let padded = dirty.insetBy(dx: -12, dy: -12)
+            syncFallbackCommittedLayer(invalidateRect: padded)
+            onDocumentChanged?(_document, padded)
         }
     }
 
@@ -1320,8 +1848,8 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Undo/Redo Helpers
 
-    private func pushUndo(_ snapshot: StudyInkDocument) {
-        undoStack.append(snapshot)
+    private func pushUndo(_ command: InkUndoCommand) {
+        undoStack.append(command)
         if undoStack.count > Self.maxUndoDepth {
             undoStack.removeFirst(undoStack.count - Self.maxUndoDepth)
         }

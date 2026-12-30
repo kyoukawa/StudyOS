@@ -3,6 +3,33 @@ import PDFKit
 import SwiftUI
 import UIKit
 
+struct WorkbenchSceneSnapshot: Codable, Equatable, Sendable {
+    var primaryTabKeys: [String]
+    var primarySelectedKey: String?
+    var primaryPageByKey: [String: Int]
+    var secondaryTabKeys: [String]
+    var secondarySelectedKey: String?
+    var secondaryPageByKey: [String: Int]
+    var focusedPaneRaw: String
+    var isSplitActive: Bool
+    var isSplitSwapped: Bool
+    var splitRatio: Double
+    var auxiliaryModeRaw: String
+
+    static func decode(from json: String) -> WorkbenchSceneSnapshot? {
+        guard !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(WorkbenchSceneSnapshot.self, from: data)
+    }
+
+    func encodeToJSON() -> String {
+        guard let data = try? JSONEncoder().encode(self),
+              let str = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return str
+    }
+}
+
 enum WorkspacePaneID: String, CaseIterable, Identifiable, Hashable {
     case primary
     case secondary
@@ -496,6 +523,115 @@ final class MultiDocWorkbenchController: ObservableObject {
             pageTextSnippet: active.currentSnippet
         )
     }
+
+    func makeSceneSnapshot(splitRatio: Double) -> WorkbenchSceneSnapshot {
+        WorkbenchSceneSnapshot(
+            primaryTabKeys: primaryPane.tabs.map(\.logicalKey),
+            primarySelectedKey: primaryPane.selectedDocument?.logicalKey,
+            primaryPageByKey: primaryPane.pageIndexByKey,
+            secondaryTabKeys: secondaryPane.tabs.map(\.logicalKey),
+            secondarySelectedKey: secondaryPane.selectedDocument?.logicalKey,
+            secondaryPageByKey: secondaryPane.pageIndexByKey,
+            focusedPaneRaw: focusedPaneID.rawValue,
+            isSplitActive: isSplitActive,
+            isSplitSwapped: isSplitSwapped,
+            splitRatio: SplitRatioAllocator.clamp(splitRatio),
+            auxiliaryModeRaw: auxiliaryMode.rawValue
+        )
+    }
+
+    @discardableResult
+    func restore(
+        from snapshot: WorkbenchSceneSnapshot,
+        availableDocumentsByKey: [String: DocumentNode],
+        workspaceStore: WorkspaceStore
+    ) -> Bool {
+        func uniqueNodes(for keys: [String]) -> [DocumentNode] {
+            var seen = Set<String>()
+            var result: [DocumentNode] = []
+            for key in keys where seen.insert(key).inserted {
+                if let node = availableDocumentsByKey[key] {
+                    result.append(node)
+                }
+            }
+            return result
+        }
+
+        let primaryDocs = uniqueNodes(for: snapshot.primaryTabKeys)
+        let secondaryDocs = uniqueNodes(for: snapshot.secondaryTabKeys)
+        let restoredAux = WorkspaceInspectorMode(rawValue: snapshot.auxiliaryModeRaw) ?? .none
+
+        guard !primaryDocs.isEmpty || !secondaryDocs.isEmpty else {
+            return false
+        }
+
+        primaryPane.tabs = primaryDocs
+        if let selKey = snapshot.primarySelectedKey,
+           let selNode = primaryDocs.first(where: { $0.logicalKey == selKey }) {
+            let page = max(0, snapshot.primaryPageByKey[selKey] ?? workspaceStore.savedPageIndex(for: selKey))
+            primaryPane.openDocument(selNode, atPage: page, fallbackSavedPage: page)
+        } else if let first = primaryDocs.first {
+            let page = max(0, snapshot.primaryPageByKey[first.logicalKey] ?? workspaceStore.savedPageIndex(for: first.logicalKey))
+            primaryPane.openDocument(first, atPage: page, fallbackSavedPage: page)
+        } else {
+            primaryPane.selectedDocument = nil
+            primaryPane.requestedPageIndex = 0
+        }
+        for (key, page) in snapshot.primaryPageByKey where availableDocumentsByKey[key] != nil {
+            primaryPane.recordScrollPageChange(
+                pageIndex: max(0, page),
+                totalPages: primaryPane.totalPages(for: key),
+                pageText: "",
+                for: key
+            )
+        }
+
+        secondaryPane.tabs = secondaryDocs
+        if let selKey = snapshot.secondarySelectedKey,
+           let selNode = secondaryDocs.first(where: { $0.logicalKey == selKey }) {
+            let page = max(0, snapshot.secondaryPageByKey[selKey] ?? workspaceStore.savedPageIndex(for: selKey))
+            secondaryPane.openDocument(selNode, atPage: page, fallbackSavedPage: page)
+        } else if let first = secondaryDocs.first {
+            let page = max(0, snapshot.secondaryPageByKey[first.logicalKey] ?? workspaceStore.savedPageIndex(for: first.logicalKey))
+            secondaryPane.openDocument(first, atPage: page, fallbackSavedPage: page)
+        } else {
+            secondaryPane.selectedDocument = nil
+            secondaryPane.requestedPageIndex = 0
+        }
+        for (key, page) in snapshot.secondaryPageByKey where availableDocumentsByKey[key] != nil {
+            secondaryPane.recordScrollPageChange(
+                pageIndex: max(0, page),
+                totalPages: secondaryPane.totalPages(for: key),
+                pageText: "",
+                for: key
+            )
+        }
+
+        // If primary ended up empty but secondary still has docs, promote secondary into primary.
+        if primaryPane.selectedDocument == nil, let secDoc = secondaryPane.selectedDocument {
+            for tab in secondaryPane.tabs {
+                let page = secondaryPane.pageIndex(for: tab.logicalKey)
+                primaryPane.openDocument(tab, atPage: page, fallbackSavedPage: page)
+            }
+            primaryPane.selectTab(secDoc)
+            secondaryPane.tabs.removeAll()
+            secondaryPane.selectedDocument = nil
+        }
+
+        auxiliaryMode = restoredAux
+        isSplitSwapped = snapshot.isSplitSwapped
+        if secondaryPane.tabs.isEmpty && restoredAux == .none {
+            isSplitActive = false
+            focusedPaneID = .primary
+        } else {
+            isSplitActive = snapshot.isSplitActive
+            let preferredFocus = WorkspacePaneID(rawValue: snapshot.focusedPaneRaw) ?? .primary
+            focusedPaneID = (preferredFocus == .secondary && isSplitActive && restoredAux == .none) ? .secondary : .primary
+        }
+
+        syncWorkspaceTabsAndSelection(to: workspaceStore)
+        return true
+    }
 }
 
 // MARK: - Ultra-Slim 34pt Multi-Document Tab Strip (Hidden in Single-Tab Unsplit Mode)
@@ -753,10 +889,15 @@ struct SplitRatioDividerView: View {
     let isSwapped: Bool
     let totalAvailableWidth: CGFloat
     let onResetToHalf: () -> Void
+    var livePreviewRatio: Binding<Double?>? = nil
 
     @SwiftUI.State private var dragStartRatio: Double?
     @SwiftUI.State private var lastSnappedDetent: Double?
     @SwiftUI.State private var isDragging: Bool = false
+
+    private var displayedRatio: Double {
+        livePreviewRatio?.wrappedValue ?? splitRatio
+    }
 
     var body: some View {
         let accent = StudyDesign.accent(colorScheme)
@@ -774,7 +915,7 @@ struct SplitRatioDividerView: View {
                 .frame(width: isDragging ? 5 : 4, height: isDragging ? 54 : 42)
 
             if isDragging {
-                Text(SplitRatioAllocator.percentageLabel(for: splitRatio, isSwapped: isSwapped))
+                Text(SplitRatioAllocator.percentageLabel(for: displayedRatio, isSwapped: isSwapped))
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 10)
@@ -808,9 +949,17 @@ struct SplitRatioDividerView: View {
                     } else {
                         lastSnappedDetent = nil
                     }
-                    splitRatio = snapped.ratio
+                    if let livePreviewRatio {
+                        livePreviewRatio.wrappedValue = snapped.ratio
+                    } else {
+                        splitRatio = snapped.ratio
+                    }
                 }
                 .onEnded { _ in
+                    if let livePreviewRatio, let finalRatio = livePreviewRatio.wrappedValue {
+                        splitRatio = SplitRatioAllocator.clamp(finalRatio)
+                        livePreviewRatio.wrappedValue = nil
+                    }
                     dragStartRatio = nil
                     lastSnappedDetent = nil
                     withAnimation(.easeOut(duration: 0.16)) {

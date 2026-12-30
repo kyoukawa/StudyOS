@@ -166,7 +166,13 @@ enum StudyInkRenderer {
     /// Two-pass "Highlight Behind Ink" renderer directly into `CGContext` using
     /// `StudySpatialHashGrid` culling. Safe to call from background `CATiledLayer` threads:
     /// performs zero UIKit calls and zero per-tile `UIImage` allocations.
-    static func draw(_ doc: StudyInkDocument, in ctx: CGContext, clipRect: CGRect, scale: CGFloat) {
+    static func draw(
+        _ doc: StudyInkDocument,
+        in ctx: CGContext,
+        clipRect: CGRect,
+        scale: CGFloat,
+        markerBlendMode: CGBlendMode = .normal
+    ) {
         guard !doc.strokes.isEmpty,
               !clipRect.isNull,
               !clipRect.isInfinite,
@@ -201,7 +207,14 @@ enum StudyInkRenderer {
         // Pass 1: Highlight Behind Ink — group markers by RGBA inside bounded transparency layers
         // so overlapping strokes of the same color maintain uniform translucency with zero seams.
         if !markerIndices.isEmpty {
-            drawMarkerPass(doc: doc, indices: markerIndices, in: ctx, clipRect: clipRect, scale: scale)
+            drawMarkerPass(
+                doc: doc,
+                indices: markerIndices,
+                in: ctx,
+                clipRect: clipRect,
+                scale: scale,
+                markerBlendMode: markerBlendMode
+            )
         }
 
         // Pass 2: Crisp non-marker ink strokes in deterministic creation order.
@@ -217,7 +230,8 @@ enum StudyInkRenderer {
         _ doc: StudyInkDocument,
         bounds: CGRect,
         scale: CGFloat,
-        opaqueWhite: Bool = false
+        opaqueWhite: Bool = false,
+        markerBlendMode: CGBlendMode = .normal
     ) -> UIImage? {
         guard !bounds.isNull,
               !bounds.isInfinite,
@@ -247,7 +261,13 @@ enum StudyInkRenderer {
                 ctx.fill(bounds)
                 ctx.restoreGState()
             }
-            draw(indexedDoc, in: ctx, clipRect: bounds, scale: safeScale)
+            draw(
+                indexedDoc,
+                in: ctx,
+                clipRect: bounds,
+                scale: safeScale,
+                markerBlendMode: markerBlendMode
+            )
         }
     }
 
@@ -258,7 +278,8 @@ enum StudyInkRenderer {
         indices: [Int],
         in ctx: CGContext,
         clipRect: CGRect,
-        scale: CGFloat
+        scale: CGFloat,
+        markerBlendMode: CGBlendMode
     ) {
         var groupOrder: [StudyColorRGBA] = []
         var groupedStrokes: [StudyColorRGBA: [Int]] = [:]
@@ -289,8 +310,14 @@ enum StudyInkRenderer {
 
             let alpha = min(0.55, max(0.08, CGFloat(color.a)))
             ctx.saveGState()
+            if markerBlendMode != .normal {
+                ctx.setBlendMode(markerBlendMode)
+            }
             ctx.setAlpha(alpha)
             ctx.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
+            if markerBlendMode != .normal {
+                ctx.setBlendMode(.normal)
+            }
             ctx.setAlpha(1.0)
             ctx.setFillColor(srgbCGColor(color, overrideAlpha: 1.0))
 
@@ -526,7 +553,7 @@ enum StudyInkRenderer {
         return path
     }
 
-    private static func buildCorePath(for stroke: StudyStroke, scale: CGFloat) -> CGPath {
+    static func buildCorePath(for stroke: StudyStroke, scale: CGFloat) -> CGPath {
         let samples = extractSamples(from: stroke, scale: scale)
         guard samples.count >= 2 else { return CGMutablePath() }
         let path = CGMutablePath()

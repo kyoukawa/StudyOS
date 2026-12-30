@@ -68,6 +68,7 @@ struct PDFOutlineNode: Identifiable, Hashable {
 enum PDFNavigationTab: String, CaseIterable, Identifiable {
     case outline = "目录"
     case thumbnails = "缩略图"
+    case search = "搜题"
     case viewOptions = "视图"
 
     var id: String { rawValue }
@@ -77,6 +78,7 @@ struct PDFUnifiedNavigationSheet: View {
     var initialTab: PDFNavigationTab = .outline
     let document: PDFDocument?
     let documentKey: String
+    var documentNode: DocumentNode? = nil
     let outlineNodes: [PDFOutlineNode]
     let texOutline: [TeXOutlineItem]
     let totalPages: Int
@@ -102,6 +104,7 @@ struct PDFUnifiedNavigationSheet: View {
         initialTab: PDFNavigationTab = .outline,
         document: PDFDocument?,
         documentKey: String,
+        documentNode: DocumentNode? = nil,
         outlineNodes: [PDFOutlineNode],
         texOutline: [TeXOutlineItem],
         totalPages: Int,
@@ -114,6 +117,7 @@ struct PDFUnifiedNavigationSheet: View {
         self.initialTab = initialTab
         self.document = document
         self.documentKey = documentKey
+        self.documentNode = documentNode
         self.outlineNodes = outlineNodes
         self.texOutline = texOutline
         self.totalPages = totalPages
@@ -142,6 +146,7 @@ struct PDFUnifiedNavigationSheet: View {
                         switch tab {
                         case .outline: return "list.bullet.indent"
                         case .thumbnails: return "square.grid.2x2"
+                        case .search: return "magnifyingglass"
                         case .viewOptions: return "slider.horizontal.3"
                         }
                     }
@@ -168,6 +173,18 @@ struct PDFUnifiedNavigationSheet: View {
                         )
                     case .thumbnails:
                         thumbnailsTabContent
+                    case .search:
+                        PDFSearchTabContent(
+                            document: document,
+                            documentKey: documentKey,
+                            documentNode: documentNode,
+                            currentPageIndex: currentPageIndex,
+                            onSelectHit: { hit in
+                                pdfController.highlightSearchHit(pageIndex: hit.pageIndex, wordBox: hit.wordBox)
+                                onSelectPage(hit.pageIndex)
+                                onDismiss()
+                            }
+                        )
                     case .viewOptions:
                         viewOptionsTabContent
                     }
@@ -369,6 +386,23 @@ struct PDFUnifiedNavigationSheet: View {
                         )
                     }
                     .buttonStyle(.plain)
+
+                    Rectangle()
+                        .fill(StudyDesign.hairline(colorScheme))
+                        .frame(height: StudyDesign.hairlineWidth)
+
+                    Toggle(isOn: $pdfController.isZoomLocked) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("锁定当前缩放比例")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("防手掌误缩，不影响滑动与书写")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(StudyDesign.accent(colorScheme))
+                    .frame(minHeight: StudyDesign.minTapTarget)
                 }
                 .padding(StudyDesign.spacingL)
                 .background(
@@ -532,6 +566,244 @@ struct PDFUnifiedNavigationSheet: View {
         let targetIndex = max(0, min(safeTotalPages - 1, parsed - 1))
         onSelectPage(targetIndex)
         onDismiss()
+    }
+}
+
+// MARK: - Offline Hybrid Search Tab (PDF Text + Vision OCR + Handwriting)
+
+private struct PDFSearchTabContent: View {
+    let document: PDFDocument?
+    let documentKey: String
+    let documentNode: DocumentNode?
+    let currentPageIndex: Int
+    let onSelectHit: (StudyOCRSearchHit) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var queryText: String = ""
+    @State private var hits: [StudyOCRSearchHit] = []
+    @State private var isIndexing: Bool = false
+    @State private var indexedCount: Int = 0
+    @State private var totalPageCount: Int = 0
+    @State private var indexTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
+
+    private var sourcePDFURL: URL? {
+        documentNode?.url ?? document?.documentURL
+    }
+
+    private var contentFingerprint: String {
+        documentNode?.contentFingerprint ?? ""
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: StudyDesign.spacingS) {
+                HStack(spacing: StudyDesign.spacingS) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    TextField("搜索题干、公式或手写批注", text: $queryText)
+                        .font(.subheadline)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit {
+                            runSearchImmediately(queryText)
+                        }
+
+                    if !queryText.isEmpty {
+                        Button {
+                            queryText = ""
+                            hits = []
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索词")
+                    }
+                }
+                .padding(.leading, StudyDesign.spacingM)
+                .padding(.trailing, queryText.isEmpty ? StudyDesign.spacingM : 0)
+                .frame(minHeight: StudyDesign.minTapTarget)
+                .background(
+                    StudyDesign.elevatedSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+
+                if isIndexing && totalPageCount > 0 {
+                    HStack(spacing: StudyDesign.spacingS) {
+                        ProgressView(value: Double(indexedCount), total: Double(max(1, totalPageCount)))
+                            .progressViewStyle(.linear)
+                            .tint(StudyDesign.accent(colorScheme))
+
+                        Text("索引 \(indexedCount)/\(totalPageCount)")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, StudyDesign.spacingXS)
+                    .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, StudyDesign.spacingL)
+            .padding(.vertical, StudyDesign.spacingM)
+
+            Rectangle()
+                .fill(StudyDesign.hairline(colorScheme))
+                .frame(height: StudyDesign.hairlineWidth)
+
+            Group {
+                if queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView(
+                        "输入关键词搜题",
+                        systemImage: "magnifyingglass",
+                        description: Text("离线检索 PDF 正文、扫描卷 OCR 与手写批注。")
+                    )
+                } else if hits.isEmpty {
+                    ContentUnavailableView(
+                        isIndexing ? "正在建立页面索引…" : "未找到匹配结果",
+                        systemImage: isIndexing ? "text.magnifyingglass" : "doc.text.magnifyingglass",
+                        description: Text(isIndexing ? "已优先扫描当前页附近，完成后将自动刷新。" : "尝试更短的关键词或换个表述。")
+                    )
+                } else {
+                    List(hits) { hit in
+                        Button {
+                            onSelectHit(hit)
+                        } label: {
+                            HStack(alignment: .top, spacing: StudyDesign.spacingS) {
+                                Text("P.\(hit.pageIndex + 1)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(StudyDesign.accent(colorScheme))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        StudyDesign.mutedFill(colorScheme),
+                                        in: Capsule(style: .continuous)
+                                    )
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(hit.snippet)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    if hit.source == .ink || hit.source == .ocr {
+                                        Text(hit.source == .ink ? "手写" : "OCR")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                                            )
+                                    }
+                                }
+
+                                Spacer(minLength: StudyDesign.spacingXS)
+                            }
+                            .padding(.vertical, StudyDesign.spacingXS)
+                            .frame(minHeight: StudyDesign.minTapTarget, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(StudyOSGlassListRowSurface())
+                    }
+                    .listStyle(.insetGrouped)
+                    .listRowSeparatorTint(StudyDesign.hairline(colorScheme))
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task(id: documentKey) {
+            startBackgroundIndexing()
+            runSearchImmediately(queryText)
+        }
+        .onChange(of: queryText) { _, newValue in
+            scheduleDebouncedSearch(newValue)
+        }
+        .onDisappear {
+            indexTask?.cancel()
+            searchTask?.cancel()
+        }
+    }
+
+    private func startBackgroundIndexing() {
+        indexTask?.cancel()
+        guard let pdfURL = sourcePDFURL, !documentKey.isEmpty else {
+            isIndexing = false
+            return
+        }
+        let docKey = documentKey
+        let fp = contentFingerprint
+        let title = documentNode?.name
+        let subject = documentNode?.subject.shortName
+        let priority = currentPageIndex
+
+        isIndexing = true
+        indexedCount = 0
+        totalPageCount = max(0, document?.pageCount ?? 0)
+
+        indexTask = Task { @MainActor in
+            await StudyOCRIndexService.shared.indexAllPages(
+                sourcePDFURL: pdfURL,
+                documentKey: docKey,
+                contentFingerprint: fp,
+                priorityPageIndex: priority,
+                documentTitle: title,
+                subject: subject,
+                onProgress: { done, total in
+                    Task { @MainActor in
+                        indexedCount = done
+                        totalPageCount = total
+                    }
+                }
+            )
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                isIndexing = false
+            }
+            if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                runSearchImmediately(queryText)
+            }
+        }
+    }
+
+    private func scheduleDebouncedSearch(_ rawQuery: String) {
+        searchTask?.cancel()
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hits = []
+            return
+        }
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            runSearchImmediately(trimmed)
+        }
+    }
+
+    private func runSearchImmediately(_ rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !documentKey.isEmpty else {
+            hits = []
+            return
+        }
+        hits = StudyOCRIndexService.shared.search(
+            query: trimmed,
+            documentKey: documentKey,
+            contentFingerprint: contentFingerprint
+        )
     }
 }
 

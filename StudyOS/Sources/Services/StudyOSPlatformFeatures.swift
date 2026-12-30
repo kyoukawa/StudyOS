@@ -214,7 +214,17 @@ enum StudySpotlightIndexer {
             let pageIdx = savedPagesByKey[doc.logicalKey] ?? 0
             let attrs = CSSearchableItemAttributeSet(contentType: doc.kind == .pdf ? .pdf : .plainText)
             attrs.title = doc.name
-            attrs.contentDescription = "\(doc.subject.shortName) · \(doc.relativePath)（上次读到第 \(pageIdx + 1) 页）"
+            var description = "\(doc.subject.shortName) · \(doc.relativePath)（上次读到第 \(pageIdx + 1) 页）"
+            if let ocrText = StudyOCRIndexService.shared.cachedPageText(documentKey: doc.logicalKey, pageIndex: pageIdx) {
+                let condensed = ocrText
+                    .components(separatedBy: .whitespacesAndNewlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                if !condensed.isEmpty {
+                    description += " · \(String(condensed.prefix(120)))"
+                }
+            }
+            attrs.contentDescription = description
             attrs.keywords = [doc.subject.shortName, doc.subject.rawValue, "StudyOS", "讲义"]
             let item = CSSearchableItem(
                 uniqueIdentifier: spotlightIdentifier(logicalKey: doc.logicalKey, pageIndex: pageIdx),
@@ -238,6 +248,38 @@ enum StudySpotlightIndexer {
         }
 
         CSSearchableIndex.default().indexSearchableItems(searchableItems, completionHandler: nil)
+    }
+
+    static func indexRecognizedPage(
+        documentKey: String,
+        documentTitle: String,
+        subject: String,
+        pageIndex: Int,
+        recognizedText: String
+    ) {
+        guard CSSearchableIndex.isIndexingAvailable() else { return }
+        let condensed = recognizedText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !condensed.isEmpty else { return }
+
+        let attrs = CSSearchableItemAttributeSet(contentType: .text)
+        attrs.title = "\(documentTitle) · 第 \(pageIndex + 1) 页"
+        attrs.contentDescription = String(condensed.prefix(300))
+        var keywords = ["StudyOS", "搜题"]
+        let trimmedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSubject.isEmpty {
+            keywords.append(trimmedSubject)
+        }
+        attrs.keywords = keywords
+
+        let item = CSSearchableItem(
+            uniqueIdentifier: spotlightIdentifier(logicalKey: documentKey, pageIndex: pageIndex),
+            domainIdentifier: libraryDomain,
+            attributeSet: attrs
+        )
+        CSSearchableIndex.default().indexSearchableItems([item], completionHandler: nil)
     }
 }
 

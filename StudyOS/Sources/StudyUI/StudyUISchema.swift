@@ -61,6 +61,62 @@ struct StudyUIStyle: Codable, Sendable, Equatable {
     var hidden: Bool?
 }
 
+/// Arbitrary recursive JSON value used to preserve unknown schema fields across decode/encode round-trips.
+enum StudyJSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([StudyJSONValue])
+    case object([String: StudyJSONValue])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([StudyJSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: StudyJSONValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case .bool(let b): try container.encode(b)
+        case .number(let n): try container.encode(n)
+        case .string(let s): try container.encode(s)
+        case .array(let arr): try container.encode(arr)
+        case .object(let obj): try container.encode(obj)
+        }
+    }
+}
+
+private struct DynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+}
+
 /// Type-safe JSON primitive for page-level `state`, `when` conditions, and `setState` actions.
 enum StudyUIValue: Codable, Sendable, Equatable {
     case string(String)
@@ -178,8 +234,9 @@ struct StudyUIAction: Codable, Sendable, Equatable {
     var url: String?
     var text: String?
     var prompt: String?
+    var unknownFields: [String: StudyJSONValue]? = nil
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case type, key, value, anchorID, pageIndex, page, url, text, prompt
     }
 
@@ -192,7 +249,8 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         page: Int? = nil,
         url: String? = nil,
         text: String? = nil,
-        prompt: String? = nil
+        prompt: String? = nil,
+        unknownFields: [String: StudyJSONValue]? = nil
     ) {
         self.type = type
         self.key = key
@@ -203,6 +261,7 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         self.url = url
         self.text = text
         self.prompt = prompt
+        self.unknownFields = unknownFields
     }
 
     init(from decoder: Decoder) throws {
@@ -217,6 +276,16 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         self.url = try? c.decode(String.self, forKey: .url)
         self.text = try? c.decode(String.self, forKey: .text)
         self.prompt = try? c.decode(String.self, forKey: .prompt)
+
+        let knownKeys = Set(CodingKeys.allCases.map(\.stringValue))
+        let dynamic = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var extras: [String: StudyJSONValue] = [:]
+        for key in dynamic.allKeys where !knownKeys.contains(key.stringValue) {
+            if let value = try? dynamic.decode(StudyJSONValue.self, forKey: key) {
+                extras[key.stringValue] = value
+            }
+        }
+        self.unknownFields = extras.isEmpty ? nil : extras
     }
 
     func encode(to encoder: Encoder) throws {
@@ -230,6 +299,14 @@ struct StudyUIAction: Codable, Sendable, Equatable {
         try c.encodeIfPresent(url, forKey: .url)
         try c.encodeIfPresent(text, forKey: .text)
         try c.encodeIfPresent(prompt, forKey: .prompt)
+        if let unknownFields, !unknownFields.isEmpty {
+            var dynamic = encoder.container(keyedBy: DynamicCodingKey.self)
+            for (k, v) in unknownFields {
+                if let key = DynamicCodingKey(stringValue: k) {
+                    try dynamic.encode(v, forKey: key)
+                }
+            }
+        }
     }
 }
 
@@ -339,8 +416,9 @@ struct StudyUINode: Codable, Identifiable, Sendable {
     var maxValue: Double?
     var stepSize: Double?
     var unit: String?
+    var unknownFields: [String: StudyJSONValue]? = nil
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case id, type, schemaVersion
         case targetDocument, targetDocumentKey, targetPage, revision
         case pages, pageRange, updatedAt
@@ -388,7 +466,8 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         state: [String: StudyUIValue]? = nil,
         bind: String? = nil,
         when: StudyUICondition? = nil,
-        actions: [StudyUIAction]? = nil
+        actions: [StudyUIAction]? = nil,
+        unknownFields: [String: StudyJSONValue]? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -419,6 +498,7 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         self.bind = bind
         self.when = when
         self.actions = actions
+        self.unknownFields = unknownFields
     }
 
     init(from decoder: Decoder) throws {
@@ -483,6 +563,16 @@ struct StudyUINode: Codable, Identifiable, Sendable {
         } else {
             self.items = try? c.decode([StudyUIChecklistItem].self, forKey: .items)
         }
+
+        let knownKeys = Set(CodingKeys.allCases.map(\.stringValue))
+        let dynamic = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var extras: [String: StudyJSONValue] = [:]
+        for key in dynamic.allKeys where !knownKeys.contains(key.stringValue) {
+            if let value = try? dynamic.decode(StudyJSONValue.self, forKey: key) {
+                extras[key.stringValue] = value
+            }
+        }
+        self.unknownFields = extras.isEmpty ? nil : extras
     }
 
     func encode(to encoder: Encoder) throws {
@@ -542,6 +632,14 @@ struct StudyUINode: Codable, Identifiable, Sendable {
             try c.encodeIfPresent(actionItems, forKey: .items)
         } else {
             try c.encodeIfPresent(items, forKey: .items)
+        }
+        if let unknownFields, !unknownFields.isEmpty {
+            var dynamic = encoder.container(keyedBy: DynamicCodingKey.self)
+            for (k, v) in unknownFields {
+                if let key = DynamicCodingKey(stringValue: k) {
+                    try dynamic.encode(v, forKey: key)
+                }
+            }
         }
     }
 }

@@ -135,6 +135,8 @@ final class DrawingStore {
 
     private var dirtyMetaFlags: DirtyMetaFlags = []
     private var pendingMetaPersistItem: DispatchWorkItem?
+    private var trashSequence: UInt64 = 0
+    private var memoryWarningObserver: NSObjectProtocol?
     private let saveQueue = DispatchQueue(label: "com.studyos.app.ink-save", qos: .userInitiated)
     private let exportQueue = DispatchQueue(label: "com.studyos.app.notes-export", qos: .utility)
     private var pendingExports: [String: DispatchWorkItem] = [:]
@@ -146,8 +148,6 @@ final class DrawingStore {
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         return enc
     }()
-
-    private nonisolated static let whiteSRGB = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
 
     private nonisolated static let sectionMarkerRegexes: [NSRegularExpression] = [
         #"第\s*\d+\s*[题章节讲课页例]"#,
@@ -161,7 +161,24 @@ final class DrawingStore {
         fallbackRootDirectory = appSupport.appendingPathComponent(".studyos-ink", isDirectory: true)
         rootDirectory = fallbackRootDirectory
         try? fileManager.createDirectory(at: fallbackRootDirectory, withIntermediateDirectories: true)
+        StudyOCRIndexService.shared.updateRootDirectory(rootDirectory)
         loadMetadata()
+
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        inkMemoryCache.removeAllObjects()
+        cachedPDFHashes.removeAll()
+        StudyOCRIndexService.shared.resetMemoryCache()
     }
 
     // MARK: - Storage Root Configuration
@@ -169,6 +186,18 @@ final class DrawingStore {
     /// Configures `.studyos-ink/` directly inside the mounted Google Drive folder when writable,
     /// falling back transparently to Application Support when unmounted or read-only.
     func configureMountedFolder(_ folderURL: URL?) {
+        if let folderURL {
+            let candidate = folderURL.appendingPathComponent(".studyos-ink", isDirectory: true)
+            if isUsingDriveSidecar,
+               candidate.standardizedFileURL.path == rootDirectory.standardizedFileURL.path,
+               fileManager.fileExists(atPath: candidate.path) {
+                return
+            }
+        } else if !isUsingDriveSidecar,
+                  rootDirectory.standardizedFileURL.path == fallbackRootDirectory.standardizedFileURL.path {
+            return
+        }
+
         flushMetadataImmediately()
         inkMemoryCache.removeAllObjects()
         migratedNotebookKeys.removeAll()
@@ -177,6 +206,7 @@ final class DrawingStore {
         guard let folderURL else {
             rootDirectory = fallbackRootDirectory
             isUsingDriveSidecar = false
+            StudyOCRIndexService.shared.updateRootDirectory(rootDirectory)
             loadMetadata()
             return
         }
@@ -209,6 +239,7 @@ final class DrawingStore {
             rootDirectory = fallbackRootDirectory
             isUsingDriveSidecar = false
         }
+        StudyOCRIndexService.shared.updateRootDirectory(rootDirectory)
         loadMetadata()
     }
 
@@ -387,6 +418,12 @@ final class DrawingStore {
         }
         schedulePersistMetadata(flags)
         scheduleGeminiExport(documentKey: documentKey, pageIndex: pageIndex, pdfURL: pdfURL)
+        StudyOCRIndexService.shared.scheduleHandwritingIndex(
+            documentKey: documentKey,
+            pageIndex: pageIndex,
+            inkDocument: docSnapshot,
+            contentFingerprint: contentFingerprint
+        )
         if let editorID {
             postPageInkDidChange(
                 documentKey: documentKey,
@@ -420,7 +457,122 @@ final class DrawingStore {
         )
     }
 
+    // MARK: - Soft-Delete Trash (`.trash/`)
+
+    private func trashDirectory(for documentKey: String) -> URL {
+        let dir = documentDirectory(for: documentKey).appendingPathComponent(".trash", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func trashSnapshots(documentKey: String, pageIndex: Int) -> [URL] {
+        let safePage = max(0, pageIndex)
+        let dir = documentDirectory(for: documentKey).appendingPathComponent(".trash", isDirectory: true)
+        guard fileManager.fileExists(atPath: dir.path),
+              let contents = try? fileManager.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.fileSizeKey],
+                  options: []
+              ) else {
+            return []
+        }
+
+        let prefix = "page_\(safePage)_"
+        let suffix = ".pkdrawing"
+        let matches = contents.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix(prefix) && name.hasSuffix(suffix)
+        }
+
+        return matches.sorted { lhs, rhs in
+            lhs.lastPathComponent > rhs.lastPathComponent
+        }
+    }
+
+    private func archiveClearedPageToTrash(documentKey: String, pageIndex: Int, document: StudyInkDocument) {
+        guard !document.strokes.isEmpty else { return }
+        let safePage = max(0, pageIndex)
+        let dir = trashDirectory(for: documentKey)
+        let millis = Int64(max(0, Date().timeIntervalSince1970 * 1000.0))
+        trashSequence &+= 1
+        let fileName = String(format: "page_%lld_%013lld_%06llu.pkdrawing", Int64(safePage), millis, trashSequence)
+        let snapshotURL = dir.appendingPathComponent(fileName)
+        let data = StudyInkCodec.encode(document)
+        Self.coordinatedAtomicWrite(data: data, to: snapshotURL)
+
+        let existing = trashSnapshots(documentKey: documentKey, pageIndex: safePage)
+        if existing.count > 10 {
+            for obsolete in existing.dropFirst(10) {
+                try? fileManager.removeItem(at: obsolete)
+            }
+        }
+    }
+
+    func canRestoreClearedPage(documentKey: String, pageIndex: Int) -> Bool {
+        !trashSnapshots(documentKey: documentKey, pageIndex: pageIndex).isEmpty
+    }
+
+    @discardableResult
+    func restoreLastClearedPage(
+        documentKey: String,
+        pageIndex: Int,
+        editorID: UUID? = nil
+    ) -> StudyInkDocument? {
+        guard let latestURL = trashSnapshots(documentKey: documentKey, pageIndex: pageIndex).first,
+              let data = Self.coordinatedRead(url: latestURL),
+              var restored = StudyInkCodec.decodeStrict(data),
+              !restored.strokes.isEmpty else {
+            return nil
+        }
+
+        let now = Date().timeIntervalSince1970
+        let restoredIDs = Set(restored.strokes.map(\.id))
+        for idx in restored.strokes.indices {
+            restored.strokes[idx].updatedAt = max(now, restored.strokes[idx].updatedAt + 0.001)
+            restored.deletedStrokeIDs.removeValue(forKey: restored.strokes[idx].id)
+        }
+        restored.rebuildIndex()
+
+        // Clear any stale tombstones on the currently loaded page doc so merge always restores these strokes.
+        let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
+        var current = loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+        var clearedCurrentTombstones = false
+        for id in restoredIDs where current.deletedStrokeIDs.removeValue(forKey: id) != nil {
+            clearedCurrentTombstones = true
+        }
+        if clearedCurrentTombstones {
+            inkMemoryCache.setObject(StudyInkDocumentCacheBox(current), forKey: memKey)
+        }
+
+        saveInkDocument(
+            restored,
+            documentKey: documentKey,
+            pageIndex: pageIndex,
+            editorID: editorID,
+            mergeWithExisting: true
+        )
+        try? fileManager.removeItem(at: latestURL)
+
+        let merged = loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+        if editorID == nil {
+            postPageInkDidChange(
+                documentKey: documentKey,
+                pageIndex: pageIndex,
+                editorID: nil,
+                mergedDocument: merged,
+                isExplicitClear: false
+            )
+        }
+        return merged
+    }
+
     func clearPage(documentKey: String, pageIndex: Int, editorID: UUID? = nil) {
+        let existing = loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+        if !existing.strokes.isEmpty {
+            archiveClearedPageToTrash(documentKey: documentKey, pageIndex: pageIndex, document: existing)
+        }
         let memKey = cacheKey(kind: "pdf", documentKey: documentKey, suffix: "\(pageIndex)")
         inkMemoryCache.removeObject(forKey: memKey)
         saveInkDocument(StudyInkDocument(), documentKey: documentKey, pageIndex: pageIndex)
@@ -480,62 +632,53 @@ final class DrawingStore {
         }.value
     }
 
-    private nonisolated static func flattenAnnotatedPDFWorker(docDir: URL, sourcePDFURL: URL) -> URL? {
-        guard let pdfData = LibraryWatcher.coordinatedReadData(from: sourcePDFURL),
-              let doc = PDFDocument(data: pdfData),
-              doc.pageCount > 0 else {
-            return nil
-        }
+    func exportSingleAnnotatedPageVectorPDF(
+        documentKey: String,
+        sourcePDFURL: URL,
+        pageIndex: Int,
+        liveInk: StudyInkDocument? = nil,
+        suggestedTitle: String? = nil
+    ) -> URL? {
+        let inkDoc = liveInk ?? loadInkDocument(documentKey: documentKey, pageIndex: pageIndex)
+        return StudyVectorPDFExporter.exportSinglePagePDF(
+            sourcePDFURL: sourcePDFURL,
+            pageIndex: pageIndex,
+            inkDocument: inkDoc,
+            suggestedTitle: suggestedTitle
+        )
+    }
 
-        var inkByPage: [Int: StudyInkDocument] = [:]
-        for idx in 0..<doc.pageCount {
+    private nonisolated static func flattenAnnotatedPDFWorker(docDir: URL, sourcePDFURL: URL) -> URL? {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: docDir.path)) ?? []
+        let hasDrawingFiles = names.contains { name in
+            guard name.hasPrefix("page_") && name.hasSuffix(".pkdrawing") else { return false }
+            let url = docDir.appendingPathComponent(name)
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            return ((attrs?[.size] as? NSNumber)?.int64Value ?? 0) > 0
+        }
+        guard hasDrawingFiles else { return nil }
+
+        var foundAnyInk = false
+        let exportedURL = StudyVectorPDFExporter.exportAnnotatedPDF(sourcePDFURL: sourcePDFURL) { idx in
             let url = docDir.appendingPathComponent("page_\(idx).pkdrawing")
-            guard FileManager.default.fileExists(atPath: url.path),
+            guard fm.fileExists(atPath: url.path),
                   let data = coordinatedRead(url: url),
                   let inkDoc = StudyInkCodec.decodeStrict(data),
                   !inkDoc.strokes.isEmpty else {
-                continue
+                return nil
             }
-            inkByPage[idx] = inkDoc
+            foundAnyInk = true
+            return inkDoc
         }
-        guard !inkByPage.isEmpty else { return nil }
 
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("studyos-annotated-\(UUID().uuidString).pdf")
-        let firstBounds = doc.page(at: 0)?.bounds(for: .cropBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
-        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: firstBounds.size))
-
-        do {
-            let outputData = renderer.pdfData { ctx in
-                for idx in 0..<doc.pageCount {
-                    guard let page = doc.page(at: idx) else { continue }
-                    let cropBounds = page.bounds(for: .cropBox)
-                    guard cropBounds.width > 0, cropBounds.height > 0 else { continue }
-                    let pageRect = CGRect(origin: .zero, size: cropBounds.size)
-                    ctx.beginPage(withBounds: pageRect, pageInfo: [:])
-                    let cg = ctx.cgContext
-                    cg.saveGState()
-                    cg.setFillColor(whiteSRGB)
-                    cg.fill(pageRect)
-                    cg.translateBy(x: 0, y: cropBounds.height)
-                    cg.scaleBy(x: 1, y: -1)
-                    cg.translateBy(x: -cropBounds.origin.x, y: -cropBounds.origin.y)
-                    page.draw(with: .cropBox, to: cg)
-                    cg.restoreGState()
-
-                    if let inkDoc = inkByPage[idx],
-                       !inkDoc.combinedBounds.isEmpty,
-                       let inkImage = StudyInkRenderer.renderImage(inkDoc, bounds: pageRect, scale: 2.0, opaqueWhite: false) {
-                        inkImage.draw(in: pageRect)
-                    }
-                }
+        if !foundAnyInk {
+            if let exportedURL {
+                try? fm.removeItem(at: exportedURL)
             }
-            try outputData.write(to: tempURL, options: [.atomic])
-            return tempURL
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
             return nil
         }
+        return exportedURL
     }
 
     // MARK: - Layered Ink Export & Base-MD5 Registry
@@ -1405,7 +1548,7 @@ final class DrawingStore {
             let img = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
                 let cg = ctx.cgContext
                 cg.saveGState()
-                cg.setFillColor(whiteSRGB)
+                cg.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
                 cg.fill(CGRect(origin: .zero, size: size))
                 cg.translateBy(x: 0, y: size.height)
                 cg.scaleBy(x: scale, y: -scale)
@@ -1798,6 +1941,7 @@ final class DrawingStore {
 
         try? fileManager.removeItem(at: rootDirectory)
         try? fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        StudyOCRIndexService.shared.resetMemoryCache()
         metadataCache.removeAll()
         docFingerprints.removeAll()
         scratchIndex.removeAll()

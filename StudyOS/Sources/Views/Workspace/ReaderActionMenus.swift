@@ -9,6 +9,7 @@ struct AILocatorMenuButton: View {
     let onCopyImage: () -> Void
     let onShowInteractiveCard: () -> Void
     let onShare: () -> Void
+    var onExportVectorPDF: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -22,6 +23,11 @@ struct AILocatorMenuButton: View {
             }
             Button(action: onShowInteractiveCard) {
                 Label("交互卡片", systemImage: "rectangle.on.rectangle.angled")
+            }
+            if let onExportVectorPDF {
+                Button(action: onExportVectorPDF) {
+                    Label("导出矢量批注 PDF", systemImage: "doc.richtext")
+                }
             }
             Divider()
             Button(action: onShare) {
@@ -65,6 +71,8 @@ struct MoreMenuButton: View {
     let onClearPage: () -> Void
     let onManualSync: () -> Void
     let onShowSettings: () -> Void
+    var canRestoreClearedPage: Bool = false
+    var onRestoreClearedPage: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -152,6 +160,12 @@ struct MoreMenuButton: View {
 
                 Button(role: .destructive, action: onClearPage) {
                     Label("清空本页批注", systemImage: "trash")
+                }
+
+                if canRestoreClearedPage, let onRestoreClearedPage {
+                    Button(action: onRestoreClearedPage) {
+                        Label("恢复刚清空的批注", systemImage: "arrow.uturn.backward.circle")
+                    }
                 }
             }
 

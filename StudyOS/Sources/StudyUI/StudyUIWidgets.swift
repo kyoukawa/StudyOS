@@ -1341,26 +1341,130 @@ struct StudyUIStepsNodeView: View {
     }
 }
 
+private final class StudyVectorMathPDFCanvasView: UIView {
+    private var pdfDocument: CGPDFDocument?
+    private var lastData: Data?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    func update(pdfData: Data) {
+        if lastData == pdfData { return }
+        lastData = pdfData
+        if let provider = CGDataProvider(data: pdfData as CFData) {
+            pdfDocument = CGPDFDocument(provider)
+        } else {
+            pdfDocument = nil
+        }
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let cg = UIGraphicsGetCurrentContext(),
+              let page = pdfDocument?.page(at: 1) else {
+            return
+        }
+        cg.clear(bounds)
+        let box = page.getBoxRect(.mediaBox)
+        guard box.width > 0, box.height > 0, bounds.width > 0, bounds.height > 0 else { return }
+
+        cg.saveGState()
+        cg.translateBy(x: 0, y: bounds.height)
+        cg.scaleBy(x: 1, y: -1)
+        let transform = page.getDrawingTransform(
+            .mediaBox,
+            rect: bounds,
+            rotate: 0,
+            preserveAspectRatio: true
+        )
+        cg.concatenate(transform)
+        cg.drawPDFPage(page)
+        cg.restoreGState()
+    }
+}
+
+private struct StudyVectorMathPDFView: UIViewRepresentable {
+    let pdfData: Data
+
+    func makeUIView(context: Context) -> StudyVectorMathPDFCanvasView {
+        let view = StudyVectorMathPDFCanvasView(frame: .zero)
+        view.update(pdfData: pdfData)
+        return view
+    }
+
+    func updateUIView(_ uiView: StudyVectorMathPDFCanvasView, context: Context) {
+        uiView.update(pdfData: pdfData)
+    }
+}
+
 struct StudyUIFormulaNodeView: View {
     let node: StudyUINode
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let rawText = node.text ?? ""
         let radius = CGFloat(node.style?.cornerRadius ?? Double(StudyDesign.cardRadius))
+        let fontSize = 17 * studyUIFontScale(node.style)
+        let picture = StudyMathTypesetter.render(
+            latex: rawText,
+            fontSize: fontSize,
+            isDark: colorScheme == .dark
+        )
+
         VStack(alignment: .leading, spacing: 6) {
             if let title = node.title, !title.isEmpty {
-                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    if picture.usedFallback {
+                        Text("源码")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(StudyDesign.warning.opacity(0.85))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(StudyDesign.warning.opacity(0.10), in: Capsule())
+                    }
+                }
             }
-            Text(node.text ?? "")
-                .font(.system(size: 16 * studyUIFontScale(node.style), weight: .medium, design: .monospaced))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 12)
-                .background(
-                    StudyDesign.mutedFill(colorScheme),
-                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
-                )
+
+            Group {
+                if picture.usedFallback || picture.pdfData.isEmpty {
+                    Text(rawText)
+                        .font(.system(size: 16 * studyUIFontScale(node.style), weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                } else {
+                    StudyVectorMathPDFView(pdfData: picture.pdfData)
+                        .aspectRatio(
+                            max(0.1, picture.size.width / max(1.0, picture.size.height)),
+                            contentMode: .fit
+                        )
+                        .frame(
+                            maxWidth: min(max(picture.size.width, 24), 1200),
+                            maxHeight: max(picture.size.height, 28)
+                        )
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .background(
+                picture.usedFallback ? StudyDesign.warning.opacity(colorScheme == .dark ? 0.08 : 0.05) : StudyDesign.mutedFill(colorScheme),
+                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(rawText)
+
             if let caption = node.caption, !caption.isEmpty {
                 Text(caption).font(.caption).foregroundStyle(.secondary)
             }

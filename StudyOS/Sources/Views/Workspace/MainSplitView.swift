@@ -15,8 +15,13 @@ struct MainSplitView: View {
     @AppStorage("studyos.syncBackend") private var syncBackendRaw: String = StudySyncBackend.googleDrive.rawValue
     @AppStorage("studyos.backgroundAutoSync") private var backgroundAutoSync: Bool = true
     @AppStorage("studyos.inspectorSplitRatio") private var inspectorSplitRatio: Double = 0.40
+    @SceneStorage("studyos.scene.workbenchSnapshot") private var sceneSnapshotJSON: String = ""
 
     @StateObject private var workbench = MultiDocWorkbenchController()
+
+    @State private var sceneSplitRatio: Double = 0.40
+    @State private var liveSplitPreviewRatio: Double? = nil
+    @State private var didRestoreSceneSnapshot: Bool = false
 
     @State private var isSidebarPresented: Bool = false
     @State private var pencilOnly: Bool
@@ -71,7 +76,7 @@ struct MainSplitView: View {
                             pdfController: focusedPane.pdfController,
                             toolStore: toolStore,
                             isSidebarPresented: $isSidebarPresented,
-                            splitRatio: $inspectorSplitRatio,
+                            splitRatio: $sceneSplitRatio,
                             showPairedTeXSource: focusedPane.showPairedTeXSource,
                             pencilOnly: pencilOnly,
                             onSplitSameDocument: { preferredRatio in
@@ -94,11 +99,13 @@ struct MainSplitView: View {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                                     workbench.swapPanes()
                                 }
+                                persistSceneSnapshot()
                             },
                             onCloseSplit: {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                                     workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: workspaceStore)
                                 }
+                                persistSceneSnapshot()
                             },
                             onShowNavigator: {
                                 navigatorPaneID = focusedPane.paneID
@@ -133,7 +140,15 @@ struct MainSplitView: View {
                             },
                             onCopyImage: copyCurrentPageImage,
                             onShare: shareCurrentPage,
+                            onExportVectorPDF: exportFullVectorAnnotatedPDF,
                             onShowInteractiveCard: { showInteractiveCardSheet = true },
+                            canRestoreClearedPage: activeDocument.map {
+                                $0.kind == .pdf && DrawingStore.shared.canRestoreClearedPage(
+                                    documentKey: $0.logicalKey,
+                                    pageIndex: focusedPane.currentPageIndex
+                                )
+                            } ?? false,
+                            onRestoreClearedPage: restoreClearedPageIfAvailable,
                             onShowToast: showToast
                         )
                     }
@@ -211,6 +226,7 @@ struct MainSplitView: View {
                 initialTab: navigatorInitialTab,
                 document: navPane.pdfController.currentDocument,
                 documentKey: navPane.selectedDocument?.logicalKey ?? "",
+                documentNode: navPane.selectedDocument,
                 outlineNodes: navPane.pdfController.outlineNodes,
                 texOutline: pairedTeXOutline,
                 totalPages: max(navPane.currentTotalPages, workspaceStore.activeContext.totalPages),
@@ -307,11 +323,26 @@ struct MainSplitView: View {
             workbench.syncActiveContext(to: workspaceStore)
             loadPairedTeXIfNeeded()
             syncPlatformSnapshots()
+            persistSceneSnapshot()
+        }
+        .onChange(of: sceneSplitRatio) { _, newRatio in
+            inspectorSplitRatio = SplitRatioAllocator.clamp(newRatio)
+            persistSceneSnapshot()
+        }
+        .onChange(of: workbench.isSplitActive) { _, _ in
+            persistSceneSnapshot()
+        }
+        .onChange(of: workbench.isSplitSwapped) { _, _ in
+            persistSceneSnapshot()
+        }
+        .onChange(of: workbench.auxiliaryMode) { _, _ in
+            persistSceneSnapshot()
         }
         .onChange(of: workspaceStore.bookmarks) { _, _ in
             syncPlatformSnapshots(includeSpotlight: true)
         }
         .onChange(of: workspaceStore.rootNodes) { _, _ in
+            restoreSceneSnapshotIfNeeded()
             refreshOpenTabsFromLibrary()
             syncPlatformSnapshots(includeSpotlight: true)
         }
@@ -339,7 +370,7 @@ struct MainSplitView: View {
             let canSplitSideBySide = totalWidth >= 560
             let showSideBySideSplit = workbench.isSplitActive && canSplitSideBySide
             let showPhoneFullWidthAux = workbench.isSplitActive && !canSplitSideBySide && workbench.auxiliaryMode != .none
-            let clampedRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)
+            let clampedRatio = SplitRatioAllocator.clamp(sceneSplitRatio)
             let dividerWidth: CGFloat = 16
             let availableWidth = max(1, totalWidth - (showSideBySideSplit ? dividerWidth : 0))
             let primaryWidth = showSideBySideSplit ? availableWidth * clampedRatio : totalWidth
@@ -359,15 +390,16 @@ struct MainSplitView: View {
                             .transition(.move(edge: .leading).combined(with: .opacity))
 
                         SplitRatioDividerView(
-                            splitRatio: $inspectorSplitRatio,
+                            splitRatio: $sceneSplitRatio,
                             isSwapped: workbench.isSplitSwapped,
                             totalAvailableWidth: availableWidth,
                             onResetToHalf: {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    inspectorSplitRatio = 0.50
+                                    sceneSplitRatio = 0.50
                                 }
                                 showToast("已恢复 50:50 对称比例")
-                            }
+                            },
+                            livePreviewRatio: $liveSplitPreviewRatio
                         )
                         .frame(width: dividerWidth)
                         .frame(maxHeight: .infinity)
@@ -388,11 +420,13 @@ struct MainSplitView: View {
                             workbench.focusPane(.primary, workspaceStore: workspaceStore)
                             loadPairedTeXIfNeeded()
                             syncPlatformSnapshots()
+                            persistSceneSnapshot()
                         },
                         onCloseTab: { tab in
                             workbench.closeTab(tab, in: .primary, workspaceStore: workspaceStore)
                             loadPairedTeXIfNeeded()
                             syncPlatformSnapshots()
+                            persistSceneSnapshot()
                         },
                         onSplitSameDocument: {
                             triggerSameDocumentDualSplit(preferredRatio: nil)
@@ -421,6 +455,7 @@ struct MainSplitView: View {
                         },
                         onPageScrolled: {
                             syncPlatformSnapshots()
+                            persistSceneSnapshot()
                         }
                     )
                     .frame(width: primaryWidth)
@@ -428,15 +463,16 @@ struct MainSplitView: View {
 
                     if showSideBySideSplit && !workbench.isSplitSwapped {
                         SplitRatioDividerView(
-                            splitRatio: $inspectorSplitRatio,
+                            splitRatio: $sceneSplitRatio,
                             isSwapped: workbench.isSplitSwapped,
                             totalAvailableWidth: availableWidth,
                             onResetToHalf: {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    inspectorSplitRatio = 0.50
+                                    sceneSplitRatio = 0.50
                                 }
                                 showToast("已恢复 50:50 对称比例")
-                            }
+                            },
+                            livePreviewRatio: $liveSplitPreviewRatio
                         )
                         .frame(width: dividerWidth)
                         .frame(maxHeight: .infinity)
@@ -445,6 +481,19 @@ struct MainSplitView: View {
                             .frame(width: secondaryWidth)
                             .frame(maxHeight: .infinity)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .overlay(alignment: .leading) {
+                    if showSideBySideSplit, let previewRatio = liveSplitPreviewRatio {
+                        let clampedPreview = SplitRatioAllocator.clamp(previewRatio)
+                        let leftFraction = workbench.isSplitSwapped ? (1.0 - clampedPreview) : clampedPreview
+                        let guideX = availableWidth * leftFraction + dividerWidth * 0.5
+                        Rectangle()
+                            .fill(StudyDesign.accent(colorScheme).opacity(0.65))
+                            .frame(width: 2)
+                            .frame(maxHeight: .infinity)
+                            .offset(x: guideX - 1)
+                            .allowsHitTesting(false)
                     }
                 }
                 .coordinateSpace(name: "splitWorkspace")
@@ -470,11 +519,13 @@ struct MainSplitView: View {
                     workbench.focusPane(.secondary, workspaceStore: workspaceStore)
                     loadPairedTeXIfNeeded()
                     syncPlatformSnapshots()
+                    persistSceneSnapshot()
                 },
                 onCloseTab: { tab in
                     workbench.closeTab(tab, in: .secondary, workspaceStore: workspaceStore)
                     loadPairedTeXIfNeeded()
                     syncPlatformSnapshots()
+                    persistSceneSnapshot()
                 },
                 onSplitSameDocument: {
                     workbench.alignSecondaryToNextPage()
@@ -498,6 +549,7 @@ struct MainSplitView: View {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                         workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: workspaceStore)
                     }
+                    persistSceneSnapshot()
                 },
                 onPDFUpdated: { realignedCount in
                     showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
@@ -507,6 +559,7 @@ struct MainSplitView: View {
                 },
                 onPageScrolled: {
                     syncPlatformSnapshots()
+                    persistSceneSnapshot()
                 }
             )
         } else if let primaryDoc = workbench.primaryPane.selectedDocument ?? workspaceStore.selectedDocument {
@@ -914,21 +967,62 @@ struct MainSplitView: View {
         }
         loadPairedTeXIfNeeded()
         syncPlatformSnapshots()
+        persistSceneSnapshot()
     }
 
     private func triggerSameDocumentDualSplit(preferredRatio: Double?) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         var pages: (leftPage: Int, rightPage: Int)?
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-            if let preferredRatio {
-                inspectorSplitRatio = SplitRatioAllocator.clamp(preferredRatio)
-            } else {
-                inspectorSplitRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)
-            }
+            let resolved = SplitRatioAllocator.clamp(preferredRatio ?? sceneSplitRatio)
+            sceneSplitRatio = resolved
+            inspectorSplitRatio = resolved
             pages = workbench.splitCurrentDocumentForReadingAndAnswering(workspaceStore: workspaceStore)
         }
+        persistSceneSnapshot()
         if let pages {
             showToast("已双开：左 P.\(pages.leftPage) · 右 P.\(pages.rightPage)")
+        }
+    }
+
+    private func persistSceneSnapshot() {
+        #if DEBUG
+        if DebugLaunchScenario.active != nil { return }
+        #endif
+        let snapshot = workbench.makeSceneSnapshot(splitRatio: sceneSplitRatio)
+        let encoded = snapshot.encodeToJSON()
+        if !encoded.isEmpty && encoded != sceneSnapshotJSON {
+            sceneSnapshotJSON = encoded
+        }
+    }
+
+    private func restoreSceneSnapshotIfNeeded() {
+        guard !didRestoreSceneSnapshot else { return }
+        #if DEBUG
+        if DebugLaunchScenario.active != nil {
+            didRestoreSceneSnapshot = true
+            return
+        }
+        #endif
+        guard let snapshot = WorkbenchSceneSnapshot.decode(from: sceneSnapshotJSON) else {
+            return
+        }
+        let allDocs = workspaceStore.allLibraryDocuments()
+        guard !allDocs.isEmpty else { return }
+        var byKey: [String: DocumentNode] = [:]
+        for doc in allDocs {
+            byKey[doc.logicalKey] = doc
+        }
+        let restored = workbench.restore(
+            from: snapshot,
+            availableDocumentsByKey: byKey,
+            workspaceStore: workspaceStore
+        )
+        if restored {
+            sceneSplitRatio = SplitRatioAllocator.clamp(snapshot.splitRatio)
+            didRestoreSceneSnapshot = true
+            loadPairedTeXIfNeeded()
+            syncPlatformSnapshots()
         }
     }
 
@@ -979,14 +1073,19 @@ struct MainSplitView: View {
     }
 
     private func handleOnAppear() {
+        let initialRatio = WorkbenchSceneSnapshot.decode(from: sceneSnapshotJSON)?.splitRatio ?? inspectorSplitRatio
+        sceneSplitRatio = SplitRatioAllocator.clamp(initialRatio)
         inspectorSplitRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)
         wireInkAutoSync(for: workbench.primaryPane)
         wireInkAutoSync(for: workbench.secondaryPane)
 
-        if workspaceStore.selectedDocument == nil, let recent = workspaceStore.recents.first {
-            workspaceStore.openRecent(recent)
+        restoreSceneSnapshotIfNeeded()
+        if !didRestoreSceneSnapshot {
+            if workspaceStore.selectedDocument == nil, let recent = workspaceStore.recents.first {
+                workspaceStore.openRecent(recent)
+            }
+            workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
         }
-        workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
         loadPairedTeXIfNeeded()
         liveActivity.reconcileExistingActivities()
         syncPlatformSnapshots(includeSpotlight: true)
@@ -1028,6 +1127,7 @@ struct MainSplitView: View {
         case .inactive, .background:
             workbench.flushAllPendingSaves()
             DrawingStore.shared.flushMetadataImmediately()
+            persistSceneSnapshot()
             syncPlatformSnapshots()
             if backgroundAutoSync, googleDriveAuth.isSignedIn {
                 var pagesByDocKey: [String: (doc: DocumentNode, pages: Set<Int>)] = [:]
@@ -1188,7 +1288,20 @@ struct MainSplitView: View {
         switch doc.kind {
         case .pdf:
             var items: [Any] = []
-            if let image = focusedPane.pdfController.renderCurrentPageSnapshot() { items.append(image) }
+            workbench.flushAllPendingSaves()
+            let pageIdx = focusedPane.currentPageIndex
+            let liveInk = focusedPane.pdfController.activeCanvasView?.document
+            if let vectorURL = DrawingStore.shared.exportSingleAnnotatedPageVectorPDF(
+                documentKey: doc.logicalKey,
+                sourcePDFURL: doc.url,
+                pageIndex: pageIdx,
+                liveInk: liveInk,
+                suggestedTitle: doc.name
+            ) {
+                items.append(vectorURL)
+            } else if let image = focusedPane.pdfController.renderCurrentPageSnapshot() {
+                items.append(image)
+            }
             items.append(prompt)
             GeminiBridge.presentShareSheet(items: items)
         case .html:
@@ -1200,6 +1313,30 @@ struct MainSplitView: View {
             }
         default:
             GeminiBridge.presentShareSheet(items: [prompt])
+        }
+    }
+
+    private func exportFullVectorAnnotatedPDF() {
+        guard let doc = activeDocument, doc.kind == .pdf else { return }
+        workbench.flushAllPendingSaves()
+        showToast("正在导出矢量批注 PDF…")
+        Task { @MainActor in
+            if let exportedURL = await DrawingStore.shared.flattenAnnotatedPDFAsync(
+                documentKey: doc.logicalKey,
+                sourcePDFURL: doc.url
+            ) {
+                GeminiBridge.presentShareSheet(items: [exportedURL])
+            } else {
+                showToast("当前文档暂无批注或导出失败")
+            }
+        }
+    }
+
+    private func restoreClearedPageIfAvailable() {
+        guard let doc = activeDocument, doc.kind == .pdf else { return }
+        let pageIdx = focusedPane.currentPageIndex
+        if DrawingStore.shared.restoreLastClearedPage(documentKey: doc.logicalKey, pageIndex: pageIdx, editorID: nil) != nil {
+            showToast("已恢复刚清空的批注")
         }
     }
 

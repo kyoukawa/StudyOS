@@ -147,6 +147,8 @@ final class StudyOSPageOverlayView: UIView {
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
     var onInteractionBegan: (() -> Void)?
+    var onPencilStrokeBegan: (() -> Void)?
+    var onPencilStrokeEnded: (() -> Void)?
 
     var committedDrawing: PKDrawing {
         StudyInkCodec.toPKDrawing(currentDocument)
@@ -199,6 +201,12 @@ final class StudyOSPageOverlayView: UIView {
         }
         liveCanvas.onInteractionBegan = { [weak self] in
             self?.onInteractionBegan?()
+        }
+        liveCanvas.onPencilStrokeBegan = { [weak self] in
+            self?.onPencilStrokeBegan?()
+        }
+        liveCanvas.onPencilStrokeEnded = { [weak self] in
+            self?.onPencilStrokeEnded?()
         }
         addSubview(liveCanvas)
     }

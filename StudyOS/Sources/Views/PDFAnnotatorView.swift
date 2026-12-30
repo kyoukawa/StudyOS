@@ -18,6 +18,13 @@ final class PDFReaderController: ObservableObject {
     @Published var isEraserActive: Bool = false
     @Published var isLassoActive: Bool = false
     @Published var eraserMode: StudyEraserMode = .partial
+    @Published var isZoomLocked: Bool = false {
+        didSet {
+            guard oldValue != isZoomLocked else { return }
+            onZoomLockChanged?(isZoomLocked)
+        }
+    }
+    @Published var activeSearchHighlight: (pageIndex: Int, wordBox: StudyOCRWordBox?)? = nil
 
     let toolStore: StudyInkToolStore
     private var toolCancellables: Set<AnyCancellable> = []
@@ -43,6 +50,13 @@ final class PDFReaderController: ObservableObject {
     var onRedo: (() -> Void)?
     var onInkDirtyForSync: ((Set<Int>) -> Void)?
     var onOpenScratchPage: (() -> Void)?
+    var onZoomLockChanged: ((Bool) -> Void)?
+    var onHighlightSearchHit: ((Int, StudyOCRWordBox?) -> Void)?
+
+    func highlightSearchHit(pageIndex: Int, wordBox: StudyOCRWordBox?) {
+        activeSearchHighlight = (pageIndex, wordBox)
+        onHighlightSearchHit?(pageIndex, wordBox)
+    }
 
     init(toolStore: StudyInkToolStore = .shared) {
         self.toolStore = toolStore
@@ -415,6 +429,12 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         controller.onRedo = { [weak coordinator = context.coordinator] in
             coordinator?.performRedoOnCurrentPage()
         }
+        controller.onZoomLockChanged = { [weak coordinator = context.coordinator] locked in
+            coordinator?.applyZoomLock(locked)
+        }
+        controller.onHighlightSearchHit = { [weak coordinator = context.coordinator] pageIndex, wordBox in
+            coordinator?.highlightSearchHit(pageIndex: pageIndex, wordBox: wordBox)
+        }
 
         context.coordinator.setupObservers(pdfView: pdfView)
         context.coordinator.bindToolStore(toolStore)
@@ -468,8 +488,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         coordinator.lastRequestedPageIndex = requestedPageIndex
 
         if coordinator.needsScaleLimitsUpdate(for: pdfView) {
-            coordinator.updateScaleLimits(for: pdfView)
+            coordinator.updateScaleLimits(for: pdfView, preserveManualZoom: true)
         }
+        coordinator.applyZoomLock(controller.isZoomLocked)
     }
 
     static func configureScrollView(_ scrollView: UIScrollView, pencilOnly: Bool) {
@@ -500,6 +521,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ pdfView: PDFView, coordinator: Coordinator) {
+        coordinator.cancelPencilScrollLock()
         coordinator.flushAllPendingSaves()
         coordinator.teardownObservers()
         pdfView.pageOverlayViewProvider = nil
@@ -519,8 +541,14 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         var lastPencilOnly: Bool?
         private var lastScaleBoundsSize: CGSize = .zero
         private var lastScaleDisplayMode: PDFDisplayMode?
+        private var autoFitScale: CGFloat = 0
         private var loadGeneration: Int = 0
         private var loadTask: Task<Void, Never>?
+        private var ocrIndexTask: Task<Void, Never>?
+        private var scrollReEnableWorkItem: DispatchWorkItem?
+        private var isPencilScrollLocked: Bool = false
+        private var searchHighlightLayer: CALayer?
+        private var searchHighlightDismissWorkItem: DispatchWorkItem?
 
         private var currentURL: URL?
         private var observers: [NSObjectProtocol] = []
@@ -607,7 +635,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                 center.addObserver(forName: .PDFViewVisiblePagesChanged, object: pdfView, queue: .main) { [weak self, weak pdfView] _ in
                     guard let self, let pdfView else { return }
                     if self.needsScaleLimitsUpdate(for: pdfView) {
-                        self.updateScaleLimits(for: pdfView)
+                        self.updateScaleLimits(for: pdfView, preserveManualZoom: true)
                     }
                     self.scheduleBackingScaleUpdate(for: pdfView)
                 }
@@ -625,6 +653,29 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                     }
                 }
             )
+            observers.append(
+                center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.handleMemoryWarning()
+                    }
+                }
+            )
+        }
+
+        private func handleMemoryWarning() {
+            let keysToEvict = overlayByPageIndex.keys.filter { idx in
+                idx != currentPageIndex && !dirtyPages.contains(idx)
+            }
+            for idx in keysToEvict {
+                if let overlay = overlayByPageIndex.removeValue(forKey: idx) {
+                    let canvas = overlay.liveCanvas
+                    MainActor.assumeIsolated {
+                        if self.parent.controller.activeCanvasView === canvas {
+                            self.parent.controller.activeCanvasView = nil
+                        }
+                    }
+                }
+            }
         }
 
         private func handleRemotePageInkDidChange(_ note: Notification) {
@@ -667,8 +718,15 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         }
 
         func teardownObservers() {
+            cancelPencilScrollLock()
             loadTask?.cancel()
             loadTask = nil
+            ocrIndexTask?.cancel()
+            ocrIndexTask = nil
+            searchHighlightDismissWorkItem?.cancel()
+            searchHighlightDismissWorkItem = nil
+            searchHighlightLayer?.removeFromSuperlayer()
+            searchHighlightLayer = nil
             toolStoreCancellable?.cancel()
             toolStoreCancellable = nil
             boundToolStore = nil
@@ -684,6 +742,83 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             let center = NotificationCenter.default
             observers.forEach { center.removeObserver($0) }
             observers.removeAll()
+        }
+
+        func cancelPencilScrollLock() {
+            scrollReEnableWorkItem?.cancel()
+            scrollReEnableWorkItem = nil
+            isPencilScrollLocked = false
+            if let pdfView,
+               let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) {
+                scrollView.isScrollEnabled = true
+            }
+        }
+
+        func applyZoomLock(_ locked: Bool) {
+            guard let pdfView,
+                  let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) else {
+                return
+            }
+            scrollView.pinchGestureRecognizer?.isEnabled = !locked
+        }
+
+        func highlightSearchHit(pageIndex: Int, wordBox: StudyOCRWordBox?) {
+            goToPage(pageIndex)
+            searchHighlightDismissWorkItem?.cancel()
+            searchHighlightDismissWorkItem = nil
+            searchHighlightLayer?.removeFromSuperlayer()
+            searchHighlightLayer = nil
+
+            guard let wordBox else { return }
+            let box = wordBox
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self,
+                      let pdfView = self.pdfView,
+                      let page = pdfView.document?.page(at: pageIndex) else {
+                    return
+                }
+                let crop = page.bounds(for: .cropBox)
+                let pdfRect = CGRect(
+                    x: crop.minX + CGFloat(box.x) * crop.width,
+                    y: crop.maxY - CGFloat(box.y + box.height) * crop.height,
+                    width: max(8, CGFloat(box.width) * crop.width),
+                    height: max(8, CGFloat(box.height) * crop.height)
+                )
+                let viewRect = pdfView.convert(pdfRect, from: page).insetBy(dx: -4, dy: -3)
+                guard viewRect.width > 1, viewRect.height > 1 else { return }
+
+                let accent = CGColor(srgbRed: 0.145, green: 0.329, blue: 0.502, alpha: 0.85)
+                let fill = CGColor(srgbRed: 0.145, green: 0.329, blue: 0.502, alpha: 0.14)
+                let highlight = CALayer()
+                highlight.frame = viewRect
+                highlight.cornerRadius = 5
+                highlight.borderWidth = 1.5
+                highlight.borderColor = accent
+                highlight.backgroundColor = fill
+                highlight.opacity = 1.0
+                pdfView.layer.addSublayer(highlight)
+                self.searchHighlightLayer = highlight
+
+                let dismiss = DispatchWorkItem { [weak self, weak highlight] in
+                    guard let self, let highlight else { return }
+                    CATransaction.begin()
+                    CATransaction.setCompletionBlock { [weak self, weak highlight] in
+                        highlight?.removeFromSuperlayer()
+                        if self?.searchHighlightLayer === highlight {
+                            self?.searchHighlightLayer = nil
+                        }
+                    }
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 1.0
+                    fade.toValue = 0.0
+                    fade.duration = 0.35
+                    highlight.opacity = 0.0
+                    highlight.add(fade, forKey: "fadeOut")
+                    CATransaction.commit()
+                }
+                self.searchHighlightDismissWorkItem = dismiss
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: dismiss)
+            }
         }
 
         // MARK: - Document Lifecycle
@@ -828,6 +963,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             updateScaleLimits(for: pdfView)
             let fitScale = pdfView.scaleFactorForSizeToFit
             guard fitScale > 0 else { return }
+            autoFitScale = fitScale
             UIView.animate(withDuration: 0.25) {
                 pdfView.scaleFactor = fitScale
             }
@@ -841,9 +977,12 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             return sizeChanged || lastScaleDisplayMode != pdfView.displayMode
         }
 
-        func updateScaleLimits(for pdfView: PDFView) {
+        func updateScaleLimits(for pdfView: PDFView, preserveManualZoom: Bool = false) {
             let fitScale = pdfView.scaleFactorForSizeToFit
             guard fitScale > 0 else { return }
+            let previousFit = autoFitScale
+            let previousScale = pdfView.scaleFactor
+            autoFitScale = fitScale
             lastScaleBoundsSize = pdfView.bounds.size
             lastScaleDisplayMode = pdfView.displayMode
             let targetMin = min(6.0, max(0.5, fitScale * 0.75))
@@ -852,6 +991,20 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             }
             if abs(pdfView.maxScaleFactor - 6.0) > 0.001 {
                 pdfView.maxScaleFactor = 6.0
+            }
+            let locked = MainActor.assumeIsolated { self.parent.controller.isZoomLocked }
+            if let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) {
+                scrollView.pinchGestureRecognizer?.isEnabled = !locked
+            }
+            if preserveManualZoom {
+                if !locked && previousFit > 0 && abs(previousScale - previousFit) < 0.02 {
+                    pdfView.scaleFactor = fitScale
+                } else if previousScale > 0 {
+                    let clamped = min(6.0, max(targetMin, previousScale))
+                    if abs(pdfView.scaleFactor - clamped) > 0.001 {
+                        pdfView.scaleFactor = clamped
+                    }
+                }
             }
         }
 
@@ -973,6 +1126,8 @@ private struct PDFInkRepresentable: UIViewRepresentable {
 
         @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, let pdfView else { return }
+            let isLocked = MainActor.assumeIsolated { self.parent.controller.isZoomLocked }
+            guard !isLocked else { return }
             updateScaleLimits(for: pdfView)
             let fitScale = pdfView.scaleFactorForSizeToFit
             guard fitScale > 0 else { return }
@@ -1020,6 +1175,34 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             }
             overlay.onInteractionBegan = { [weak self] in
                 self?.notifyUserInteraction()
+            }
+            overlay.onPencilStrokeBegan = { [weak self] in
+                guard let self, self.parent.pencilOnly,
+                      let pdfView = self.pdfView,
+                      let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) else {
+                    return
+                }
+                self.scrollReEnableWorkItem?.cancel()
+                self.scrollReEnableWorkItem = nil
+                if !self.isPencilScrollLocked {
+                    self.isPencilScrollLocked = true
+                    scrollView.isScrollEnabled = false
+                }
+            }
+            overlay.onPencilStrokeEnded = { [weak self] in
+                guard let self, self.isPencilScrollLocked else { return }
+                self.scrollReEnableWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.scrollReEnableWorkItem = nil
+                    self.isPencilScrollLocked = false
+                    if let pdfView = self.pdfView,
+                       let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) {
+                        scrollView.isScrollEnabled = true
+                    }
+                }
+                self.scrollReEnableWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
             }
             overlay.onDocumentChanged = { [weak self] updatedDoc, _ in
                 guard let self,
@@ -1109,13 +1292,13 @@ private struct PDFInkRepresentable: UIViewRepresentable {
 
             flushSave(forPageIndex: pageIndex)
 
-            // Evict overlays strictly outside a generous ±2 page buffer; never evict current or dirty pages.
+            // Evict overlays strictly outside a tight ±1 page buffer (3-page hot window); never evict current or dirty pages.
             let visibleIndices = view.visiblePages.compactMap { p -> Int? in
                 let idx = doc.index(for: p)
                 return idx == NSNotFound ? nil : idx
             }
-            let minVisible = (visibleIndices.min() ?? currentPageIndex) - 2
-            let maxVisible = (visibleIndices.max() ?? currentPageIndex) + 2
+            let minVisible = (visibleIndices.min() ?? currentPageIndex) - 1
+            let maxVisible = (visibleIndices.max() ?? currentPageIndex) + 1
             let keysToEvict = overlayByPageIndex.keys.filter { idx in
                 idx != currentPageIndex && (idx < minVisible || idx > maxVisible) && !dirtyPages.contains(idx)
             }
@@ -1184,14 +1367,23 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                     page.draw(with: .cropBox, to: cg)
                     cg.restoreGState()
 
-                    if !inkDoc.isEmpty,
-                       let inkImage = StudyInkRenderer.renderImage(
-                           inkDoc,
-                           bounds: inkBounds,
-                           scale: max(1.0, min(3.0, targetSize.width / inkBounds.width)),
-                           opaqueWhite: false
-                       ) {
-                        inkImage.draw(in: CGRect(origin: .zero, size: targetSize))
+                    if !inkDoc.isEmpty, inkBounds.width > 0.5, inkBounds.height > 0.5 {
+                        var indexedInk = inkDoc
+                        if indexedInk.spatialGrid.query(rect: inkBounds.insetBy(dx: -24.0, dy: -24.0)).isEmpty {
+                            indexedInk.rebuildIndex()
+                        }
+                        let sx = targetSize.width / inkBounds.width
+                        let sy = targetSize.height / inkBounds.height
+                        cg.saveGState()
+                        cg.scaleBy(x: sx, y: sy)
+                        StudyInkRenderer.draw(
+                            indexedInk,
+                            in: cg,
+                            clipRect: inkBounds,
+                            scale: max(1.0, min(3.0, sx)),
+                            markerBlendMode: .multiply
+                        )
+                        cg.restoreGState()
                     }
                 }
             }
@@ -1292,6 +1484,14 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                 }
             }
             scheduleDebouncedSync(forPageIndex: pageIndex)
+            if !doc.strokes.isEmpty {
+                StudyOCRIndexService.shared.scheduleHandwritingIndex(
+                    documentKey: key,
+                    pageIndex: pageIndex,
+                    inkDocument: doc,
+                    contentFingerprint: fp
+                )
+            }
         }
 
         private func scheduleDebouncedSync(forPageIndex pageIndex: Int) {
@@ -1368,14 +1568,70 @@ private struct PDFInkRepresentable: UIViewRepresentable {
 
             guard cached.isEmpty, let page = doc.page(at: pageIdx) else { return }
             pendingPageTextWorkItem?.cancel()
+            ocrIndexTask?.cancel()
             let docKey = currentDocumentKey
+            let docURL = currentURL
+            let fingerprint = currentFingerprint
+            let docTitle = parent.documentNode.name
+            let docSubject = parent.documentNode.subject.shortName
             let work = DispatchWorkItem { [weak self] in
                 let extracted = page.string ?? ""
                 DispatchQueue.main.async {
                     guard let self, self.currentDocumentKey == docKey else { return }
+                    let trimmedLen = extracted.trimmingCharacters(in: .whitespacesAndNewlines).count
+                    if trimmedLen >= 8 {
+                        self.cachedPageTextByIndex[pageIdx] = extracted
+                        if self.currentPageIndex == pageIdx {
+                            self.parent.onPageChanged(pageIdx, total, extracted)
+                        }
+                        return
+                    }
+
+                    if let cachedOCR = StudyOCRIndexService.shared.cachedPageText(documentKey: docKey, pageIndex: pageIdx),
+                       !cachedOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.cachedPageTextByIndex[pageIdx] = cachedOCR
+                        if self.currentPageIndex == pageIdx {
+                            self.parent.onPageChanged(pageIdx, total, cachedOCR)
+                        }
+                        return
+                    }
+
                     self.cachedPageTextByIndex[pageIdx] = extracted
-                    if self.currentPageIndex == pageIdx {
-                        self.parent.onPageChanged(pageIdx, total, extracted)
+                    guard let pdfURL = docURL, !docKey.isEmpty else { return }
+                    self.ocrIndexTask = Task { @MainActor [weak self] in
+                        let recognized = await StudyOCRIndexService.shared.indexPage(
+                            sourcePDFURL: pdfURL,
+                            documentKey: docKey,
+                            pageIndex: pageIdx,
+                            contentFingerprint: fingerprint,
+                            documentTitle: docTitle,
+                            subject: docSubject
+                        )
+                        guard let self, !Task.isCancelled, self.currentDocumentKey == docKey else { return }
+                        if let recognized, !recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            self.cachedPageTextByIndex[pageIdx] = recognized
+                            if self.currentPageIndex == pageIdx {
+                                self.parent.onPageChanged(pageIdx, total, recognized)
+                            }
+                            StudySpotlightIndexer.indexRecognizedPage(
+                                documentKey: docKey,
+                                documentTitle: docTitle,
+                                subject: docSubject,
+                                pageIndex: pageIdx,
+                                recognizedText: recognized
+                            )
+                        }
+                        // Low-priority prewarm for the next page on scanned PDFs.
+                        if !Task.isCancelled, pageIdx + 1 < total {
+                            _ = await StudyOCRIndexService.shared.indexPage(
+                                sourcePDFURL: pdfURL,
+                                documentKey: docKey,
+                                pageIndex: pageIdx + 1,
+                                contentFingerprint: fingerprint,
+                                documentTitle: docTitle,
+                                subject: docSubject
+                            )
+                        }
                     }
                 }
             }
@@ -1384,6 +1640,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         }
 
         func applyDrawingPolicy(pencilOnly: Bool) {
+            cancelPencilScrollLock()
             for overlay in overlayByPageIndex.values {
                 overlay.applyDrawingPolicy(pencilOnly: pencilOnly)
             }

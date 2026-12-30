@@ -3,11 +3,11 @@ import PencilKit
 import UIKit
 
 enum GeminiBridge {
-    /// Composites a PDFPage and its aligned PKDrawing overlay into a memory-safe, upright PNG UIImage.
+    /// Composites a PDFPage and its aligned native `StudyInkDocument` overlay into a memory-safe, upright PNG UIImage.
     /// Automatically caps the longest pixel edge to `maxDimension` to keep RAM usage safe on iPad and iPhone.
     static func renderAnnotatedPDFPage(
         page: PDFPage,
-        drawing: PKDrawing,
+        inkDocument: StudyInkDocument,
         canvasSize: CGSize,
         maxDimension: CGFloat = 2200
     ) -> UIImage? {
@@ -39,17 +39,40 @@ enum GeminiBridge {
                 page.draw(with: .cropBox, to: cg)
                 cg.restoreGState()
 
-                if !drawing.strokes.isEmpty, canvasSize.width > 1, canvasSize.height > 1 {
-                    let inkScale = targetSize.width / canvasSize.width
-                    let inkImage = drawing.image(
-                        from: CGRect(origin: .zero, size: canvasSize),
-                        scale: max(1.0, min(3.0, inkScale))
+                if !inkDocument.strokes.isEmpty, canvasSize.width > 1, canvasSize.height > 1 {
+                    var indexed = inkDocument
+                    indexed.rebuildIndex()
+                    let sx = targetSize.width / canvasSize.width
+                    let sy = targetSize.height / canvasSize.height
+                    cg.saveGState()
+                    cg.scaleBy(x: sx, y: sy)
+                    StudyInkRenderer.draw(
+                        indexed,
+                        in: cg,
+                        clipRect: CGRect(origin: .zero, size: canvasSize),
+                        scale: max(1.0, min(3.0, sx)),
+                        markerBlendMode: .multiply
                     )
-                    inkImage.draw(in: CGRect(origin: .zero, size: targetSize))
+                    cg.restoreGState()
                 }
             }
             return image
         }
+    }
+
+    /// Legacy `PKDrawing` compatibility wrapper forwarding to the native `StudyInkDocument` renderer.
+    static func renderAnnotatedPDFPage(
+        page: PDFPage,
+        drawing: PKDrawing,
+        canvasSize: CGSize,
+        maxDimension: CGFloat = 2200
+    ) -> UIImage? {
+        renderAnnotatedPDFPage(
+            page: page,
+            inkDocument: StudyInkCodec.fromPKDrawing(drawing),
+            canvasSize: canvasSize,
+            maxDimension: maxDimension
+        )
     }
 
     static func copyImageToPasteboard(_ image: UIImage) {
