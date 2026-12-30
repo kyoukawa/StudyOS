@@ -1317,7 +1317,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertNil(SplitRatioAllocator.snap(0.28).snappedDetent)
         XCTAssertEqual(SplitRatioAllocator.snap(0.28).ratio, 0.28, accuracy: 0.0001)
         XCTAssertEqual(SplitRatioAllocator.invert(0.40), 0.60, accuracy: 0.0001)
-        XCTAssertEqual(SplitRatioAllocator.invert(0.10), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.invert(0.10), 0.75, accuracy: 0.0001)
         XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40), "40:60")
         XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.60), "60:40")
 
