@@ -1802,4 +1802,59 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(overlayA.currentDocument.isEmpty, "Explicit page clear in Window B clears Window A live")
         XCTAssertTrue(overlayB.currentDocument.isEmpty)
     }
+
+    // MARK: - v2.2 iOS Signature Features (Deep Links, Widget Snapshot, Spotlight & Offline IUI Store)
+
+    func testIOSPlatformDeepLinksWidgetSnapshotSpotlightAndIUISanitizer() throws {
+        let docURL = StudyDeepLink.openDocumentURL(logicalKey: "02_数学/导数与解几专题", pageIndex: 5)
+        XCTAssertEqual(StudyDeepLink.parse(docURL), .openDocument(logicalKey: "02_数学/导数与解几专题", pageIndex: 5))
+        XCTAssertEqual(StudyDeepLink.parse(StudyDeepLink.continueReadingURL()), .continueLastReading)
+        XCTAssertEqual(StudyDeepLink.parse(StudyDeepLink.bookmarksURL()), .openBookmarks)
+        XCTAssertEqual(StudyDeepLink.parse(StudyDeepLink.focusURL(command: "start", durationMinutes: 45)), .focusSession(command: "start", durationMinutes: 45))
+
+        let snap = StudyWidgetSnapshot(
+            activeDocumentKey: "02_数学/导数与解几专题",
+            activeDocumentTitle: "导数与解几专题.pdf",
+            activeSubjectShortName: "数学",
+            currentPage: 4,
+            totalPages: 16,
+            totalLibraryCount: 47,
+            bookmarks: [
+                StudyWidgetBookmarkEntry(
+                    id: "bm-1",
+                    documentKey: "02_数学/导数与解几专题",
+                    documentTitle: "导数与解几专题.pdf",
+                    subjectShortName: "数学",
+                    pageIndex: 3,
+                    note: "极值点偏移"
+                )
+            ],
+            isFocusActive: true
+        )
+        XCTAssertEqual(snap.cleanActiveTitle, "导数与解几专题")
+        XCTAssertEqual(snap.readingProgress, 0.25, accuracy: 0.0001)
+        StudyWidgetStore.shared.saveSnapshot(snap, reloadWidgets: false)
+        let loadedSnap = StudyWidgetStore.shared.loadSnapshot()
+        XCTAssertEqual(loadedSnap.activeDocumentKey, "02_数学/导数与解几专题")
+        XCTAssertEqual(loadedSnap.bookmarks.first?.cleanTitle, "导数与解几专题")
+
+        let spID = StudySpotlightIndexer.spotlightIdentifier(logicalKey: "04_物理/电磁实验", pageIndex: 11)
+        let parsedSP = StudySpotlightIndexer.parseSpotlightIdentifier(spID)
+        XCTAssertEqual(parsedSP?.logicalKey, "04_物理/电磁实验")
+        XCTAssertEqual(parsedSP?.pageIndex, 11)
+
+        let wrappedIUI = "```iui\n<card variant=\"soft\"><title>牛顿第二定律</title></card>\n```"
+        let stripped = GeminiBridge.stripCodeFenceIfWrapped(wrappedIUI)
+        XCTAssertEqual(stripped, "<card variant=\"soft\"><title>牛顿第二定律</title></card>")
+        XCTAssertTrue(GeminiBridge.containsIUIMarkup(stripped))
+
+        let savedCard = try InteractiveCardStore.saveCard(
+            title: "单元测试卡片",
+            markup: stripped,
+            sourceDocument: "物理专题.pdf"
+        )
+        XCTAssertTrue(InteractiveCardStore.listCards().contains(where: { $0.id == savedCard.id }))
+        try InteractiveCardStore.deleteCard(id: savedCard.id)
+        XCTAssertFalse(InteractiveCardStore.listCards().contains(where: { $0.id == savedCard.id }))
+    }
 }

@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// Customizable pen preset bound to one of the three primary ink slots.
 struct StudyPenPreset: Identifiable, Codable, Equatable, Sendable {
     var id: Int // 0, 1, 2
     var name: String
@@ -9,8 +8,6 @@ struct StudyPenPreset: Identifiable, Codable, Equatable, Sendable {
     var width: CGFloat
 }
 
-/// Shared observable state store for the custom vector ink toolbar.
-/// Persists user brush presets, highlighter preferences, and eraser configuration to UserDefaults.
 @MainActor
 final class StudyInkToolStore: ObservableObject {
     static let shared = StudyInkToolStore()
@@ -53,7 +50,7 @@ final class StudyInkToolStore: ObservableObject {
     }
 
     @Published var activeTool: StudyActiveTool
-    @Published var activeSlotIndex: Int? // 0..2 pen, 3 marker, nil = eraser/lasso
+    @Published var activeSlotIndex: Int?
     @Published var penPresets: [StudyPenPreset]
     @Published var markerColor: StudyColorRGBA
     @Published var markerWidth: CGFloat
@@ -125,15 +122,9 @@ final class StudyInkToolStore: ObservableObject {
     ) {
         guard penPresets.indices.contains(index) else { return }
         var updated = penPresets[index]
-        if let brush {
-            updated.brush = brush
-        }
-        if let color {
-            updated.color = color
-        }
-        if let width {
-            updated.width = Self.clamp(width, to: Self.penWidthRange)
-        }
+        if let brush { updated.brush = brush }
+        if let color { updated.color = color }
+        if let width { updated.width = Self.clamp(width, to: Self.penWidthRange) }
         penPresets[index] = updated
         persistPenPresets()
 
@@ -146,9 +137,7 @@ final class StudyInkToolStore: ObservableObject {
         var didUpdateMarkerPrefs = false
         if let color {
             var normalized = color
-            if normalized.a >= 0.99 {
-                normalized.a = 0.42
-            }
+            if normalized.a >= 0.99 { normalized.a = 0.42 }
             markerColor = normalized
             persistMarkerColor()
             didUpdateMarkerPrefs = true
@@ -226,8 +215,6 @@ final class StudyInkToolStore: ObservableObject {
         }
     }
 
-    // MARK: - Private Helpers
-
     private func restoreLastDrawingSlot() {
         if lastDrawingSlotIndex == Self.markerSlotIndex {
             selectMarker()
@@ -298,14 +285,13 @@ final class StudyInkToolStore: ObservableObject {
     }
 }
 
-// MARK: - Floating Ink Toolbar
+// MARK: - Ink Toolbar (Flat Embedded or Floating Liquid Glass)
 
-/// Floating Liquid Glass ink toolbar providing 3 customizable pen slots,
-/// 1 highlighter slot, dual-mode eraser, lasso selection, and undo/redo actions.
 struct StudyFloatingInkBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var toolStore: StudyInkToolStore
     var compact: Bool = false
+    var embeddedInBar: Bool = false
     let onUndo: () -> Void
     let onRedo: () -> Void
     var onShowToast: ((String) -> Void)? = nil
@@ -315,21 +301,29 @@ struct StudyFloatingInkBar: View {
     @State private var showEraserPopover = false
 
     private var horizontalItemSpacing: CGFloat {
-        compact ? 0 : 2
+        compact ? 0 : (embeddedInBar ? 1 : 2)
+    }
+
+    private var chipVisualSize: CGFloat {
+        if embeddedInBar {
+            return compact ? 32 : 34
+        }
+        return compact ? 34 : 36
     }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            toolbarSurface(spacing: horizontalItemSpacing, showDividers: !compact, paddingH: compact ? 6 : 8)
+            toolbarSurface(spacing: horizontalItemSpacing, showDividers: !compact, paddingH: compact ? 5 : 7)
             toolbarSurface(spacing: 0, showDividers: false, paddingH: 4)
             ScrollView(.horizontal, showsIndicators: false) {
-                toolbarSurface(spacing: 0, showDividers: false, paddingH: 6)
+                toolbarSurface(spacing: 0, showDividers: false, paddingH: 5)
             }
         }
     }
 
+    @ViewBuilder
     private func toolbarSurface(spacing: CGFloat, showDividers: Bool, paddingH: CGFloat) -> some View {
-        HStack(spacing: spacing) {
+        let row = HStack(spacing: spacing) {
             ForEach(toolStore.penPresets) { preset in
                 penSlotButton(for: preset)
             }
@@ -346,7 +340,7 @@ struct StudyFloatingInkBar: View {
                 systemImage: "lasso",
                 isActive: toolStore.isLassoActive,
                 accessibilityLabel: toolStore.isLassoActive ? "切回画笔" : "套索工具",
-                size: compact ? 34 : 36
+                size: chipVisualSize
             ) {
                 let willActivate = !toolStore.isLassoActive
                 toolStore.toggleLasso()
@@ -362,7 +356,7 @@ struct StudyFloatingInkBar: View {
             StudyIconButton(
                 systemImage: "arrow.uturn.backward",
                 accessibilityLabel: "撤销",
-                size: compact ? 34 : 36,
+                size: chipVisualSize,
                 action: onUndo
             )
             .disabled(!toolStore.canUndo)
@@ -370,35 +364,42 @@ struct StudyFloatingInkBar: View {
             StudyIconButton(
                 systemImage: "arrow.uturn.forward",
                 accessibilityLabel: "重做",
-                size: compact ? 34 : 36,
+                size: chipVisualSize,
                 action: onRedo
             )
             .disabled(!toolStore.canRedo)
         }
         .padding(.horizontal, paddingH)
-        .padding(.vertical, 3)
-        .studyOSGlassCapsule(prominent: true)
+        .padding(.vertical, embeddedInBar ? 1 : 3)
+
+        if embeddedInBar {
+            row
+                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                }
+        } else {
+            row.studyOSGlassCapsule(prominent: true)
+        }
     }
 
     private var toolbarDivider: some View {
         Rectangle()
             .fill(StudyDesign.hairline(colorScheme))
-            .frame(width: StudyDesign.hairlineWidth, height: 20)
-            .padding(.horizontal, 4)
+            .frame(width: StudyDesign.hairlineWidth, height: 18)
+            .padding(.horizontal, 3)
     }
 
     private func penSlotButton(for preset: StudyPenPreset) -> some View {
         let isActive = toolStore.activeSlotIndex == preset.id
         let swatchColor = Color(uiColor: preset.color.uiColor)
-        let visualSize: CGFloat = compact ? 34 : 36
+        let visualSize = chipVisualSize
         let isPresented = Binding<Bool>(
             get: { editingPenSlot == preset.id },
             set: { presented in
-                if presented {
-                    editingPenSlot = preset.id
-                } else if editingPenSlot == preset.id {
-                    editingPenSlot = nil
-                }
+                if presented { editingPenSlot = preset.id }
+                else if editingPenSlot == preset.id { editingPenSlot = nil }
             }
         )
 
@@ -412,12 +413,12 @@ struct StudyFloatingInkBar: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.24 : 0.14) : .clear)
+                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.22 : 0.12) : .clear)
                     .overlay(
                         Circle()
                             .strokeBorder(
-                                isActive ? swatchColor.opacity(0.65) : .clear,
-                                lineWidth: 1.0
+                                isActive ? swatchColor.opacity(0.60) : .clear,
+                                lineWidth: StudyDesign.hairlineWidth
                             )
                     )
                     .frame(width: visualSize, height: visualSize)
@@ -425,18 +426,18 @@ struct StudyFloatingInkBar: View {
                 VStack(spacing: 2) {
                     Circle()
                         .fill(swatchColor)
-                        .frame(width: isActive ? 15 : 13, height: isActive ? 15 : 13)
+                        .frame(width: isActive ? 14 : 12, height: isActive ? 14 : 12)
                         .overlay(
                             Circle()
                                 .strokeBorder(
-                                    colorScheme == .dark ? Color.white.opacity(0.32) : Color.black.opacity(0.18),
+                                    colorScheme == .dark ? Color.white.opacity(0.30) : Color.black.opacity(0.16),
                                     lineWidth: StudyDesign.hairlineWidth
                                 )
                         )
 
                     Capsule(style: .continuous)
-                        .fill(swatchColor.opacity(isActive ? 0.95 : 0.55))
-                        .frame(width: min(16, max(8, preset.width * 2.1)), height: min(3.2, max(1.5, preset.width * 0.45)))
+                        .fill(swatchColor.opacity(isActive ? 0.92 : 0.50))
+                        .frame(width: min(15, max(8, preset.width * 2.0)), height: min(3.0, max(1.5, preset.width * 0.45)))
                 }
             }
             .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
@@ -464,7 +465,7 @@ struct StudyFloatingInkBar: View {
         let isActive = toolStore.activeSlotIndex == StudyInkToolStore.markerSlotIndex
         let markerUIColor = toolStore.markerColor.uiColor
         let swatchColor = Color(uiColor: markerUIColor.withAlphaComponent(0.92))
-        let visualSize: CGFloat = compact ? 34 : 36
+        let visualSize = chipVisualSize
 
         return Button {
             if isActive {
@@ -476,23 +477,23 @@ struct StudyFloatingInkBar: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.24 : 0.16) : .clear)
+                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.22 : 0.14) : .clear)
                     .overlay(
                         Circle()
                             .strokeBorder(
-                                isActive ? swatchColor.opacity(0.65) : .clear,
-                                lineWidth: 1.0
+                                isActive ? swatchColor.opacity(0.60) : .clear,
+                                lineWidth: StudyDesign.hairlineWidth
                             )
                     )
                     .frame(width: visualSize, height: visualSize)
 
                 Image(systemName: "highlighter")
-                    .font(.system(size: compact ? 15 : 16, weight: isActive ? .semibold : .medium))
+                    .font(.system(size: compact ? 14 : 15, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? swatchColor : Color.primary.opacity(0.80))
                     .overlay(alignment: .bottom) {
                         Capsule(style: .continuous)
                             .fill(Color(uiColor: markerUIColor.withAlphaComponent(0.85)))
-                            .frame(width: 14, height: 3)
+                            .frame(width: 13, height: 2.5)
                             .offset(y: 4)
                     }
             }
@@ -530,7 +531,7 @@ struct StudyFloatingInkBar: View {
             systemImage: iconName,
             isActive: isActive,
             accessibilityLabel: toolStore.eraserMode == .partial ? "局部橡皮" : "整笔橡皮",
-            size: compact ? 34 : 36
+            size: chipVisualSize
         ) {
             if isActive {
                 showEraserPopover = true
@@ -541,9 +542,7 @@ struct StudyFloatingInkBar: View {
         }
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.42).onEnded { _ in
-                if !isActive {
-                    toolStore.toggleEraser()
-                }
+                if !isActive { toolStore.toggleEraser() }
                 showEraserPopover = true
             }
         )
@@ -552,8 +551,6 @@ struct StudyFloatingInkBar: View {
                 .presentationCompactAdaptation(.popover)
         }
     }
-
-    // MARK: - Popovers
 
     private func penCustomizationPopover(for preset: StudyPenPreset) -> some View {
         let current = toolStore.penPresets.first(where: { $0.id == preset.id }) ?? preset
@@ -827,8 +824,6 @@ struct StudyFloatingInkBar: View {
         .padding(StudyDesign.spacingL)
         .frame(width: 244)
     }
-
-    // MARK: - Helpers
 
     private func brushTitle(_ brush: StudyBrushKind) -> String {
         switch brush {

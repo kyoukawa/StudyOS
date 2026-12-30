@@ -1,3 +1,4 @@
+import CoreSpotlight
 import SwiftUI
 import UIKit
 
@@ -10,6 +11,8 @@ enum StudyOSSceneActivity {
     static func makeOpenDocumentActivity(for node: DocumentNode, pageIndex: Int) -> NSUserActivity {
         let activity = NSUserActivity(activityType: openDocumentActivityType)
         activity.title = node.name
+        activity.isEligibleForSearch = true
+        activity.isEligibleForHandoff = true
         activity.userInfo = [
             documentKeyField: node.logicalKey,
             relativePathField: node.relativePath,
@@ -33,9 +36,6 @@ enum StudyOSSceneActivity {
     }
 }
 
-/// Per-scene root container so each iPadOS Split View / Stage Manager window maintains
-/// an isolated `WorkspaceStore` (independent tabs & page navigation) while sharing
-/// `DrawingStore.shared` and Google Drive sync services for live concurrent editing.
 private struct StudyOSSceneRootView: View {
     let pencilOnlyDefault: Bool
     @ObservedObject var aiClient: AIClient
@@ -56,6 +56,10 @@ private struct StudyOSSceneRootView: View {
                 if googleDriveAuth.handleRedirectURL(url) {
                     return
                 }
+                if StudyDeepLink.parse(url) != nil {
+                    NotificationCenter.default.post(name: .studyOSHandleDeepLink, object: url)
+                    return
+                }
                 guard url.isFileURL else { return }
                 Task { @MainActor in
                     do {
@@ -74,28 +78,42 @@ private struct StudyOSSceneRootView: View {
                 let pageIndex = (info?[StudyOSSceneActivity.pageIndexField] as? Int) ?? 0
                 let resolvedKey = targetKey.isEmpty ? StableKeyBuilder.logicalKey(for: relPath) : targetKey
                 guard !resolvedKey.isEmpty else { return }
-
-                Task { @MainActor in
-                    // Wait briefly if initial directory scan is still in flight on a fresh scene.
-                    for _ in 0..<15 {
-                        if let node = workspaceStore.findDocumentNode(logicalKey: resolvedKey) {
-                            workspaceStore.openDocument(node, atPage: max(0, pageIndex))
-                            return
-                        }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                }
+                openDocumentWhenReady(logicalKey: resolvedKey, pageIndex: pageIndex)
             }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                guard let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+                      let parsed = StudySpotlightIndexer.parseSpotlightIdentifier(id) else {
+                    return
+                }
+                openDocumentWhenReady(logicalKey: parsed.logicalKey, pageIndex: parsed.pageIndex)
+            }
+    }
+
+    private func openDocumentWhenReady(logicalKey: String, pageIndex: Int) {
+        Task { @MainActor in
+            for _ in 0..<15 {
+                if let node = workspaceStore.findDocumentNode(logicalKey: logicalKey) {
+                    workspaceStore.openDocument(node, atPage: max(0, pageIndex))
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
     }
 }
 
 @main
 struct StudyOSApp: App {
+    @UIApplicationDelegateAdaptor(StudyOSAppDelegate.self) private var appDelegate
     @StateObject private var aiClient = AIClient()
     @StateObject private var kbSyncService = KBSyncService()
     @StateObject private var googleDriveAuth = GoogleDriveAuthService()
     @StateObject private var googleDriveSync = GoogleDriveSyncService()
     @AppStorage("studyos.pencilOnlyDefault") private var pencilOnlyDefault: Bool = true
+
+    init() {
+        StudyShortcutsProvider.updateAppShortcutParameters()
+    }
 
     var body: some Scene {
         WindowGroup {

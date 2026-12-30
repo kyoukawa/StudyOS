@@ -12,9 +12,13 @@ struct AICopilotDrawer: View {
     let onCopyPromptTemplate: () -> Void
     let onShareCurrentPage: () -> Void
     let onJumpToBookmarks: () -> Void
+    var onCopyIUIPrompt: (() -> Void)? = nil
+    var onOpenInteractiveCard: ((String) -> Void)? = nil
 
     @State private var draftInput: String = ""
     @State private var showOptionalAPI: Bool = false
+    @State private var showLocalCardSheet: Bool = false
+    @State private var localCardDraftMarkup: String = ""
 
     private let quickChips: [(title: String, prompt: String)] = [
         ("思路", "请提炼本页内容的核心解题思路与知识框架，控制在 5 点以内。"),
@@ -45,6 +49,14 @@ struct AICopilotDrawer: View {
             }
         }
         .background(StudyOSGlassCanvasBackground())
+        .sheet(isPresented: $showLocalCardSheet) {
+            let ctx = workspaceStore.activeContext
+            InteractiveCardSheet(
+                initialMarkup: localCardDraftMarkup,
+                defaultTitle: "\(ctx.documentTitle) · \(ctx.pageLabel)",
+                sourceDocument: ctx.documentTitle
+            )
+        }
     }
 
     private var headerBar: some View {
@@ -139,6 +151,21 @@ struct AICopilotDrawer: View {
                     systemImage: "bookmark",
                     action: onJumpToBookmarks
                 )
+            }
+
+            HStack(spacing: StudyDesign.spacingS) {
+                secondaryActionButton(
+                    title: "复制 IUI Prompt",
+                    systemImage: "sparkles.rectangle.stack",
+                    action: triggerCopyIUIPrompt
+                )
+                secondaryActionButton(
+                    title: "粘贴渲染卡片",
+                    systemImage: "rectangle.on.rectangle.angled"
+                ) {
+                    let raw = GeminiBridge.readTextFromPasteboard() ?? ""
+                    triggerOpenInteractiveCard(GeminiBridge.stripCodeFenceIfWrapped(raw))
+                }
             }
         }
         .padding(StudyDesign.spacingM)
@@ -240,7 +267,9 @@ struct AICopilotDrawer: View {
                     }
 
                     ForEach(aiClient.messages) { msg in
-                        ChatBubbleView(message: msg, accentColor: accentColor)
+                        ChatBubbleView(message: msg, accentColor: accentColor) { markup in
+                            triggerOpenInteractiveCard(GeminiBridge.stripCodeFenceIfWrapped(markup))
+                        }
                     }
 
                     if let err = aiClient.lastError {
@@ -315,12 +344,36 @@ struct AICopilotDrawer: View {
             await aiClient.sendMessage(userPrompt: prompt, context: context)
         }
     }
+
+    private func triggerCopyIUIPrompt() {
+        if let onCopyIUIPrompt {
+            onCopyIUIPrompt()
+            return
+        }
+        let ctx = workspaceStore.activeContext
+        let prompt = GeminiBridge.buildIUIPromptTemplate(
+            documentTitle: ctx.documentTitle,
+            pageLabel: ctx.pageLabel,
+            snippet: ctx.effectiveSnippet
+        )
+        GeminiBridge.copyTextToPasteboard(prompt)
+    }
+
+    private func triggerOpenInteractiveCard(_ markup: String) {
+        if let onOpenInteractiveCard {
+            onOpenInteractiveCard(markup)
+            return
+        }
+        localCardDraftMarkup = markup
+        showLocalCardSheet = true
+    }
 }
 
 private struct ChatBubbleView: View {
     @Environment(\.colorScheme) private var colorScheme
     let message: ChatMessage
     let accentColor: Color
+    var onRenderCard: ((String) -> Void)? = nil
 
     var body: some View {
         HStack {
@@ -335,6 +388,20 @@ private struct ChatBubbleView: View {
                 Text(message.content.isEmpty ? "思考中…" : message.content)
                     .font(.caption)
                     .textSelection(.enabled)
+
+                if message.role != .user && GeminiBridge.containsIUIMarkup(message.content) {
+                    Button {
+                        onRenderCard?(message.content)
+                    } label: {
+                        Label("渲染交互卡片", systemImage: "rectangle.on.rectangle.angled")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                    .studyOSGlassCapsule(tint: accentColor)
+                }
             }
             .padding(.horizontal, StudyDesign.spacingM)
             .padding(.vertical, StudyDesign.spacingS)

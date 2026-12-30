@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "5.9"
     SWIFT_STRICT_CONCURRENCY: minimal
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    TARGETED_DEVICE_FAMILY: "2"
+    TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     SWIFT_EMIT_LOC_STRINGS: YES
     CLANG_ENABLE_MODULES: YES
@@ -31,22 +31,25 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: StudyOS/Sources
+      - path: StudySharedBridge
       - path: StudyOS/Resources
         excludes:
           - WebRuntime
       - path: StudyOS/Resources/WebRuntime
         type: folder
+    dependencies:
+      - target: StudyOSWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.studyos.app
         PRODUCT_NAME: StudyOS
-        MARKETING_VERSION: "2.0.0"
-        CURRENT_PROJECT_VERSION: "20"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "22"
         INFOPLIST_FILE: StudyOS/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-        TARGETED_DEVICE_FAMILY: "2"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
@@ -56,6 +59,7 @@ targets:
         build:
           targets:
             StudyOS: all
+            StudyOSWidgets: all
         test:
           config: Debug
           targets:
@@ -64,6 +68,28 @@ targets:
           config: Debug
         archive:
           config: Release
+
+  StudyOSWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: StudyOSWidgets
+      - path: StudySharedBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.studyos.app.widgets
+        PRODUCT_NAME: StudyOSWidgets
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "22"
+        INFOPLIST_FILE: StudyOSWidgets/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
 
   StudyOSTests:
     type: bundle.unit-test
@@ -78,6 +104,6 @@ targets:
         PRODUCT_NAME: StudyOSTests
         PRODUCT_BUNDLE_IDENTIFIER: com.studyos.app.tests
         GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "2"
+        TARGETED_DEVICE_FAMILY: "1,2"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StudyOS.app/StudyOS"
         BUNDLE_LOADER: "$(TEST_HOST)"

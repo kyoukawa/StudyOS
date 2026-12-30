@@ -1,19 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// Multi-document & dual-window workbench supporting:
-/// - Independent multi-tab document strips per window
-/// - One-tap simultaneous dual-window editing of the same PDF (left passage reading + right question solving)
-/// - Continuous 25%–75% window ratio allocation with magnetic detents and ratio presets
-/// - Optional auxiliary drawer (StudyUI companion / Scratchpad / AI Copilot)
 struct MainSplitView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var toolStore = StudyInkToolStore.shared
+    @ObservedObject private var liveActivity = StudyLiveActivityController.shared
 
     @AppStorage("studyos.syncBackend") private var syncBackendRaw: String = StudySyncBackend.googleDrive.rawValue
     @AppStorage("studyos.backgroundAutoSync") private var backgroundAutoSync: Bool = true
@@ -60,6 +57,10 @@ struct MainSplitView: View {
         focusedPane.selectedDocument ?? workspaceStore.selectedDocument
     }
 
+    private var isPhoneAuxiliaryActive: Bool {
+        horizontalSizeClass == .compact && workbench.isSplitActive && workbench.auxiliaryMode != .none
+    }
+
     var body: some View {
         ZStack(alignment: .leading) {
             NavigationStack {
@@ -72,18 +73,21 @@ struct MainSplitView: View {
                             isSidebarPresented: $isSidebarPresented,
                             splitRatio: $inspectorSplitRatio,
                             showPairedTeXSource: focusedPane.showPairedTeXSource,
-                            hasTeXOutline: !pairedTeXOutline.isEmpty,
                             pencilOnly: pencilOnly,
                             onSplitSameDocument: { preferredRatio in
                                 triggerSameDocumentDualSplit(preferredRatio: preferredRatio)
                             },
-                            onOpenInSecondaryPane: { node, page in
-                                openDocumentInPane(node, paneID: .secondary, atPage: page)
+                            onOpenDocumentInPrimaryPane: { node, page in
+                                openDocumentInPane(node, paneID: .primary, atPage: page)
+                            },
+                            onShowFileImporter: {
+                                fileImportTargetPaneID = .primary
+                                showFileImporter = true
                             },
                             onAlignSecondaryNextPage: {
                                 workbench.alignSecondaryToNextPage()
                                 let rightPage = workbench.secondaryPane.currentPageIndex + 1
-                                showToast("右窗已定位至第 \(rightPage) 页")
+                                showToast("右窗已对齐第 \(rightPage) 页")
                             },
                             onSwapSplitPanes: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -104,9 +108,6 @@ struct MainSplitView: View {
                             onToggleTeX: {
                                 focusedPane.showPairedTeXSource.toggle()
                             },
-                            onOpenScratchPage: {
-                                focusedPane.pdfController.openOrCreateScratchPage()
-                            },
                             onTogglePencilOnly: {
                                 pencilOnly.toggle()
                                 showToast(pencilOnly ? "已切换仅 Pencil 书写" : "已切换手指 + Pencil 书写")
@@ -120,15 +121,18 @@ struct MainSplitView: View {
                             },
                             onManualSync: { Task { await triggerOneClickSync() } },
                             onShowSettings: { showSettings = true },
-                            onCopyReference: { doc, intent, prev in
-                                copyCurrentPageReference(for: doc, intent: intent, includePreviousPage: prev)
+                            onStartFocusSession: { minutes in
+                                startLiveFocusSession(durationMinutes: minutes)
+                            },
+                            onStopFocusSession: {
+                                liveActivity.stopFocusSession()
+                                showToast("已结束专注计时")
+                            },
+                            onCopyReference: { doc in
+                                copyCurrentPageReference(for: doc)
                             },
                             onCopyImage: copyCurrentPageImage,
-                            onCopyTeXSection: copyCurrentTeXSection,
                             onShare: shareCurrentPage,
-                            onCopyPromptTemplate: copyPromptTemplate,
-                            onCopyText: copyCurrentPageText,
-                            onCopyIUIPrompt: copyIUIPrompt,
                             onShowInteractiveCard: { showInteractiveCardSheet = true },
                             onShowToast: showToast
                         )
@@ -144,7 +148,9 @@ struct MainSplitView: View {
                             isChromeHidden: $isChromeHidden,
                             showThumbnailBar: showThumbnailBar,
                             showPairedTeXSource: focusedPane.showPairedTeXSource,
-                            toastMessage: toastMessage
+                            isPhoneCompanionCoveringReader: isPhoneAuxiliaryActive,
+                            toastMessage: toastMessage,
+                            onShowToast: showToast
                         )
                     }
                 }
@@ -188,7 +194,7 @@ struct MainSplitView: View {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                             isSidebarPresented = false
                         }
-                        showToast("已在副窗口并排打开：\(node.name)")
+                        showToast("已在副窗并排打开：\(node.name)")
                     }
                 )
                 .transition(.move(edge: .leading).combined(with: .opacity))
@@ -225,6 +231,7 @@ struct MainSplitView: View {
                 onSave: {
                     workspaceStore.updateBookmarkNote(id: item.id, note: bookmarkNoteDraft)
                     editingBookmark = nil
+                    syncPlatformSnapshots()
                 },
                 onCancel: { editingBookmark = nil }
             )
@@ -294,17 +301,26 @@ struct MainSplitView: View {
         .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
             workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
             loadPairedTeXIfNeeded()
+            syncPlatformSnapshots()
         }
         .onChange(of: workbench.focusedPaneID) { _, _ in
             workbench.syncActiveContext(to: workspaceStore)
             loadPairedTeXIfNeeded()
+            syncPlatformSnapshots()
+        }
+        .onChange(of: workspaceStore.bookmarks) { _, _ in
+            syncPlatformSnapshots(includeSpotlight: true)
         }
         .onChange(of: workspaceStore.rootNodes) { _, _ in
             refreshOpenTabsFromLibrary()
+            syncPlatformSnapshots(includeSpotlight: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .studyOSHandleDeepLink)) { note in
+            if let url = note.object as? URL {
+                handleDeepLinkURL(url)
+            }
         }
     }
-
-    // MARK: - Multi-Document & Dual-Window Split Workbench
 
     @ViewBuilder
     private var detailReader: some View {
@@ -320,106 +336,119 @@ struct MainSplitView: View {
     private var multiDocumentSplitWorkbench: some View {
         GeometryReader { geo in
             let totalWidth = max(1, geo.size.width)
-            let canSplit = totalWidth >= 560
-            let showSplit = workbench.isSplitActive && canSplit
+            let canSplitSideBySide = totalWidth >= 560
+            let showSideBySideSplit = workbench.isSplitActive && canSplitSideBySide
+            let showPhoneFullWidthAux = workbench.isSplitActive && !canSplitSideBySide && workbench.auxiliaryMode != .none
             let clampedRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)
             let dividerWidth: CGFloat = 16
-            let availableWidth = max(1, totalWidth - (showSplit ? dividerWidth : 0))
-            let primaryWidth = showSplit ? availableWidth * clampedRatio : totalWidth
+            let availableWidth = max(1, totalWidth - (showSideBySideSplit ? dividerWidth : 0))
+            let primaryWidth = showSideBySideSplit ? availableWidth * clampedRatio : totalWidth
             let secondaryWidth = max(1, availableWidth - primaryWidth)
 
-            HStack(spacing: 0) {
-                if showSplit && workbench.isSplitSwapped {
-                    secondarySplitSlot(showSplit: showSplit)
-                        .frame(width: secondaryWidth)
-                        .frame(maxHeight: .infinity)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-
-                    SplitRatioDividerView(
-                        splitRatio: $inspectorSplitRatio,
-                        isSwapped: workbench.isSplitSwapped,
-                        totalAvailableWidth: availableWidth,
-                        onResetToHalf: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                inspectorSplitRatio = 0.50
-                            }
-                            showToast("已恢复 50:50 对称比例")
-                        }
-                    )
-                    .frame(width: dividerWidth)
+            if showPhoneFullWidthAux, let primaryDoc = workbench.primaryPane.selectedDocument ?? workspaceStore.selectedDocument {
+                auxiliaryPane(for: primaryDoc, isPhoneFullWidth: true)
+                    .frame(width: totalWidth)
                     .frame(maxHeight: .infinity)
-                }
+                    .transition(.opacity)
+            } else {
+                HStack(spacing: 0) {
+                    if showSideBySideSplit && workbench.isSplitSwapped {
+                        secondarySplitSlot(showSplit: showSideBySideSplit)
+                            .frame(width: secondaryWidth)
+                            .frame(maxHeight: .infinity)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
 
-                WorkspaceDocumentPaneView(
-                    pane: workbench.primaryPane,
-                    isSplitActive: showSplit,
-                    isFocused: !showSplit || workbench.auxiliaryMode != .none || workbench.focusedPaneID == .primary,
-                    isChromeHidden: isChromeHidden,
-                    pencilOnly: $pencilOnly,
-                    toolStore: toolStore,
-                    onFocus: {
-                        workbench.focusPane(.primary, workspaceStore: workspaceStore)
-                    },
-                    onSelectTab: { tab in
-                        workbench.primaryPane.selectTab(tab)
-                        workbench.focusPane(.primary, workspaceStore: workspaceStore)
-                        loadPairedTeXIfNeeded()
-                    },
-                    onCloseTab: { tab in
-                        workbench.closeTab(tab, in: .primary, workspaceStore: workspaceStore)
-                        loadPairedTeXIfNeeded()
-                    },
-                    onSplitSameDocument: {
-                        triggerSameDocumentDualSplit(preferredRatio: nil)
-                    },
-                    onOpenDocumentInThisPane: { node, page in
-                        openDocumentInPane(node, paneID: .primary, atPage: page)
-                    },
-                    onOpenDocumentInOtherPane: { node, page in
-                        openDocumentInPane(node, paneID: .secondary, atPage: page)
-                    },
-                    onShowFileImporter: {
-                        fileImportTargetPaneID = .primary
-                        showFileImporter = true
-                    },
-                    onShowPageNavigator: {
-                        navigatorPaneID = .primary
-                        navigatorInitialTab = .thumbnails
-                        showNavigatorSheet = true
-                    },
-                    onCloseSecondaryPane: nil,
-                    onPDFUpdated: { realignedCount in
-                        showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
-                    },
-                    onExtractSnippet: { image, doc, pageIdx in
-                        handleExtractedSnippet(image, for: doc, pageIndex: pageIdx)
+                        SplitRatioDividerView(
+                            splitRatio: $inspectorSplitRatio,
+                            isSwapped: workbench.isSplitSwapped,
+                            totalAvailableWidth: availableWidth,
+                            onResetToHalf: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    inspectorSplitRatio = 0.50
+                                }
+                                showToast("已恢复 50:50 对称比例")
+                            }
+                        )
+                        .frame(width: dividerWidth)
+                        .frame(maxHeight: .infinity)
                     }
-                )
-                .frame(width: primaryWidth)
-                .frame(maxHeight: .infinity)
 
-                if showSplit && !workbench.isSplitSwapped {
-                    SplitRatioDividerView(
-                        splitRatio: $inspectorSplitRatio,
-                        isSwapped: workbench.isSplitSwapped,
-                        totalAvailableWidth: availableWidth,
-                        onResetToHalf: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                inspectorSplitRatio = 0.50
-                            }
-                            showToast("已恢复 50:50 对称比例")
+                    WorkspaceDocumentPaneView(
+                        pane: workbench.primaryPane,
+                        isSplitActive: showSideBySideSplit,
+                        isFocused: !showSideBySideSplit || workbench.auxiliaryMode != .none || workbench.focusedPaneID == .primary,
+                        isChromeHidden: isChromeHidden,
+                        pencilOnly: $pencilOnly,
+                        toolStore: toolStore,
+                        onFocus: {
+                            workbench.focusPane(.primary, workspaceStore: workspaceStore)
+                        },
+                        onSelectTab: { tab in
+                            workbench.primaryPane.selectTab(tab)
+                            workbench.focusPane(.primary, workspaceStore: workspaceStore)
+                            loadPairedTeXIfNeeded()
+                            syncPlatformSnapshots()
+                        },
+                        onCloseTab: { tab in
+                            workbench.closeTab(tab, in: .primary, workspaceStore: workspaceStore)
+                            loadPairedTeXIfNeeded()
+                            syncPlatformSnapshots()
+                        },
+                        onSplitSameDocument: {
+                            triggerSameDocumentDualSplit(preferredRatio: nil)
+                        },
+                        onOpenDocumentInThisPane: { node, page in
+                            openDocumentInPane(node, paneID: .primary, atPage: page)
+                        },
+                        onOpenDocumentInOtherPane: { node, page in
+                            openDocumentInPane(node, paneID: .secondary, atPage: page)
+                        },
+                        onShowFileImporter: {
+                            fileImportTargetPaneID = .primary
+                            showFileImporter = true
+                        },
+                        onShowPageNavigator: {
+                            navigatorPaneID = .primary
+                            navigatorInitialTab = .thumbnails
+                            showNavigatorSheet = true
+                        },
+                        onCloseSecondaryPane: nil,
+                        onPDFUpdated: { realignedCount in
+                            showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
+                        },
+                        onExtractSnippet: { image, doc, pageIdx in
+                            handleExtractedSnippet(image, for: doc, pageIndex: pageIdx)
+                        },
+                        onPageScrolled: {
+                            syncPlatformSnapshots()
                         }
                     )
-                    .frame(width: dividerWidth)
+                    .frame(width: primaryWidth)
                     .frame(maxHeight: .infinity)
 
-                    secondarySplitSlot(showSplit: showSplit)
-                        .frame(width: secondaryWidth)
+                    if showSideBySideSplit && !workbench.isSplitSwapped {
+                        SplitRatioDividerView(
+                            splitRatio: $inspectorSplitRatio,
+                            isSwapped: workbench.isSplitSwapped,
+                            totalAvailableWidth: availableWidth,
+                            onResetToHalf: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    inspectorSplitRatio = 0.50
+                                }
+                                showToast("已恢复 50:50 对称比例")
+                            }
+                        )
+                        .frame(width: dividerWidth)
                         .frame(maxHeight: .infinity)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+
+                        secondarySplitSlot(showSplit: showSideBySideSplit)
+                            .frame(width: secondaryWidth)
+                            .frame(maxHeight: .infinity)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                .coordinateSpace(name: "splitWorkspace")
             }
-            .coordinateSpace(name: "splitWorkspace")
         }
     }
 
@@ -440,10 +469,12 @@ struct MainSplitView: View {
                     workbench.secondaryPane.selectTab(tab)
                     workbench.focusPane(.secondary, workspaceStore: workspaceStore)
                     loadPairedTeXIfNeeded()
+                    syncPlatformSnapshots()
                 },
                 onCloseTab: { tab in
                     workbench.closeTab(tab, in: .secondary, workspaceStore: workspaceStore)
                     loadPairedTeXIfNeeded()
+                    syncPlatformSnapshots()
                 },
                 onSplitSameDocument: {
                     workbench.alignSecondaryToNextPage()
@@ -473,14 +504,17 @@ struct MainSplitView: View {
                 },
                 onExtractSnippet: { image, doc, pageIdx in
                     handleExtractedSnippet(image, for: doc, pageIndex: pageIdx)
+                },
+                onPageScrolled: {
+                    syncPlatformSnapshots()
                 }
             )
         } else if let primaryDoc = workbench.primaryPane.selectedDocument ?? workspaceStore.selectedDocument {
-            auxiliaryPane(for: primaryDoc)
+            auxiliaryPane(for: primaryDoc, isPhoneFullWidth: false)
         }
     }
 
-    private func auxiliaryPane(for doc: DocumentNode) -> some View {
+    private func auxiliaryPane(for doc: DocumentNode, isPhoneFullWidth: Bool) -> some View {
         let auxModes: [WorkspaceInspectorMode] = [.companion, .scratchpad, .copilot]
         return VStack(spacing: 0) {
             if !isChromeHidden {
@@ -496,10 +530,14 @@ struct MainSplitView: View {
 
                     Spacer(minLength: StudyDesign.spacingXS)
 
-                    if workbench.secondaryPane.selectedDocument != nil {
+                    if isPhoneFullWidth || workbench.secondaryPane.selectedDocument != nil {
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                workbench.auxiliaryMode = .none
+                                if isPhoneFullWidth {
+                                    workbench.toggleAuxiliaryMode(.none)
+                                } else {
+                                    workbench.auxiliaryMode = .none
+                                }
                             }
                         } label: {
                             HStack(spacing: 4) {
@@ -510,7 +548,7 @@ struct MainSplitView: View {
                             }
                             .foregroundStyle(StudyDesign.accent(colorScheme))
                             .padding(.horizontal, 8)
-                            .frame(height: 28)
+                            .frame(height: 26)
                             .background(
                                 StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.20 : 0.10),
                                 in: Capsule(style: .continuous)
@@ -521,22 +559,24 @@ struct MainSplitView: View {
                         .buttonStyle(.plain)
                     }
 
-                    StudyIconButton(
-                        systemImage: "arrow.left.arrow.right",
-                        isActive: workbench.isSplitSwapped,
-                        accessibilityLabel: "交换左右窗口",
-                        size: 30
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                            workbench.swapPanes()
+                    if !isPhoneFullWidth {
+                        StudyIconButton(
+                            systemImage: "arrow.left.arrow.right",
+                            isActive: workbench.isSplitSwapped,
+                            accessibilityLabel: "交换左右窗口",
+                            size: 28
+                        ) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                workbench.swapPanes()
+                            }
                         }
                     }
 
                     StudyIconButton(
                         systemImage: "xmark",
                         accessibilityLabel: "关闭辅助面板",
-                        size: 30
+                        size: 28
                     ) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                             workbench.toggleAuxiliaryMode(.none)
@@ -544,7 +584,7 @@ struct MainSplitView: View {
                     }
                 }
                 .padding(.horizontal, StudyDesign.spacingS)
-                .frame(height: 40)
+                .frame(height: 34)
                 .background(StudyDesign.elevatedSurface(colorScheme))
                 .overlay(alignment: .bottom) {
                     Rectangle()
@@ -564,6 +604,11 @@ struct MainSplitView: View {
                     mountedRootURL: workspaceStore.mountedFolderURL,
                     onJumpToPage: { targetPage in
                         workbench.primaryPane.jumpToPage(targetPage)
+                        if isPhoneFullWidth {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                                workbench.toggleAuxiliaryMode(.none)
+                            }
+                        }
                     },
                     onClose: {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
@@ -602,6 +647,17 @@ struct MainSplitView: View {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                             isSidebarPresented = true
                         }
+                    },
+                    onCopyIUIPrompt: {
+                        let ctx = workspaceStore.activeContext
+                        GeminiBridge.copyTextToPasteboard(
+                            GeminiBridge.buildIUIPromptTemplate(
+                                documentTitle: ctx.documentTitle,
+                                pageLabel: ctx.pageLabel,
+                                snippet: ctx.effectiveSnippet
+                            )
+                        )
+                        showToast("已复制 IUI 讲解 Prompt")
                     }
                 )
             case .comparePDF, .none:
@@ -611,110 +667,253 @@ struct MainSplitView: View {
         .background(StudyDesign.elevatedSurface(colorScheme))
     }
 
-    // MARK: - Welcome Workspace
-
     private var emptyLaunchWorkspace: some View {
         ZStack {
             StudyOSGlassCanvasBackground()
-            VStack(spacing: StudyDesign.spacingXL) {
-                VStack(spacing: StudyDesign.spacingM) {
-                    Image(systemName: "books.vertical.fill")
-                        .font(.system(size: 40, weight: .medium))
-                        .foregroundStyle(StudyDesign.accent(colorScheme))
-                        .frame(width: 76, height: 76)
-                        .background(
-                            StudyDesign.accent(colorScheme).opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
-                        )
-                    Text("StudyOS 工作台")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("支持多文稿标签切换、25%–75% 窗口比例调节，以及同卷双窗口同步读写批注。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-
-                HStack(spacing: StudyDesign.spacingM) {
-                    Button { showFolderImporter = true } label: {
-                        Label("挂载资料库", systemImage: "folder.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, StudyDesign.spacingL)
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .tint(StudyDesign.accent(colorScheme))
-
-                    Button {
-                        fileImportTargetPaneID = .primary
-                        showFileImporter = true
-                    } label: {
-                        Label("导入文件", systemImage: "plus")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, StudyDesign.spacingL)
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-
-                    Button { showSettings = true } label: {
-                        Label("设置", systemImage: "gearshape")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, StudyDesign.spacingM)
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                }
-
-                if !workspaceStore.recents.isEmpty {
-                    VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
-                        Text("最近打开")
-                            .font(.caption.weight(.semibold))
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: StudyDesign.spacingXL) {
+                    VStack(spacing: StudyDesign.spacingM) {
+                        Image(systemName: "books.vertical.fill")
+                            .font(.system(size: 38, weight: .medium))
+                            .foregroundStyle(StudyDesign.accent(colorScheme))
+                            .frame(width: 72, height: 72)
+                            .background(
+                                StudyDesign.accent(colorScheme).opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
+                            )
+                        Text("StudyOS")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("iPadOS 与 iOS 通用学习工作台 · 多开双窗、桌面小组件与灵动岛实时专注。")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: StudyDesign.spacingS)], spacing: StudyDesign.spacingS) {
-                            ForEach(workspaceStore.recents.prefix(4)) { entry in
-                                Button { workspaceStore.openRecent(entry) } label: {
-                                    HStack(spacing: StudyDesign.spacingS) {
-                                        Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
-                                            .foregroundStyle(StudyDesign.accent(colorScheme))
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(entry.name)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text("第 \(entry.lastPageIndex + 1) 页")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 400)
+                    }
+
+                    ViewThatFits(in: .horizontal) {
+                        launchActionButtonsHorizontal
+                        launchActionButtonsVertical
+                    }
+
+                    if !workspaceStore.recents.isEmpty {
+                        VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+                            Text("最近打开")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: StudyDesign.spacingS)], spacing: StudyDesign.spacingS) {
+                                ForEach(workspaceStore.recents.prefix(4)) { entry in
+                                    Button { workspaceStore.openRecent(entry) } label: {
+                                        HStack(spacing: StudyDesign.spacingS) {
+                                            Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
+                                                .foregroundStyle(StudyDesign.accent(colorScheme))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(entry.name)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text("第 \(entry.lastPageIndex + 1) 页")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
                                         }
-                                        Spacer()
+                                        .padding(StudyDesign.spacingM)
+                                        .frame(minHeight: StudyDesign.minTapTarget)
+                                        .background(StudyOSGlassListRowSurface())
                                     }
-                                    .padding(StudyDesign.spacingM)
-                                    .frame(minHeight: StudyDesign.minTapTarget)
-                                    .background(StudyOSGlassListRowSurface())
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
+                        .frame(maxWidth: 520)
                     }
-                    .frame(maxWidth: 520)
                 }
+                .padding(horizontalSizeClass == .compact ? 22 : 36)
+                .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
+                .padding(horizontalSizeClass == .compact ? StudyDesign.spacingM : StudyDesign.spacingXL)
             }
-            .padding(36)
-            .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
-            .padding(StudyDesign.spacingXL)
         }
     }
 
-    // MARK: - Actions & Lifecycle
+    private var launchActionButtonsHorizontal: some View {
+        HStack(spacing: StudyDesign.spacingM) {
+            Button { showFolderImporter = true } label: {
+                Label("挂载资料库", systemImage: "folder.badge.plus")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, StudyDesign.spacingL)
+                    .frame(minHeight: StudyDesign.minTapTarget)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(StudyDesign.accent(colorScheme))
+
+            Button {
+                fileImportTargetPaneID = .primary
+                showFileImporter = true
+            } label: {
+                Label("导入文件", systemImage: "plus")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, StudyDesign.spacingL)
+                    .frame(minHeight: StudyDesign.minTapTarget)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+
+            Button { showSettings = true } label: {
+                Label("设置", systemImage: "gearshape")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, StudyDesign.spacingM)
+                    .frame(minHeight: StudyDesign.minTapTarget)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+        }
+    }
+
+    private var launchActionButtonsVertical: some View {
+        VStack(spacing: StudyDesign.spacingS) {
+            Button { showFolderImporter = true } label: {
+                Label("挂载资料库", systemImage: "folder.badge.plus")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(StudyDesign.accent(colorScheme))
+
+            HStack(spacing: StudyDesign.spacingS) {
+                Button {
+                    fileImportTargetPaneID = .primary
+                    showFileImporter = true
+                } label: {
+                    Label("导入文件", systemImage: "plus")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+
+                Button { showSettings = true } label: {
+                    Label("设置", systemImage: "gearshape")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+            }
+        }
+    }
+
+    private func startLiveFocusSession(durationMinutes: Int?) {
+        let doc = activeDocument
+        let msg = liveActivity.startFocusSession(
+            documentTitle: doc?.name ?? "StudyOS 自习",
+            documentKey: doc?.logicalKey ?? "",
+            subjectShortName: doc?.subject.shortName ?? "自习",
+            currentPage: max(1, focusedPane.currentPageIndex + 1),
+            totalPages: max(1, focusedPane.currentTotalPages, workspaceStore.activeContext.totalPages),
+            durationMinutes: durationMinutes
+        )
+        showToast(msg)
+    }
+
+    private func syncPlatformSnapshots(includeSpotlight: Bool = false) {
+        let doc = activeDocument
+        let currentPage = max(1, focusedPane.currentPageIndex + 1)
+        let totalPages = max(1, focusedPane.currentTotalPages, workspaceStore.activeContext.totalPages)
+
+        let bookmarkEntries = workspaceStore.bookmarks.prefix(8).map { bm in
+            StudyWidgetBookmarkEntry(
+                id: bm.id.uuidString,
+                documentKey: bm.stableKey,
+                documentTitle: bm.documentTitle,
+                subjectShortName: bm.subject.shortName,
+                pageIndex: bm.pageIndex,
+                note: bm.note.isEmpty ? bm.anchorLabel : bm.note
+            )
+        }
+
+        let allDocs = workspaceStore.allLibraryDocuments()
+        let snapshot = StudyWidgetSnapshot(
+            activeDocumentKey: doc?.logicalKey ?? (workspaceStore.recents.first?.documentKey ?? ""),
+            activeDocumentTitle: doc?.name ?? (workspaceStore.recents.first?.name ?? "暂无最近文稿"),
+            activeSubjectShortName: doc?.subject.shortName ?? "学习",
+            currentPage: currentPage,
+            totalPages: totalPages,
+            totalLibraryCount: allDocs.count,
+            bookmarks: Array(bookmarkEntries),
+            isFocusActive: liveActivity.isFocusActive,
+            focusStartedAt: liveActivity.startedAt,
+            focusTargetEndAt: liveActivity.targetEndAt,
+            updatedAt: Date()
+        )
+        StudyWidgetStore.shared.saveSnapshot(snapshot, reloadWidgets: true)
+        StudyQuickActionManager.refreshShortcutItems(
+            recents: workspaceStore.recents,
+            bookmarkCount: workspaceStore.bookmarks.count
+        )
+
+        if let doc, liveActivity.isFocusActive {
+            liveActivity.updateLiveDocumentProgress(
+                documentTitle: doc.name,
+                documentKey: doc.logicalKey,
+                subjectShortName: doc.subject.shortName,
+                currentPage: currentPage,
+                totalPages: totalPages
+            )
+        }
+
+        if includeSpotlight {
+            StudySpotlightIndexer.indexLibraryAndBookmarks(
+                documents: allDocs,
+                bookmarks: workspaceStore.bookmarks,
+                recents: workspaceStore.recents
+            )
+        }
+    }
+
+    private func handleDeepLinkURL(_ url: URL) {
+        guard let action = StudyDeepLink.parse(url) else { return }
+        switch action {
+        case .continueLastReading:
+            if let recent = workspaceStore.recents.first {
+                workspaceStore.openRecent(recent)
+                workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
+            }
+        case .openBookmarks:
+            sidebarTab = .bookmarks
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                isSidebarPresented = true
+            }
+        case .openDocument(let logicalKey, let pageIndex):
+            if let node = workspaceStore.findDocumentNode(logicalKey: logicalKey) {
+                openDocumentInPane(node, paneID: .primary, atPage: pageIndex)
+            }
+        case .focusSession(let command, let minutes):
+            switch command {
+            case "stop":
+                liveActivity.stopFocusSession()
+                showToast("已结束专注计时")
+            case "toggle":
+                if liveActivity.isFocusActive {
+                    liveActivity.stopFocusSession()
+                    showToast("已结束专注计时")
+                } else {
+                    startLiveFocusSession(durationMinutes: minutes)
+                }
+            default:
+                startLiveFocusSession(durationMinutes: minutes)
+            }
+        }
+    }
 
     private func openDocumentInPane(_ node: DocumentNode, paneID: WorkspacePaneID, atPage initialPage: Int?) {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             workbench.openDocument(node, in: paneID, atPage: initialPage, workspaceStore: workspaceStore)
         }
         loadPairedTeXIfNeeded()
+        syncPlatformSnapshots()
     }
 
     private func triggerSameDocumentDualSplit(preferredRatio: Double?) {
@@ -729,7 +928,7 @@ struct MainSplitView: View {
             pages = workbench.splitCurrentDocumentForReadingAndAnswering(workspaceStore: workspaceStore)
         }
         if let pages {
-            showToast("已同卷双开：左 P.\(pages.leftPage) 读原文 · 右 P.\(pages.rightPage) 写题")
+            showToast("已双开：左 P.\(pages.leftPage) · 右 P.\(pages.rightPage)")
         }
     }
 
@@ -773,7 +972,7 @@ struct MainSplitView: View {
                 workbench.auxiliaryMode = .scratchpad
                 workbench.isSplitActive = true
             }
-            showToast("已摘录至演算草稿本")
+            showToast("已摘录至演算草稿")
         } else {
             showToast("摘录保存失败，请重试")
         }
@@ -789,6 +988,12 @@ struct MainSplitView: View {
         }
         workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
         loadPairedTeXIfNeeded()
+        liveActivity.reconcileExistingActivities()
+        syncPlatformSnapshots(includeSpotlight: true)
+
+        if let pendingURL = StudyWidgetStore.shared.consumePendingURLCommand() {
+            handleDeepLinkURL(pendingURL)
+        }
 
         if backgroundAutoSync {
             googleDriveSync.startNetworkMonitor(authService: googleDriveAuth, workspaceStore: workspaceStore)
@@ -807,6 +1012,10 @@ struct MainSplitView: View {
         switch newPhase {
         case .active:
             workspaceStore.rescanWorkspace()
+            liveActivity.reconcileExistingActivities()
+            if let pendingURL = StudyWidgetStore.shared.consumePendingURLCommand() {
+                handleDeepLinkURL(pendingURL)
+            }
             if backgroundAutoSync && googleDriveAuth.isSignedIn && !googleDriveSync.isSyncing {
                 Task { @MainActor in
                     await googleDriveSync.performSilentDeltaSync(authService: googleDriveAuth, workspaceStore: workspaceStore)
@@ -819,6 +1028,7 @@ struct MainSplitView: View {
         case .inactive, .background:
             workbench.flushAllPendingSaves()
             DrawingStore.shared.flushMetadataImmediately()
+            syncPlatformSnapshots()
             if backgroundAutoSync, googleDriveAuth.isSignedIn {
                 var pagesByDocKey: [String: (doc: DocumentNode, pages: Set<Int>)] = [:]
                 for pane in [workbench.primaryPane, workbench.secondaryPane] {
@@ -869,16 +1079,6 @@ struct MainSplitView: View {
         pairedTeXOutline = TeXParser.parseOutline(from: source)
     }
 
-    private func copyCurrentTeXSection() {
-        if pairedTeXContent.isEmpty { loadPairedTeXIfNeeded() }
-        guard !pairedTeXContent.isEmpty else { showToast("未找到配对 .tex 源码"); return }
-        let ctx = workspaceStore.activeContext
-        let frac = ctx.totalPages > 0 ? Double(ctx.pageIndex) / Double(max(1, ctx.totalPages)) : 0.0
-        let snippet = TeXParser.extractSectionSnippet(from: pairedTeXContent, matchingPageText: ctx.effectiveSnippet, fallbackFraction: frac)
-        GeminiBridge.copyTextToPasteboard("【\(ctx.documentTitle) · \(ctx.pageLabel) · LaTeX 源码】\n请结合以下源码讲解核心思路或生成变式：\n\n```latex\n\(snippet)\n```")
-        showToast("已复制章节 .tex 源码")
-    }
-
     private func copyCurrentPageReference(for doc: DocumentNode, intent: String? = nil, includePreviousPage: Bool = false) {
         let activePane = focusedPane
         let pageIdx = activePane.currentPageIndex
@@ -908,7 +1108,7 @@ struct MainSplitView: View {
         if doc.kind == .pdf {
             workbench.flushAllPendingSaves()
             if googleDriveAuth.isSignedIn {
-                showToast("已复制位置，正在快速同步笔迹…")
+                showToast("已复制定位，正在同步笔迹…")
                 Task { @MainActor in
                     var targetPages: Set<Int> = (includePreviousPage && pageIdx > 0) ? [pageIdx - 1, pageIdx] : [max(0, pageIdx)]
                     if workbench.isSamePDFDualEditing {
@@ -926,10 +1126,10 @@ struct MainSplitView: View {
                         timeoutSeconds: 5.0
                     )
                     switch outcome {
-                    case .uploaded: showToast("已复制位置并同步笔迹：\(ref)")
-                    case .skipped: showToast("已复制（笔迹已是最新）：\(ref)")
-                    case .timedOut: showToast("已复制位置，同步超时转为后台继续")
-                    case .failed: showToast("已复制位置，笔迹同步失败，稍后重试")
+                    case .uploaded: showToast("已复制并同步：\(ref)")
+                    case .skipped: showToast("已复制：\(ref)")
+                    case .timedOut: showToast("已复制定位，后台继续同步")
+                    case .failed: showToast("已复制定位，笔迹待联网补传")
                     }
                 }
                 return
@@ -944,7 +1144,7 @@ struct MainSplitView: View {
         case .pdf:
             if let image = focusedPane.pdfController.renderCurrentPageSnapshot() {
                 GeminiBridge.copyImageToPasteboard(image)
-                showToast("已复制当前窗口页图，粘贴到 Gemini 即可")
+                showToast("已复制当前页图")
             } else {
                 showToast("生成页图失败")
             }
@@ -975,18 +1175,6 @@ struct MainSplitView: View {
             )
         )
         showToast("已复制提问模板")
-    }
-
-    private func copyIUIPrompt() {
-        let ctx = workspaceStore.activeContext
-        GeminiBridge.copyTextToPasteboard(
-            GeminiBridge.buildIUIPrompt(
-                documentTitle: ctx.documentTitle,
-                pageLabel: ctx.pageLabel,
-                snippet: ctx.effectiveSnippet
-            )
-        )
-        showToast("已复制 IUI 讲解 Prompt")
     }
 
     private func shareCurrentPage() {
@@ -1124,8 +1312,6 @@ struct MainSplitView: View {
 #endif
 }
 
-// MARK: - Isolated Per-Pane Document Container (Prevents Cross-Pane Re-render Cascade)
-
 private struct WorkspaceDocumentPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
@@ -1148,10 +1334,15 @@ private struct WorkspaceDocumentPaneView: View {
     let onCloseSecondaryPane: (() -> Void)?
     let onPDFUpdated: (Int) -> Void
     let onExtractSnippet: (UIImage, DocumentNode, Int) -> Void
+    let onPageScrolled: () -> Void
+
+    private var shouldShowTabStrip: Bool {
+        !isChromeHidden && (isSplitActive || pane.tabs.count > 1)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if !isChromeHidden && !pane.tabs.isEmpty {
+            if shouldShowTabStrip {
                 MultiDocPaneTabHeader(
                     pane: pane,
                     isSplitActive: isSplitActive,
@@ -1208,6 +1399,7 @@ private struct WorkspaceDocumentPaneView: View {
                     requestedPageIndex: pane.requestedPageIndex,
                     isFocusedPane: isFocused,
                     onPageLocationChanged: { pageIdx, total, pageText in
+                        let didChangePage = pane.currentPageIndex != pageIdx
                         pane.recordScrollPageChange(
                             pageIndex: pageIdx,
                             totalPages: total,
@@ -1215,6 +1407,9 @@ private struct WorkspaceDocumentPaneView: View {
                             for: doc.logicalKey
                         )
                         workspaceStore.recordRecentPage(for: doc, pageIndex: pageIdx)
+                        if didChangePage {
+                            onPageScrolled()
+                        }
                     },
                     onSelectionTextChanged: { selectedText in
                         pane.recordSelectionChange(selectedText, for: doc.logicalKey)

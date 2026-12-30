@@ -4,7 +4,7 @@ import UIKit
 
 enum GeminiBridge {
     /// Composites a PDFPage and its aligned PKDrawing overlay into a memory-safe, upright PNG UIImage.
-    /// Automatically caps the longest pixel edge to `maxDimension` to keep RAM usage safe on iPad.
+    /// Automatically caps the longest pixel edge to `maxDimension` to keep RAM usage safe on iPad and iPhone.
     static func renderAnnotatedPDFPage(
         page: PDFPage,
         drawing: PKDrawing,
@@ -29,11 +29,9 @@ enum GeminiBridge {
             let image = renderer.image { rendererContext in
                 let cg = rendererContext.cgContext
 
-                // Crisp white paper background
                 cg.setFillColor(UIColor.white.cgColor)
                 cg.fill(CGRect(origin: .zero, size: targetSize))
 
-                // Draw PDF page right-side up in CoreGraphics coordinate space
                 cg.saveGState()
                 cg.translateBy(x: 0, y: targetSize.height)
                 cg.scaleBy(x: targetScale, y: -targetScale)
@@ -41,7 +39,6 @@ enum GeminiBridge {
                 page.draw(with: .cropBox, to: cg)
                 cg.restoreGState()
 
-                // Overlay PencilKit strokes aligned to the same page frame
                 if !drawing.strokes.isEmpty, canvasSize.width > 1, canvasSize.height > 1 {
                     let inkScale = targetSize.width / canvasSize.width
                     let inkImage = drawing.image(
@@ -64,11 +61,21 @@ enum GeminiBridge {
     }
 
     static let iuiSystemPrompt: String = """
-    请根据下面的学习资料，用简洁的中文生成一张自包含的交互式学习卡片。
-    要求：
-    1. 直接输出可被离线 <intelligent-ui> 运行时渲染的原始 IUI 标记（例如 <card>、<section>、<callout>、<steps>、<quiz> 等），不要附加多余寒暄或解释。
-    2. 结构清晰：先提炼核心概念/解题结论，再给分步思路（<steps>）、易错提醒（<callout>）与 1~2 道随堂自测（<quiz>）。
-    3. 不要引用外部图片、脚本或网络链接；内容紧凑，适合 iPad 单屏阅读与复习。
+    请根据以下学习资料，生成一张可被 StudyOS 离线 <intelligent-ui> 引擎直接渲染的可交互学习卡片（使用简体中文）。
+    输出规则（严格遵守）：
+    1. 直接输出混合 Markdown 与 IUI 标签的原始标记，不要用 ``` 代码围栏包住整篇回复，不要附加多余寒暄。
+    2. 响应式状态与控制流：
+       - <state name="showAns" value={false} />、<derive name="done" value={...} />
+       - {#if showAns}...{:else}...{/if}、{#each items as item, i (item.id)}...{/each}
+       - 双向绑定与事件：bind:value={x}、on:click={showAns = !showAns}
+    3. 布局与文本标签：
+       - <card variant="soft|outline|elevated">、<row>、<grid columns={2}>、<divider />
+       - <title>、<text>、<badge>、<list>
+    4. 预设与交互组件：
+       - 展示：<Stat>、<Chart>、<DataTable>、<CodeBlock>
+       - 交互：<Tabs>、<Accordion>、<Collapsible>、<Button>、<Input>、<Slider>、<Switch>、<Progress>
+    5. 严禁使用 <script>、<iframe>、<query>、任何外部 URL 或外链图片；不要编造未列出的自定义标签。
+    6. 内容聚焦核心概念拆解、易错对比与 1~2 道可点击切换答案的自测小练习，紧凑适合 iPad 与 iPhone 阅读。
     """
 
     static func buildPromptTemplate(
@@ -91,41 +98,115 @@ enum GeminiBridge {
         pageLabel: String,
         snippet: String
     ) -> String {
-        var text = "\(iuiSystemPrompt)\n\n【\(documentTitle) · \(pageLabel)】"
+        buildIUIPromptTemplate(
+            documentTitle: documentTitle,
+            pageLabel: pageLabel,
+            snippet: snippet
+        )
+    }
+
+    static func buildIUIPromptTemplate(
+        documentTitle: String,
+        pageLabel: String,
+        snippet: String,
+        instruction: String = "请围绕本页核心考点生成一张可交互学习卡片（包含概念拆解、易错对比或自测小练习）。"
+    ) -> String {
+        var text = "\(iuiSystemPrompt)\n\n【\(documentTitle) · \(pageLabel)】\n任务：\(instruction)"
         let trimmed = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             let capped = String(trimmed.prefix(1500))
-            text += "\n\n参考内容：\n\(capped)"
+            text += "\n\n当前页参考文本：\n\(capped)"
         }
         return text
     }
 
+    static func readTextFromPasteboard() -> String? {
+        guard let raw = UIPasteboard.general.string,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
     static func sanitizeIUIMarkup(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```") else {
+        stripCodeFenceIfWrapped(raw)
+    }
+
+    /// Strips a single outer Markdown code fence (e.g. ```iui ... ```) when the entire text is wrapped by it.
+    static func stripCodeFenceIfWrapped(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```") else { return trimmed }
+
+        let lines = trimmed
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        if lines.count == 1 {
+            guard trimmed.hasSuffix("```"), trimmed.count >= 6 else { return trimmed }
+            let inner = String(trimmed.dropFirst(3).dropLast(3))
+            if inner.contains("```") { return trimmed }
+            return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let firstLine = lines[0]
+        let fenceLen = firstLine.prefix(while: { $0 == "`" }).count
+        guard fenceLen >= 3 else { return trimmed }
+        let fencePrefix = String(repeating: "`", count: fenceLen)
+
+        let lastLineTrimmed = lines[lines.count - 1].trimmingCharacters(in: .whitespaces)
+        guard lastLineTrimmed.hasPrefix(fencePrefix),
+              lastLineTrimmed.allSatisfy({ $0 == "`" }),
+              lastLineTrimmed.count >= fenceLen else {
             return trimmed
         }
 
-        let afterOpen = trimmed.dropFirst(3)
-        let inner: Substring
-        if let newlineIndex = afterOpen.firstIndex(where: { $0.isNewline }) {
-            let bodyStart = afterOpen.index(after: newlineIndex)
-            let body = afterOpen[bodyStart...]
-            guard body.count >= 3 else { return trimmed }
-            inner = body.dropLast(3)
-        } else {
-            guard afterOpen.count >= 3 else { return "" }
-            inner = afterOpen.dropLast(3)
+        for idx in 1..<(lines.count - 1) {
+            let candidate = lines[idx].trimmingCharacters(in: .whitespaces)
+            if candidate.hasPrefix(fencePrefix),
+               candidate.allSatisfy({ $0 == "`" }),
+               candidate.count >= fenceLen {
+                return trimmed
+            }
         }
 
-        return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+        return lines[1..<(lines.count - 1)]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func containsIUIMarkup(_ text: String) -> Bool {
+        let markers = [
+            "<card",
+            "<state",
+            "<derive",
+            "<Tabs",
+            "<Accordion",
+            "<Collapsible",
+            "<Stat",
+            "<Chart",
+            "<DataTable",
+            "<CodeBlock",
+            "<Button",
+            "<Input",
+            "<Slider",
+            "<Switch",
+            "<Progress",
+            "<grid",
+            "{#if ",
+            "{#each ",
+            "bind:value=",
+            "on:click="
+        ]
+        return markers.contains { text.contains($0) }
     }
 
     static func copyTextToPasteboard(_ text: String) {
         UIPasteboard.general.string = text
     }
 
-    /// Presents UIActivityViewController safely on iPadOS with a properly anchored popover.
+    /// Presents UIActivityViewController safely on iOS & iPadOS with a properly anchored popover.
     @MainActor
     static func presentShareSheet(items: [Any], sourceView: UIView? = nil) {
         guard !items.isEmpty else { return }

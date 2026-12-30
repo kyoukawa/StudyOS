@@ -1,16 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// Unified adaptive minimalist single top bar tuned for multi-document tabs and dual-window editing.
-/// Left: sidebar toggle + active window page navigator pill + silent sync dot.
-/// Center: embedded StudyFloatingInkBar routed to the currently focused window.
-/// Right: one-tap Same-PDF Dual-Split / Flexible Ratio Menu + compact Auxiliary menu + Bookmark + More.
 struct UnifiedReaderTopBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
+    @ObservedObject private var liveActivity = StudyLiveActivityController.shared
 
     @ObservedObject var workbench: MultiDocWorkbenchController
     @ObservedObject var pdfController: PDFReaderController
@@ -18,30 +15,27 @@ struct UnifiedReaderTopBar: View {
     @Binding var isSidebarPresented: Bool
     @Binding var splitRatio: Double
     let showPairedTeXSource: Bool
-    let hasTeXOutline: Bool
     let pencilOnly: Bool
 
     let onSplitSameDocument: (Double?) -> Void
-    let onOpenInSecondaryPane: (DocumentNode, Int?) -> Void
+    let onOpenDocumentInPrimaryPane: (DocumentNode, Int?) -> Void
+    let onShowFileImporter: () -> Void
     let onAlignSecondaryNextPage: () -> Void
     let onSwapSplitPanes: () -> Void
     let onCloseSplit: () -> Void
     let onShowNavigator: () -> Void
     let onToggleTeX: () -> Void
-    let onOpenScratchPage: () -> Void
     let onTogglePencilOnly: () -> Void
     let onShowShiftPopover: () -> Void
     let onClearPage: () -> Void
     let onHideChrome: () -> Void
     let onManualSync: () -> Void
     let onShowSettings: () -> Void
-    let onCopyReference: (DocumentNode, String?, Bool) -> Void
+    let onStartFocusSession: (Int?) -> Void
+    let onStopFocusSession: () -> Void
+    let onCopyReference: (DocumentNode) -> Void
     let onCopyImage: () -> Void
-    let onCopyTeXSection: () -> Void
     let onShare: () -> Void
-    let onCopyPromptTemplate: () -> Void
-    let onCopyText: () -> Void
-    let onCopyIUIPrompt: () -> Void
     let onShowInteractiveCard: () -> Void
     let onShowToast: (String) -> Void
 
@@ -70,10 +64,19 @@ struct UnifiedReaderTopBar: View {
         return .idle
     }
 
+    private var shouldShowSyncIndicator: Bool {
+        switch syncDotState {
+        case .syncing, .pending, .error:
+            return true
+        case .idle, .updated:
+            return false
+        }
+    }
+
     private var syncStatusDescription: String {
         switch syncDotState {
         case .syncing: return "正在后台同步…"
-        case .pending: return "有笔迹待补传，联网后自动同步"
+        case .pending: return "有笔迹待补传，点此立即同步"
         case .error: return googleDriveSync.errorMessage ?? kbSyncService.errorMessage ?? "同步出错，点此重试"
         case .updated: return "已与云端保持最新"
         case .idle: return "本地资料库已就绪"
@@ -88,21 +91,27 @@ struct UnifiedReaderTopBar: View {
         return isLeftFocused ? "左" : "右"
     }
 
+    private var isSingleTabUnsplit: Bool {
+        !workbench.isSplitActive && workbench.primaryPane.tabs.count <= 1
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let isCompact = width < 1060
-            let isVeryCompact = width < 800
+            let isPhoneWidth = width < 580
+            let isCompact = width < 1040
+            let isVeryCompact = width < 780
 
             HStack(spacing: StudyDesign.spacingXS) {
-                leftCluster(isCompact: isCompact)
+                leftCluster(isCompact: isCompact, isPhoneWidth: isPhoneWidth)
 
                 Spacer(minLength: StudyDesign.spacingXS)
 
-                if let doc = activeDocument, doc.kind == .pdf, !showPairedTeXSource {
+                if !isPhoneWidth, let doc = activeDocument, doc.kind == .pdf, !showPairedTeXSource {
                     StudyFloatingInkBar(
                         toolStore: toolStore,
                         compact: isCompact,
+                        embeddedInBar: true,
                         onUndo: { pdfController.undo() },
                         onRedo: { pdfController.redo() },
                         onShowToast: onShowToast
@@ -112,13 +121,13 @@ struct UnifiedReaderTopBar: View {
                     Spacer(minLength: StudyDesign.spacingXS)
                 }
 
-                rightCluster(isCompact: isCompact, isVeryCompact: isVeryCompact)
+                rightCluster(isVeryCompact: isVeryCompact, isPhoneWidth: isPhoneWidth)
             }
             .padding(.horizontal, StudyDesign.spacingS)
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 52, maxHeight: 52)
+            .frame(minHeight: 48, maxHeight: 48)
         }
-        .frame(height: 52)
+        .frame(height: 48)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -127,16 +136,14 @@ struct UnifiedReaderTopBar: View {
         }
     }
 
-    // MARK: - Left Cluster
-
     @ViewBuilder
-    private func leftCluster(isCompact: Bool) -> some View {
-        HStack(spacing: StudyDesign.spacingXS) {
+    private func leftCluster(isCompact: Bool, isPhoneWidth: Bool) -> some View {
+        HStack(spacing: 4) {
             StudyIconButton(
                 systemImage: "sidebar.left",
                 isActive: isSidebarPresented,
                 accessibilityLabel: "展开或收起侧边栏",
-                size: 36
+                size: 34
             ) {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                     isSidebarPresented.toggle()
@@ -151,24 +158,34 @@ struct UnifiedReaderTopBar: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .frame(maxWidth: 160, alignment: .leading)
+                        .frame(maxWidth: 150, alignment: .leading)
                         .padding(.horizontal, StudyDesign.spacingXS)
                 }
 
-                Button {
-                    if syncDotState == .error || syncDotState == .pending {
-                        onManualSync()
-                    } else {
-                        onShowToast(syncStatusDescription)
-                    }
-                } label: {
-                    StudyStatusDot(state: syncDotState, size: 7)
-                        .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
-                        .contentShape(Rectangle())
+                if isSingleTabUnsplit && !isPhoneWidth {
+                    singleModeNewTabMenu(currentDoc: doc)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("同步状态：\(syncStatusDescription)")
-                .help(syncStatusDescription)
+
+                if liveActivity.isFocusActive, let started = liveActivity.startedAt {
+                    focusLivePill(startedAt: started, targetEndAt: liveActivity.targetEndAt)
+                }
+
+                if shouldShowSyncIndicator {
+                    Button {
+                        if syncDotState == .error || syncDotState == .pending {
+                            onManualSync()
+                        } else {
+                            onShowToast(syncStatusDescription)
+                        }
+                    } label: {
+                        StudyStatusDot(state: syncDotState, size: 7)
+                            .frame(minWidth: 32, minHeight: StudyDesign.minTapTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("同步状态：\(syncStatusDescription)")
+                    .help(syncStatusDescription)
+                }
             } else {
                 Text("StudyOS")
                     .font(.subheadline.weight(.semibold))
@@ -178,15 +195,56 @@ struct UnifiedReaderTopBar: View {
         }
     }
 
+    private func focusLivePill(startedAt: Date, targetEndAt: Date?) -> some View {
+        Menu {
+            Button {
+                onStartFocusSession(25)
+            } label: {
+                Label("重置 25 分钟番茄专注", systemImage: "arrow.clockwise")
+            }
+            Button {
+                onStartFocusSession(45)
+            } label: {
+                Label("切换 45 分钟套卷限时", systemImage: "clock")
+            }
+            Divider()
+            Button(role: .destructive, action: onStopFocusSession) {
+                Label("结束灵动岛专注", systemImage: "xmark.circle")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "timer")
+                    .font(.system(size: 11, weight: .semibold))
+                if let end = targetEndAt, end > startedAt {
+                    Text(timerInterval: startedAt...end, countsDown: true)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .frame(maxWidth: 44)
+                } else {
+                    Text(timerInterval: startedAt...startedAt.addingTimeInterval(12 * 3600), countsDown: false)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .frame(maxWidth: 44)
+                }
+            }
+            .foregroundStyle(StudyDesign.accent(colorScheme))
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(
+                StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.20 : 0.10),
+                in: Capsule(style: .continuous)
+            )
+            .frame(minHeight: StudyDesign.minTapTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("灵动岛专注计时运行中")
+    }
+
     private var navigatorPill: some View {
         let currentPage = max(1, activePageIndex + 1)
         let totalPages = max(1, activeTotalPages)
 
         return Button(action: onShowNavigator) {
-            HStack(spacing: 5) {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(StudyDesign.accent(colorScheme))
+            HStack(spacing: 4) {
                 if let sideTag = focusedSideShortTag {
                     Text(sideTag)
                         .font(.caption2.weight(.bold))
@@ -197,85 +255,144 @@ struct UnifiedReaderTopBar: View {
                     .foregroundStyle(.primary)
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(height: 32)
             .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
             .overlay {
                 Capsule(style: .continuous)
                     .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
             }
-            .frame(minHeight: StudyDesign.minTapTarget)
+            .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("打开目录、缩略图与视图选项，当前第 \(currentPage) 页，共 \(totalPages) 页")
-        .help("目录 / 缩略图 / 视图选项")
+        .accessibilityLabel("打开目录与缩略图，当前第 \(currentPage) 页，共 \(totalPages) 页")
+        .help("目录与页面跳转")
     }
 
-    // MARK: - Right Cluster
+    private func singleModeNewTabMenu(currentDoc: DocumentNode) -> some View {
+        let recentEntries = workspaceStore.recents.filter {
+            let key = $0.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)
+            return key != currentDoc.logicalKey
+        }
+
+        return Menu {
+            if !recentEntries.isEmpty {
+                Section("新开标签 · 最近打开") {
+                    ForEach(recentEntries.prefix(6)) { entry in
+                        let key = entry.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)
+                        if let node = workspaceStore.findDocumentNode(logicalKey: key) {
+                            Button {
+                                onOpenDocumentInPrimaryPane(node, entry.lastPageIndex)
+                            } label: {
+                                Label(entry.name, systemImage: node.kind.iconName)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    isSidebarPresented = true
+                }
+            } label: {
+                Label("从资料库选择…", systemImage: "books.vertical")
+            }
+
+            Button(action: onShowFileImporter) {
+                Label("导入外部文件…", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.secondary)
+                .frame(width: 30, height: 30)
+                .background(StudyDesign.mutedFill(colorScheme), in: Circle())
+                .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("新开文稿标签")
+        .help("新开文稿标签")
+    }
 
     @ViewBuilder
-    private func rightCluster(isCompact: Bool, isVeryCompact: Bool) -> some View {
+    private func rightCluster(isVeryCompact: Bool, isPhoneWidth: Bool) -> some View {
         if let doc = activeDocument {
-            HStack(spacing: StudyDesign.spacingXS) {
-                splitAndRatioControl(for: doc, showTextLabel: !isVeryCompact)
+            let isBookmarked = workspaceStore.isBookmarked(
+                documentKey: doc.logicalKey,
+                pageIndex: activePageIndex
+            )
 
-                auxiliaryToolsMenu(for: doc)
-
-                let isSaved = workspaceStore.isBookmarked(
-                    documentKey: doc.logicalKey,
-                    pageIndex: activePageIndex
-                )
-                StudyIconButton(
-                    systemImage: isSaved ? "bookmark.fill" : "bookmark",
-                    isActive: isSaved,
-                    activeColor: StudyDesign.warning,
-                    accessibilityLabel: isSaved ? "取消收藏当前页" : "收藏当前页",
-                    size: 36
-                ) {
-                    let shortAnchor = String(workspaceStore.activeContext.effectiveSnippet.prefix(40))
-                    let saved = workspaceStore.toggleBookmark(
-                        for: doc,
-                        pageIndex: activePageIndex,
-                        anchorLabel: shortAnchor
-                    )
-                    onShowToast(saved ? "已收藏到书签" : "已取消收藏")
+            HStack(spacing: 4) {
+                if isPhoneWidth {
+                    phoneCompanionToggle(for: doc)
+                } else {
+                    splitAndRatioControl(for: doc, showTextLabel: !isVeryCompact)
                 }
+
+                AILocatorMenuButton(
+                    onCopyReference: { onCopyReference(doc) },
+                    onCopyImage: onCopyImage,
+                    onShowInteractiveCard: onShowInteractiveCard,
+                    onShare: onShare
+                )
 
                 MoreMenuButton(
                     doc: doc,
+                    isBookmarked: isBookmarked,
+                    isFocusActive: liveActivity.isFocusActive,
+                    activeAuxiliaryMode: workbench.isSplitActive ? workbench.auxiliaryMode : .none,
                     showPairedTeXSource: showPairedTeXSource,
-                    hasTeXOutline: hasTeXOutline,
                     pencilOnly: pencilOnly,
                     isContinuousScroll: pdfController.isContinuousScroll,
-                    lastSyncTimestamp: workspaceStore.lastSyncTimestamp ?? googleDriveSync.lastSyncAt,
+                    onToggleBookmark: {
+                        let shortAnchor = String(workspaceStore.activeContext.effectiveSnippet.prefix(40))
+                        let saved = workspaceStore.toggleBookmark(
+                            for: doc,
+                            pageIndex: activePageIndex,
+                            anchorLabel: shortAnchor
+                        )
+                        onShowToast(saved ? "已收藏本页" : "已取消收藏")
+                    },
+                    onStartFocus25: { onStartFocusSession(25) },
+                    onStopFocus: { onStopFocusSession() },
+                    onHideChrome: onHideChrome,
+                    onToggleAuxiliary: { mode in
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            workbench.toggleAuxiliaryMode(mode)
+                        }
+                    },
                     onToggleTeX: onToggleTeX,
-                    onShowNavigator: onShowNavigator,
-                    onOpenScratchPage: onOpenScratchPage,
-                    onTogglePencilOnly: onTogglePencilOnly,
                     onToggleScrollMode: {
                         pdfController.toggleScrollMode()
                         onShowToast(pdfController.isContinuousScroll ? "已切换连续滚动" : "已切换单页翻页")
                     },
-                    onZoomToFit: {
-                        pdfController.zoomToFit()
-                        onShowToast("已适应窗口宽度")
-                    },
+                    onTogglePencilOnly: onTogglePencilOnly,
                     onShowShiftPopover: onShowShiftPopover,
                     onClearPage: onClearPage,
-                    onHideChrome: onHideChrome,
                     onManualSync: onManualSync,
-                    onShowSettings: onShowSettings,
-                    onCopyReference: { intent, prev in onCopyReference(doc, intent, prev) },
-                    onCopyImage: onCopyImage,
-                    onCopyTeXSection: onCopyTeXSection,
-                    onShare: onShare,
-                    onCopyPromptTemplate: onCopyPromptTemplate,
-                    onCopyText: onCopyText,
-                    onCopyIUIPrompt: onCopyIUIPrompt,
-                    onShowInteractiveCard: onShowInteractiveCard
+                    onShowSettings: onShowSettings
                 )
             }
-            .padding(.trailing, isVeryCompact ? 0 : 2)
+        }
+    }
+
+    private func phoneCompanionToggle(for doc: DocumentNode) -> some View {
+        let isCompanionActive = workbench.isSplitActive && workbench.auxiliaryMode != .none
+        return StudyIconButton(
+            systemImage: isCompanionActive ? "doc.richtext" : "book.pages",
+            isActive: isCompanionActive,
+            accessibilityLabel: isCompanionActive ? "返回文稿阅读" : "打开本页交互学案",
+            size: 34
+        ) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                if isCompanionActive {
+                    workbench.toggleAuxiliaryMode(.none)
+                } else {
+                    workbench.toggleAuxiliaryMode(doc.kind == .pdf ? .companion : .copilot)
+                }
+            }
         }
     }
 
@@ -286,21 +403,18 @@ struct UnifiedReaderTopBar: View {
         if workbench.isSplitActive {
             let ratioText = SplitRatioAllocator.percentageLabel(for: splitRatio, isSwapped: workbench.isSplitSwapped)
             Menu {
-                Section("窗口比例分配（也可拖动中线 25%–75%）") {
-                    ForEach(SplitRatioPreset.allCases) { preset in
-                        let effectiveTarget = workbench.isSplitSwapped ? (1.0 - preset.ratio) : preset.ratio
-                        let isCurrent = abs(splitRatio - effectiveTarget) <= 0.025
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                splitRatio = effectiveTarget
-                            }
-                            onShowToast("窗口比例已调为 \(preset.shortLabel)")
-                        } label: {
-                            if isCurrent {
-                                Label(preset.menuTitle, systemImage: "checkmark")
-                            } else {
-                                Text(preset.menuTitle)
-                            }
+                ForEach(SplitRatioPreset.allCases) { preset in
+                    let effectiveTarget = workbench.isSplitSwapped ? (1.0 - preset.ratio) : preset.ratio
+                    let isCurrent = abs(splitRatio - effectiveTarget) <= 0.025
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            splitRatio = effectiveTarget
+                        }
+                    } label: {
+                        if isCurrent {
+                            Label(preset.menuTitle, systemImage: "checkmark")
+                        } else {
+                            Text(preset.menuTitle)
                         }
                     }
                 }
@@ -313,7 +427,7 @@ struct UnifiedReaderTopBar: View {
                             workbench.auxiliaryMode = .none
                         }
                     } label: {
-                        Label("切回双文稿并排窗口", systemImage: "doc.on.doc")
+                        Label("返回双文稿并排", systemImage: "doc.on.doc")
                     }
                 }
 
@@ -323,29 +437,21 @@ struct UnifiedReaderTopBar: View {
                             onAlignSecondaryNextPage()
                         }
                     } label: {
-                        Label("同卷右窗对齐下一页 (P+1)", systemImage: "doc.on.doc")
+                        Label("右窗对齐下一页 (P+1)", systemImage: "doc.on.doc")
                     }
                 }
 
                 Button(action: onSwapSplitPanes) {
-                    Label("交换左右窗口位置", systemImage: "arrow.left.arrow.right")
-                }
-
-                if UIApplication.shared.supportsMultipleScenes {
-                    Button {
-                        StudyOSSceneActivity.requestNewWindow(for: doc, pageIndex: activePageIndex)
-                    } label: {
-                        Label("在新系统窗口打开", systemImage: "macwindow.badge.plus")
-                    }
+                    Label("交换左右窗口", systemImage: "arrow.left.arrow.right")
                 }
 
                 Divider()
 
                 Button(role: .destructive, action: onCloseSplit) {
-                    Label("收起分屏（合并标签）", systemImage: "rectangle.portrait")
+                    Label("收起分屏", systemImage: "rectangle.portrait")
                 }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "rectangle.split.2x1.fill")
                         .font(.system(size: 12, weight: .semibold))
                     if showTextLabel {
@@ -355,46 +461,27 @@ struct UnifiedReaderTopBar: View {
                     }
                 }
                 .foregroundStyle(Color.white)
-                .padding(.horizontal, showTextLabel ? 10 : 9)
+                .padding(.horizontal, showTextLabel ? 10 : 8)
                 .frame(height: 32)
                 .background(accent, in: Capsule(style: .continuous))
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("分屏比例与布局菜单，当前比例 \(ratioText)")
-            .help("调整左右窗口比例或管理双开布局")
+            .accessibilityLabel("分屏比例与布局，当前 \(ratioText)")
+            .help("调整左右窗口比例或收起分屏")
         } else {
-            let otherCandidates = workspaceStore.allLibraryDocuments().filter { $0.logicalKey != doc.logicalKey }
             Menu {
                 Button {
                     onSplitSameDocument(SplitRatioPreset.twoToThree.ratio)
                 } label: {
-                    Label("同卷双开 · 2:3 左读原文右写题", systemImage: "doc.on.doc")
+                    Label("2:3 阅读做题双开", systemImage: "doc.on.doc")
                 }
 
                 Button {
                     onSplitSameDocument(SplitRatioPreset.oneToOne.ratio)
                 } label: {
-                    Label("同卷双开 · 1:1 对称双窗", systemImage: "rectangle.split.2x1")
-                }
-
-                Button {
-                    onSplitSameDocument(SplitRatioPreset.oneToTwo.ratio)
-                } label: {
-                    Label("同卷双开 · 1:2 左窄右宽", systemImage: "rectangle.lefthalf.inset.filled")
-                }
-
-                if !otherCandidates.isEmpty {
-                    Section("并排打开另一份文稿") {
-                        ForEach(otherCandidates.prefix(15), id: \.logicalKey) { other in
-                            Button {
-                                onOpenInSecondaryPane(other, nil)
-                            } label: {
-                                Label(other.name, systemImage: other.kind.iconName)
-                            }
-                        }
-                    }
+                    Label("1:1 对称双开", systemImage: "rectangle.split.2x1")
                 }
 
                 if UIApplication.shared.supportsMultipleScenes {
@@ -406,7 +493,7 @@ struct UnifiedReaderTopBar: View {
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "rectangle.split.2x1")
                         .font(.system(size: 12, weight: .semibold))
                     if showTextLabel {
@@ -416,7 +503,7 @@ struct UnifiedReaderTopBar: View {
                     }
                 }
                 .foregroundStyle(Color.primary.opacity(0.88))
-                .padding(.horizontal, showTextLabel ? 10 : 9)
+                .padding(.horizontal, showTextLabel ? 10 : 8)
                 .frame(height: 32)
                 .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
                 .overlay {
@@ -429,105 +516,15 @@ struct UnifiedReaderTopBar: View {
                 onSplitSameDocument(SplitRatioPreset.twoToThree.ratio)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("双开当前文稿：左侧读原文，右侧写阅读题")
-            .help("单击立即同卷双开（左读原文 / 右写题），长按选择比例或其他文稿")
+            .accessibilityLabel("双开当前文稿：左读原文，右写阅读题")
+            .help("单击立即 2:3 同卷双开，长按选择比例或新系统窗口")
         }
-    }
-
-    private func auxiliaryToolsMenu(for doc: DocumentNode) -> some View {
-        let activeAux = workbench.auxiliaryMode
-        let isActive = workbench.isSplitActive && activeAux != .none
-        let iconName: String = {
-            switch activeAux {
-            case .companion: return "book.pages.fill"
-            case .scratchpad: return "square.and.pencil"
-            case .copilot: return "sparkles"
-            case .comparePDF, .none: return "sparkles.rectangle.stack"
-            }
-        }()
-
-        return Menu {
-            if doc.kind == .pdf {
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        workbench.toggleAuxiliaryMode(.companion)
-                    }
-                } label: {
-                    Label(
-                        activeAux == .companion ? "收起交互学案" : "交互学案 (StudyUI)",
-                        systemImage: "book.pages"
-                    )
-                }
-
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        workbench.toggleAuxiliaryMode(.scratchpad)
-                    }
-                } label: {
-                    Label(
-                        activeAux == .scratchpad ? "收起演算草稿本" : "演算草稿本",
-                        systemImage: "square.and.pencil"
-                    )
-                }
-            }
-
-            Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    workbench.toggleAuxiliaryMode(.copilot)
-                }
-            } label: {
-                Label(
-                    activeAux == .copilot ? "收起 AI 助教" : "AI 助教面板",
-                    systemImage: "sparkles"
-                )
-            }
-
-            if activeAux != .none && workbench.secondaryPane.selectedDocument != nil {
-                Divider()
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        workbench.auxiliaryMode = .none
-                    }
-                } label: {
-                    Label("返回右侧已开文稿", systemImage: "doc.richtext")
-                }
-            }
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(
-                        isActive
-                            ? StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.24 : 0.14)
-                            : Color.clear
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                isActive
-                                    ? StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.44 : 0.28)
-                                    : Color.clear,
-                                lineWidth: StudyDesign.hairlineWidth
-                            )
-                    )
-                    .frame(width: 36, height: 36)
-
-                Image(systemName: iconName)
-                    .font(.system(size: 15, weight: isActive ? .semibold : .medium))
-                    .foregroundStyle(isActive ? StudyDesign.accent(colorScheme) : Color.primary.opacity(0.84))
-            }
-            .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("辅助面板（学案、演算草稿、AI 助教）")
-        .help("打开交互学案、演算草稿或 AI 助教")
     }
 }
 
-/// Overlay chrome hosting the minimal Zen Focus capsule, manual-only sync HUD,
-/// optional thumbnail strip, and transient feedback toast.
 struct ReaderChromeOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var workspaceStore: WorkspaceStore
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject var pdfController: PDFReaderController
@@ -536,7 +533,9 @@ struct ReaderChromeOverlay: View {
     @Binding var isChromeHidden: Bool
     let showThumbnailBar: Bool
     let showPairedTeXSource: Bool
+    let isPhoneCompanionCoveringReader: Bool
     let toastMessage: String?
+    var onShowToast: ((String) -> Void)? = nil
 
     private var activePenColor: Color {
         switch toolStore.activeTool {
@@ -567,6 +566,14 @@ struct ReaderChromeOverlay: View {
                 || googleDriveSync.errorMessage != nil)
     }
 
+    private var shouldShowPhoneBottomInkBar: Bool {
+        horizontalSizeClass == .compact
+            && !isChromeHidden
+            && !isPhoneCompanionCoveringReader
+            && workspaceStore.selectedDocument?.kind == .pdf
+            && !showPairedTeXSource
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             if isChromeHidden {
@@ -579,6 +586,18 @@ struct ReaderChromeOverlay: View {
                 && !showPairedTeXSource
                 && workspaceStore.activeContext.totalPages > 0 {
                 thumbnailStrip
+            } else if shouldShowPhoneBottomInkBar {
+                StudyFloatingInkBar(
+                    toolStore: toolStore,
+                    compact: true,
+                    embeddedInBar: false,
+                    onUndo: { pdfController.undo() },
+                    onRedo: { pdfController.redo() },
+                    onShowToast: onShowToast
+                )
+                .padding(.horizontal, StudyDesign.spacingM)
+                .padding(.bottom, StudyDesign.spacingS)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if shouldShowSyncHUD {
@@ -608,14 +627,12 @@ struct ReaderChromeOverlay: View {
                     .padding(.horizontal, StudyDesign.spacingL)
                     .padding(.vertical, StudyDesign.spacingS)
                     .studyOSGlassCapsule(prominent: true)
-                    .padding(.bottom, showThumbnailBar ? 96 : 20)
+                    .padding(.bottom, (showThumbnailBar || shouldShowPhoneBottomInkBar) ? 72 : 20)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     .allowsHitTesting(false)
             }
         }
     }
-
-    // MARK: - Zen Focus Mode (98.5% pure paper area)
 
     private var zenFocusCapsule: some View {
         VStack {
@@ -695,8 +712,6 @@ struct ReaderChromeOverlay: View {
         }
         .transition(.move(edge: .top).combined(with: .opacity))
     }
-
-    // MARK: - Optional Bottom Thumbnail Strip
 
     private var thumbnailStrip: some View {
         let pageIndex = workspaceStore.activeContext.pageIndex

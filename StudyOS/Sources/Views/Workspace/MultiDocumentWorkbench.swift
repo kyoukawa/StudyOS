@@ -17,13 +17,12 @@ enum WorkspacePaneID: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// Predefined ergonomic split ratio presets for dual-window reading & problem solving.
 enum SplitRatioPreset: String, CaseIterable, Identifiable {
-    case oneToTwo     // 34 : 66
-    case twoToThree   // 40 : 60 (Golden ratio for left passage + right answer writing)
-    case oneToOne     // 50 : 50
-    case threeToTwo   // 60 : 40
-    case twoToOne     // 66 : 34
+    case oneToTwo
+    case twoToThree
+    case oneToOne
+    case threeToTwo
+    case twoToOne
 
     var id: String { rawValue }
 
@@ -49,11 +48,11 @@ enum SplitRatioPreset: String, CaseIterable, Identifiable {
 
     var menuTitle: String {
         switch self {
-        case .oneToTwo: return "1:2 左窄右宽 (34:66)"
-        case .twoToThree: return "2:3 左读原文 · 右写题 (40:60)"
+        case .oneToTwo: return "1:2 (34:66)"
+        case .twoToThree: return "2:3 阅读做题 (40:60)"
         case .oneToOne: return "1:1 对称双窗 (50:50)"
-        case .threeToTwo: return "3:2 左主卷 · 右对照 (60:40)"
-        case .twoToOne: return "2:1 左宽右窄 (66:34)"
+        case .threeToTwo: return "3:2 (60:40)"
+        case .twoToOne: return "2:1 (66:34)"
         }
     }
 }
@@ -84,8 +83,6 @@ enum SplitRatioAllocator {
     }
 }
 
-/// Independent state for one editable document window/pane (owns its own tab strip,
-/// per-document page memory, `PDFReaderController`, and paired `.tex` toggle).
 @MainActor
 final class DocumentPaneState: ObservableObject, Identifiable {
     let paneID: WorkspacePaneID
@@ -165,7 +162,6 @@ final class DocumentPaneState: ObservableObject, Identifiable {
         requestedPageIndex = savedPage
     }
 
-    /// Closes a tab in this pane. Returns `true` if the pane still has at least one open tab.
     @discardableResult
     func closeTab(_ node: DocumentNode) -> Bool {
         guard let idx = tabs.firstIndex(where: { $0.logicalKey == node.logicalKey }) else {
@@ -245,8 +241,6 @@ final class DocumentPaneState: ObservableObject, Identifiable {
     }
 }
 
-/// Coordinates multi-document tabs, dual side-by-side editable windows (including concurrent
-/// same-PDF reading + question answering), flexible 25%–75% window ratio allocation, and focus routing.
 @MainActor
 final class MultiDocWorkbenchController: ObservableObject {
     let primaryPane = DocumentPaneState(paneID: .primary)
@@ -255,8 +249,6 @@ final class MultiDocWorkbenchController: ObservableObject {
     @Published var focusedPaneID: WorkspacePaneID = .primary
     @Published var isSplitActive: Bool = false
     @Published var isSplitSwapped: Bool = false
-    /// When `.none` (default), the secondary split area is a first-class multi-tab document window.
-    /// Optional auxiliary tools (`.companion`, `.scratchpad`, `.copilot`) can temporarily occupy the secondary slot.
     @Published var auxiliaryMode: WorkspaceInspectorMode = .none
 
     private var cancellables: Set<AnyCancellable> = []
@@ -327,8 +319,6 @@ final class MultiDocWorkbenchController: ObservableObject {
         syncWorkspaceTabsAndSelection(to: workspaceStore)
     }
 
-    /// One-tap "同卷双开（左读原文 · 右写阅读题）": keeps the passage page open on the left
-    /// and opens the same PDF in the second editable window at `P+1` (or independent page).
     @discardableResult
     func splitCurrentDocumentForReadingAndAnswering(
         workspaceStore: WorkspaceStore
@@ -351,7 +341,6 @@ final class MultiDocWorkbenchController: ObservableObject {
             if leftPage + 1 < total {
                 rightTargetPage = leftPage + 1
             } else {
-                // Already on the last page: put previous page on left (passage) and current page on right (questions)
                 let adjustedLeft = max(0, leftPage - 1)
                 primaryPane.jumpToPage(adjustedLeft)
                 rightTargetPage = leftPage
@@ -368,7 +357,6 @@ final class MultiDocWorkbenchController: ObservableObject {
         return (primaryPane.currentPageIndex + 1, rightTargetPage + 1)
     }
 
-    /// Aligns the secondary window to `primaryPage + 1` when viewing the same PDF.
     func alignSecondaryToNextPage() {
         guard let doc = primaryPane.selectedDocument else { return }
         let total = max(primaryPane.currentTotalPages, secondaryPane.currentTotalPages)
@@ -416,7 +404,6 @@ final class MultiDocWorkbenchController: ObservableObject {
             auxiliaryMode = .none
             focusedPaneID = .primary
         } else if paneID == .primary && !hasRemaining && isSplitActive && secondaryPane.selectedDocument != nil {
-            // Promote secondary pane tabs into primary pane so primary is never left blank while secondary is open.
             for tab in secondaryPane.tabs {
                 let saved = secondaryPane.pageIndex(for: tab.logicalKey)
                 primaryPane.openDocument(tab, atPage: saved, fallbackSavedPage: saved)
@@ -458,8 +445,6 @@ final class MultiDocWorkbenchController: ObservableObject {
         }
     }
 
-    /// Synchronizes externally triggered `workspaceStore.openDocument(...)` calls (e.g. from sidebar,
-    /// file importer, bookmarks, or debug scenarios) into the focused pane.
     func reconcileWithWorkspaceSelection(workspaceStore: WorkspaceStore) {
         guard let storeDoc = workspaceStore.selectedDocument else {
             if primaryPane.tabs.isEmpty && secondaryPane.tabs.isEmpty {
@@ -513,7 +498,7 @@ final class MultiDocWorkbenchController: ObservableObject {
     }
 }
 
-// MARK: - Slim Multi-Document Tab Strip & Per-Pane Navigation Header
+// MARK: - Ultra-Slim 34pt Multi-Document Tab Strip (Hidden in Single-Tab Unsplit Mode)
 
 struct MultiDocPaneTabHeader: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -546,7 +531,7 @@ struct MultiDocPaneTabHeader: View {
     var body: some View {
         HStack(spacing: StudyDesign.spacingXS) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ForEach(pane.tabs, id: \.logicalKey) { tab in
                         tabPill(for: tab)
                     }
@@ -558,13 +543,13 @@ struct MultiDocPaneTabHeader: View {
             trailingCluster
                 .padding(.trailing, StudyDesign.spacingS)
         }
-        .frame(height: 40)
+        .frame(height: 34)
         .background(StudyDesign.elevatedSurface(colorScheme))
         .overlay(alignment: .top) {
             if isSplitActive {
                 Rectangle()
                     .fill(isFocused ? accentColor : Color.clear)
-                    .frame(height: 2)
+                    .frame(height: 1.5)
             }
         }
         .overlay(alignment: .bottom) {
@@ -580,45 +565,24 @@ struct MultiDocPaneTabHeader: View {
 
     private func tabPill(for tab: DocumentNode) -> some View {
         let isActive = pane.selectedDocument?.logicalKey == tab.logicalKey
-        let tabPage = pane.pageIndex(for: tab.logicalKey) + 1
         let canClose = pane.tabs.count > 1 || pane.paneID == .secondary
 
-        return HStack(spacing: 5) {
+        return HStack(spacing: 2) {
             Button {
                 onFocus()
                 withAnimation(.snappy(duration: 0.18)) {
                     onSelectTab(tab)
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(tab.subject.accentColor.opacity(isActive ? 0.92 : 0.55))
-                        .frame(width: 6, height: 6)
-
-                    Text(Self.cleanDisplayTitle(tab.name))
-                        .font(.caption.weight(isActive ? .semibold : .medium))
-                        .foregroundStyle(isActive ? Color.primary : Color.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: isSplitActive ? 148 : 210)
-
-                    if tab.kind == .pdf {
-                        Text("P.\(tabPage)")
-                            .font(.caption2.monospacedDigit().weight(.medium))
-                            .foregroundStyle(isActive ? accentColor : Color.secondary.opacity(0.8))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                isActive
-                                    ? accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10)
-                                    : StudyDesign.mutedFill(colorScheme),
-                                in: Capsule(style: .continuous)
-                            )
-                    }
-                }
-                .padding(.leading, 10)
-                .padding(.trailing, canClose ? 2 : 10)
-                .frame(minHeight: StudyDesign.minTapTarget)
-                .contentShape(Rectangle())
+                Text(Self.cleanDisplayTitle(tab.name))
+                    .font(.caption.weight(isActive ? .semibold : .regular))
+                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: isSplitActive ? 140 : 196)
+                    .padding(.leading, 10)
+                    .padding(.trailing, canClose ? 2 : 10)
+                    .frame(minHeight: StudyDesign.minTapTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -629,28 +593,24 @@ struct MultiDocPaneTabHeader: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(Color.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            isActive ? StudyDesign.mutedFill(colorScheme) : Color.clear,
-                            in: Circle()
-                        )
-                        .frame(minWidth: 30, minHeight: StudyDesign.minTapTarget)
+                        .frame(width: 18, height: 18)
+                        .frame(minWidth: 28, minHeight: StudyDesign.minTapTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭标签 \(tab.name)")
             }
         }
-        .frame(height: 30)
+        .frame(height: 26)
         .studyOSTabPill(isActive: isActive)
         .contextMenu {
             Button {
                 let targetPage = tab.kind == .pdf ? pane.pageIndex(for: tab.logicalKey) + 1 : 0
                 onOpenDocumentInOtherPane(tab, targetPage)
             } label: {
-                Label("在另一侧窗口双开（P+1 对照）", systemImage: "rectangle.split.2x1")
+                Label("在另一窗双开 (P+1)", systemImage: "rectangle.split.2x1")
             }
 
             if UIApplication.shared.supportsMultipleScenes {
@@ -685,112 +645,46 @@ struct MultiDocPaneTabHeader: View {
 
     @ViewBuilder
     private var trailingCluster: some View {
-        HStack(spacing: 4) {
-            openTabMenuButton
-
+        HStack(spacing: 3) {
             if isSplitActive, let activeDoc = pane.selectedDocument, activeDoc.kind == .pdf {
-                compactPageStepper
+                compactPageChip
             }
 
-            if !isSplitActive, pane.selectedDocument != nil {
-                Button {
-                    onSplitSameDocument()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "rectangle.split.2x1")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("同卷双开")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(accentColor)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(
-                        accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10),
-                        in: Capsule(style: .continuous)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(accentColor.opacity(0.30), lineWidth: StudyDesign.hairlineWidth)
-                    )
-                    .frame(minHeight: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("同卷双开：左侧读原文，右侧写阅读题")
-            }
+            openTabMenuButton
 
             if let onCloseSecondaryPane, isSplitActive {
                 StudyIconButton(
                     systemImage: "xmark",
                     accessibilityLabel: "收起副窗口并合并标签",
-                    size: 28,
+                    size: 26,
                     action: onCloseSecondaryPane
                 )
             }
         }
     }
 
-    private var compactPageStepper: some View {
+    private var compactPageChip: some View {
         let page = max(1, pane.currentPageIndex + 1)
         let total = max(1, pane.currentTotalPages)
-        let canPrev = pane.currentTotalPages > 0 && pane.currentPageIndex > 0
-        let canNext = pane.currentTotalPages > 0 && pane.currentPageIndex < pane.currentTotalPages - 1
 
-        return HStack(spacing: 0) {
-            Button {
-                onFocus()
-                pane.stepPage(by: -1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(canPrev ? Color.primary : Color.secondary.opacity(0.35))
-                    .frame(width: 26, height: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canPrev)
-            .accessibilityLabel("\(pane.paneID.label)上一页")
-
-            Button {
-                onFocus()
-                onShowPageNavigator()
-            } label: {
-                Text("\(page)/\(total)")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(pane.paneID.label)第 \(page) 页，共 \(total) 页，点击跳转")
-
-            Button {
-                onFocus()
-                pane.stepPage(by: 1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(canNext ? Color.primary : Color.secondary.opacity(0.35))
-                    .frame(width: 26, height: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canNext)
-            .accessibilityLabel("\(pane.paneID.label)下一页")
+        return Button {
+            onFocus()
+            onShowPageNavigator()
+        } label: {
+            Text("\(page)/\(total)")
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(isFocused ? Color.primary : Color.secondary)
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                .frame(minHeight: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
         }
-        .padding(.horizontal, 2)
-        .frame(height: 28)
-        .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
-        )
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(pane.paneID.label)第 \(page) 页，共 \(total) 页，点击跳转")
     }
 
     private var openTabMenuButton: some View {
-        let allDocs = workspaceStore.allLibraryDocuments()
         let openKeys = Set(pane.tabs.map(\.logicalKey))
         let otherWorkspaceTabs = workspaceStore.openTabs.filter { !openKeys.contains($0.logicalKey) }
 
@@ -799,13 +693,13 @@ struct MultiDocPaneTabHeader: View {
                 Button {
                     onSplitSameDocument()
                 } label: {
-                    Label("同卷双开（左读原文 · 右写题）", systemImage: "rectangle.split.2x1")
+                    Label(isSplitActive ? "对齐下一页 (P+1)" : "同卷双开 (P / P+1)", systemImage: "rectangle.split.2x1")
                 }
                 Divider()
             }
 
             if !otherWorkspaceTabs.isEmpty {
-                Section("另一窗口已开文稿") {
+                Section("另一窗已开") {
                     ForEach(otherWorkspaceTabs, id: \.logicalKey) { doc in
                         Button {
                             onOpenDocumentInThisPane(doc, nil)
@@ -818,26 +712,14 @@ struct MultiDocPaneTabHeader: View {
 
             if !workspaceStore.recents.isEmpty {
                 Section("最近打开") {
-                    ForEach(workspaceStore.recents.prefix(8)) { entry in
+                    ForEach(workspaceStore.recents.prefix(6)) { entry in
                         let key = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
                         if let node = workspaceStore.findDocumentNode(logicalKey: key) {
                             Button {
                                 onOpenDocumentInThisPane(node, entry.lastPageIndex)
                             } label: {
-                                Label("\(entry.name)（P.\(entry.lastPageIndex + 1)）", systemImage: node.kind.iconName)
+                                Label(entry.name, systemImage: node.kind.iconName)
                             }
-                        }
-                    }
-                }
-            }
-
-            if !allDocs.isEmpty {
-                Section("资料库文稿") {
-                    ForEach(allDocs.prefix(25), id: \.logicalKey) { doc in
-                        Button {
-                            onOpenDocumentInThisPane(doc, nil)
-                        } label: {
-                            Label(doc.name, systemImage: doc.kind.iconName)
                         }
                     }
                 }
@@ -846,15 +728,15 @@ struct MultiDocPaneTabHeader: View {
             Divider()
 
             Button(action: onShowFileImporter) {
-                Label("导入外部文件…", systemImage: "folder.badge.plus")
+                Label("导入文件…", systemImage: "folder.badge.plus")
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.primary.opacity(0.82))
-                .frame(width: 28, height: 28)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.secondary)
+                .frame(width: 26, height: 26)
                 .background(StudyDesign.mutedFill(colorScheme), in: Circle())
-                .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                .frame(minWidth: 34, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
