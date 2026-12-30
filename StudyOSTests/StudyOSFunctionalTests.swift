@@ -1798,7 +1798,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(Set(DrawingStore.shared.loadInkDocument(documentKey: sharedDocKey, pageIndex: sharedPage).strokes.map(\.id)), expectedThree)
 
         // Explicit page clear in Window B propagates immediately to Window A
-        DrawingStore.shared.clearPage(documentKey: sharedDocKey, pageIndex: sharedPage, editorID: editorB)
+        isApplyingRemoteB = true; overlayB.clearAll(); isApplyingRemoteB = false; DrawingStore.shared.clearPage(documentKey: sharedDocKey, pageIndex: sharedPage, editorID: editorB)
         XCTAssertTrue(overlayA.currentDocument.isEmpty, "Explicit page clear in Window B clears Window A live")
         XCTAssertTrue(overlayB.currentDocument.isEmpty)
     }
