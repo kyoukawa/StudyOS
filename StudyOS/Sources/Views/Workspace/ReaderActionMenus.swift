@@ -38,13 +38,13 @@ struct AILocatorMenuButton: View {
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(StudyDesign.accent(colorScheme))
                 .frame(width: 34, height: 34)
-                .background(StudyDesign.mutedFill(colorScheme), in: Circle())
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         } primaryAction: {
             onCopyReference()
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("复制当前页定位并同步笔迹")
         .help("单击复制页码定位并同步笔迹，长按复制页图或打开交互卡片")
     }
@@ -57,6 +57,7 @@ struct MoreMenuButton: View {
     let activeAuxiliaryMode: WorkspaceInspectorMode
     let showPairedTeXSource: Bool
     let pencilOnly: Bool
+    let isZoomLocked: Bool
     let isContinuousScroll: Bool
 
     let onToggleBookmark: () -> Void
@@ -67,6 +68,7 @@ struct MoreMenuButton: View {
     let onToggleTeX: () -> Void
     let onToggleScrollMode: () -> Void
     let onTogglePencilOnly: () -> Void
+    let onToggleZoomLock: () -> Void
     let onShowShiftPopover: () -> Void
     let onClearPage: () -> Void
     let onManualSync: () -> Void
@@ -134,6 +136,13 @@ struct MoreMenuButton: View {
                     )
                 }
 
+                Button(action: onToggleZoomLock) {
+                    Label(
+                        isZoomLocked ? "解除缩放锁定" : "锁定当前缩放",
+                        systemImage: isZoomLocked ? "lock.open" : "lock"
+                    )
+                }
+
                 Button(action: onShowShiftPopover) {
                     Label("批注页码平移", systemImage: "arrow.left.arrow.right")
                 }
@@ -163,11 +172,11 @@ struct MoreMenuButton: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.primary)
                 .frame(width: 34, height: 34)
-                .background(StudyDesign.mutedFill(colorScheme), in: Circle())
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("更多操作")
         .help("更多操作")
     }

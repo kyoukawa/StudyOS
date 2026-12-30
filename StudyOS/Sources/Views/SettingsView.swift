@@ -238,7 +238,7 @@ struct SettingsView: View {
                 .listRowBackground(StudyOSGlassListRowSurface())
 
                 Section("关于") {
-                    let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+                    let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
                     LabeledContent("StudyOS", value: "v\(appVersion)")
                     LabeledContent("Bundle ID", value: "com.studyos.app")
                 }

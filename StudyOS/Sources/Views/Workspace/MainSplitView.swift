@@ -394,7 +394,7 @@ struct MainSplitView: View {
                 && (workbench.auxiliaryMode != .none ? hasAuxHostDoc : workbench.rightPane.selectedDocument != nil)
             let showPhoneFullWidthAux = workbench.isSplitActive && !canSplitSideBySide && workbench.auxiliaryMode != .none
             let clampedRatio = SplitRatioAllocator.clamp(sceneSplitRatio)
-            let dividerWidth: CGFloat = 16
+            let dividerWidth: CGFloat = 8
             let availableWidth = max(1, totalWidth - (showSideBySideSplit ? dividerWidth : 0))
             let leftWidth = showSideBySideSplit ? availableWidth * clampedRatio : totalWidth
             let rightWidth = max(1, availableWidth - leftWidth)
@@ -416,6 +416,7 @@ struct MainSplitView: View {
                         splitDivider(availableWidth: availableWidth)
                             .frame(width: dividerWidth)
                             .frame(maxHeight: .infinity)
+                            .zIndex(5)
 
                         documentPaneView(for: workbench.rightPane, showSplit: true)
                             .frame(width: rightWidth)
@@ -428,6 +429,7 @@ struct MainSplitView: View {
                         splitDivider(availableWidth: availableWidth)
                             .frame(width: dividerWidth)
                             .frame(maxHeight: .infinity)
+                            .zIndex(5)
 
                         auxiliaryPane(for: workbench.leftPane, isPhoneFullWidth: false)
                             .frame(width: rightWidth)
@@ -441,6 +443,7 @@ struct MainSplitView: View {
                         splitDivider(availableWidth: availableWidth)
                             .frame(width: dividerWidth)
                             .frame(maxHeight: .infinity)
+                            .zIndex(5)
 
                         documentPaneView(for: workbench.rightPane, showSplit: true)
                             .frame(width: rightWidth)
@@ -485,6 +488,7 @@ struct MainSplitView: View {
 
     private func documentPaneView(for pane: DocumentPaneState, showSplit: Bool) -> some View {
         let paneID = pane.paneID
+        let isDualDocumentSplit = showSplit && workbench.auxiliaryMode == .none
         let isPaneFocused = !showSplit
             || (workbench.auxiliaryMode != .none && workbench.auxiliaryHostPaneID == paneID)
             || (workbench.auxiliaryMode == .none && workbench.focusedPaneID == paneID)
@@ -492,6 +496,7 @@ struct MainSplitView: View {
         return WorkspaceDocumentPaneView(
             pane: pane,
             isSplitActive: showSplit,
+            isDualDocumentSplit: isDualDocumentSplit,
             isFocused: isPaneFocused,
             isChromeHidden: isChromeHidden,
             pencilOnly: $pencilOnly,
@@ -545,7 +550,7 @@ struct MainSplitView: View {
                 navigatorInitialTab = .thumbnails
                 showNavigatorSheet = true
             },
-            onClosePane: showSplit ? {
+            onClosePane: isDualDocumentSplit ? {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                     workbench.closePane(paneID, mergeTabsIntoRemaining: true, workspaceStore: workspaceStore)
                 }
@@ -605,69 +610,89 @@ struct MainSplitView: View {
 
     private var emptyLaunchWorkspace: some View {
         ZStack {
-            StudyOSGlassCanvasBackground()
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: StudyDesign.spacingXL) {
-                    VStack(spacing: StudyDesign.spacingM) {
-                        Image(systemName: "books.vertical.fill")
-                            .font(.system(size: 38, weight: .medium))
-                            .foregroundStyle(StudyDesign.accent(colorScheme))
-                            .frame(width: 72, height: 72)
-                            .background(
-                                StudyDesign.accent(colorScheme).opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
-                            )
-                        Text("StudyOS")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text("iPadOS 与 iOS 通用学习工作台 · 多开双窗、桌面小组件与灵动岛实时专注。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 400)
-                    }
+            StudyDesign.paperSurface(colorScheme)
+                .ignoresSafeArea()
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: StudyDesign.spacingXL)
 
-                    ViewThatFits(in: .horizontal) {
-                        launchActionButtonsHorizontal
-                        launchActionButtonsVertical
-                    }
+                        VStack(spacing: StudyDesign.spacingXL) {
+                            VStack(spacing: StudyDesign.spacingM) {
+                                Image(systemName: "books.vertical.fill")
+                                    .font(.system(size: 38, weight: .medium))
+                                    .foregroundStyle(StudyDesign.accent(colorScheme))
+                                    .frame(width: 72, height: 72)
+                                    .background(
+                                        StudyDesign.accent(colorScheme).opacity(0.10),
+                                        in: RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
+                                    )
+                                Text("StudyOS")
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("挂载资料库或导入讲义，开始手写批注。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 400)
+                            }
 
-                    if !workspaceStore.recents.isEmpty {
-                        VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
-                            Text("最近打开")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: StudyDesign.spacingS)], spacing: StudyDesign.spacingS) {
-                                ForEach(workspaceStore.recents.prefix(4)) { entry in
-                                    Button { workspaceStore.openRecent(entry) } label: {
-                                        HStack(spacing: StudyDesign.spacingS) {
-                                            Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
-                                                .foregroundStyle(StudyDesign.accent(colorScheme))
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(entry.name)
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                Text("第 \(entry.lastPageIndex + 1) 页")
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
+                            ViewThatFits(in: .horizontal) {
+                                launchActionButtonsHorizontal
+                                launchActionButtonsVertical
+                            }
+
+                            if !workspaceStore.recents.isEmpty {
+                                VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+                                    Text("最近打开")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: StudyDesign.spacingS)], spacing: StudyDesign.spacingS) {
+                                        ForEach(workspaceStore.recents.prefix(4)) { entry in
+                                            Button { workspaceStore.openRecent(entry) } label: {
+                                                HStack(spacing: StudyDesign.spacingS) {
+                                                    Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
+                                                        .foregroundStyle(StudyDesign.accent(colorScheme))
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text(entry.name)
+                                                            .font(.subheadline.weight(.medium))
+                                                            .foregroundStyle(.primary)
+                                                            .lineLimit(1)
+                                                        Text("第 \(entry.lastPageIndex + 1) 页")
+                                                            .font(.caption2.monospacedDigit())
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    Spacer()
+                                                }
+                                                .padding(StudyDesign.spacingM)
+                                                .frame(minHeight: StudyDesign.minTapTarget)
+                                                .background(StudyOSGlassListRowSurface())
                                             }
-                                            Spacer()
+                                            .buttonStyle(.plain)
                                         }
-                                        .padding(StudyDesign.spacingM)
-                                        .frame(minHeight: StudyDesign.minTapTarget)
-                                        .background(StudyOSGlassListRowSurface())
                                     }
-                                    .buttonStyle(.plain)
                                 }
+                                .frame(maxWidth: 520)
                             }
                         }
-                        .frame(maxWidth: 520)
+                        .padding(horizontalSizeClass == .compact ? 22 : 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
+                                .fill(StudyDesign.elevatedSurface(colorScheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
+                                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.06), radius: 8, x: 0, y: 3)
+                        .padding(horizontalSizeClass == .compact ? StudyDesign.spacingM : StudyDesign.spacingXL)
+
+                        Spacer(minLength: StudyDesign.spacingXL)
+                        Spacer(minLength: 0)
+                            .frame(height: geo.size.height * 0.12)
                     }
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
-                .padding(horizontalSizeClass == .compact ? 22 : 36)
-                .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
-                .padding(horizontalSizeClass == .compact ? StudyDesign.spacingM : StudyDesign.spacingXL)
             }
         }
     }
@@ -1327,6 +1352,7 @@ private struct WorkspaceDocumentPaneView: View {
     @ObservedObject var pane: DocumentPaneState
 
     let isSplitActive: Bool
+    let isDualDocumentSplit: Bool
     let isFocused: Bool
     let isChromeHidden: Bool
     @Binding var pencilOnly: Bool
@@ -1347,7 +1373,7 @@ private struct WorkspaceDocumentPaneView: View {
     let onPageScrolled: () -> Void
 
     private var shouldShowTabStrip: Bool {
-        !isChromeHidden && (isSplitActive || pane.tabs.count > 1)
+        !isChromeHidden && (isDualDocumentSplit || pane.tabs.count > 1)
     }
 
     var body: some View {
@@ -1355,7 +1381,7 @@ private struct WorkspaceDocumentPaneView: View {
             if shouldShowTabStrip {
                 MultiDocPaneTabHeader(
                     pane: pane,
-                    isSplitActive: isSplitActive,
+                    isSplitActive: isDualDocumentSplit,
                     isFocused: isFocused,
                     onFocus: onFocus,
                     onSelectTab: onSelectTab,

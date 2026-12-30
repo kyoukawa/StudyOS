@@ -127,7 +127,7 @@ struct UnifiedReaderTopBar: View {
             .frame(minHeight: 48, maxHeight: 48)
         }
         .frame(height: 48)
-        .background(.ultraThinMaterial)
+        .background(StudyDesign.elevatedSurface(colorScheme))
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(StudyDesign.hairline(colorScheme))
@@ -249,13 +249,18 @@ struct UnifiedReaderTopBar: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(StudyDesign.accent(colorScheme))
                 }
+                if pdfController.isZoomLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(StudyDesign.accent(colorScheme))
+                }
                 Text("\(currentPage)/\(totalPages)")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.primary)
             }
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+            .background(StudyDesign.paperSurface(colorScheme), in: Capsule(style: .continuous))
             .overlay {
                 Capsule(style: .continuous)
                     .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
@@ -306,11 +311,11 @@ struct UnifiedReaderTopBar: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.secondary)
                 .frame(width: 30, height: 30)
-                .background(StudyDesign.mutedFill(colorScheme), in: Circle())
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("新开文稿标签")
         .help("新开文稿标签")
     }
@@ -327,6 +332,18 @@ struct UnifiedReaderTopBar: View {
                 if isPhoneWidth {
                     phoneAuxiliaryToggle(for: doc)
                 } else {
+                    let isScratchpadActive = workbench.isSplitActive && workbench.auxiliaryMode == .scratchpad
+                    StudyIconButton(
+                        systemImage: "square.and.pencil",
+                        isActive: isScratchpadActive,
+                        accessibilityLabel: isScratchpadActive ? "收起演算草稿" : "打开演算草稿",
+                        size: 34
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            workbench.toggleAuxiliaryMode(.scratchpad)
+                        }
+                    }
+
                     splitAndRatioControl(for: doc, showTextLabel: !isVeryCompact)
                 }
 
@@ -345,6 +362,7 @@ struct UnifiedReaderTopBar: View {
                     activeAuxiliaryMode: workbench.isSplitActive ? workbench.auxiliaryMode : .none,
                     showPairedTeXSource: showPairedTeXSource,
                     pencilOnly: pencilOnly,
+                    isZoomLocked: pdfController.isZoomLocked,
                     isContinuousScroll: pdfController.isContinuousScroll,
                     onToggleBookmark: {
                         let shortAnchor = String(workspaceStore.activeContext.effectiveSnippet.prefix(40))
@@ -369,6 +387,10 @@ struct UnifiedReaderTopBar: View {
                         onShowToast(pdfController.isContinuousScroll ? "已切换连续滚动" : "已切换单页翻页")
                     },
                     onTogglePencilOnly: onTogglePencilOnly,
+                    onToggleZoomLock: {
+                        pdfController.isZoomLocked.toggle()
+                        onShowToast(pdfController.isZoomLocked ? "已锁定当前缩放" : "已解除缩放锁定")
+                    },
                     onShowShiftPopover: onShowShiftPopover,
                     onClearPage: onClearPage,
                     onManualSync: onManualSync,
@@ -404,6 +426,7 @@ struct UnifiedReaderTopBar: View {
 
         if workbench.isSplitActive {
             let ratioText = SplitRatioAllocator.percentageLabel(for: splitRatio)
+            let isDualDocs = workbench.isShowingDualDocuments
             Menu {
                 ForEach(SplitRatioPreset.allCases) { preset in
                     let isCurrent = abs(splitRatio - preset.ratio) <= 0.025
@@ -454,7 +477,7 @@ struct UnifiedReaderTopBar: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "rectangle.split.2x1.fill")
+                    Image(systemName: isDualDocs ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
                         .font(.system(size: 12, weight: .semibold))
                     if showTextLabel {
                         Text(ratioText)
@@ -462,10 +485,19 @@ struct UnifiedReaderTopBar: View {
                             .lineLimit(1)
                     }
                 }
-                .foregroundStyle(Color.white)
+                .foregroundStyle(isDualDocs ? Color.white : accent)
                 .padding(.horizontal, showTextLabel ? 10 : 8)
                 .frame(height: 32)
-                .background(accent, in: Capsule(style: .continuous))
+                .background(
+                    isDualDocs ? accent : accent.opacity(colorScheme == .dark ? 0.20 : 0.10),
+                    in: Capsule(style: .continuous)
+                )
+                .overlay {
+                    if !isDualDocs {
+                        Capsule(style: .continuous)
+                            .strokeBorder(accent.opacity(0.30), lineWidth: StudyDesign.hairlineWidth)
+                    }
+                }
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
             }
@@ -507,7 +539,6 @@ struct UnifiedReaderTopBar: View {
                 .foregroundStyle(Color.primary.opacity(0.88))
                 .padding(.horizontal, showTextLabel ? 10 : 8)
                 .frame(height: 32)
-                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
                 .overlay {
                     Capsule(style: .continuous)
                         .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)

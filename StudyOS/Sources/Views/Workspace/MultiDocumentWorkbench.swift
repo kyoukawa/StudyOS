@@ -1009,7 +1009,7 @@ final class MultiDocWorkbenchController: ObservableObject {
     }
 }
 
-// MARK: - Ultra-Slim 34pt Multi-Document Tab Strip (Hidden in Single-Tab Unsplit Mode)
+// MARK: - Ultra-Slim 36pt Multi-Document Tab Strip (Hidden in Single-Tab Unsplit Mode)
 
 struct MultiDocPaneTabHeader: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -1055,13 +1055,17 @@ struct MultiDocPaneTabHeader: View {
             trailingCluster
                 .padding(.trailing, StudyDesign.spacingS)
         }
-        .frame(height: 34)
-        .background(StudyDesign.elevatedSurface(colorScheme))
+        .frame(height: 36)
+        .background(
+            (!isSplitActive || isFocused)
+                ? StudyDesign.elevatedSurface(colorScheme)
+                : StudyDesign.paperSurface(colorScheme)
+        )
         .overlay(alignment: .top) {
             if isSplitActive {
                 Rectangle()
                     .fill(isFocused ? accentColor : Color.clear)
-                    .frame(height: 1.5)
+                    .frame(height: 2)
             }
         }
         .overlay(alignment: .bottom) {
@@ -1192,11 +1196,16 @@ struct MultiDocPaneTabHeader: View {
             onShowPageNavigator()
         } label: {
             Text("\(page)/\(total)")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(isFocused ? Color.primary : Color.secondary)
+                .font(.caption2.monospacedDigit().weight(isFocused ? .semibold : .medium))
+                .foregroundStyle(isFocused ? accentColor : Color.secondary)
                 .padding(.horizontal, 7)
                 .frame(height: 24)
-                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                .background(
+                    isFocused
+                        ? accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)
+                        : StudyDesign.mutedFill(colorScheme),
+                    in: Capsule(style: .continuous)
+                )
                 .frame(minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }
@@ -1255,11 +1264,11 @@ struct MultiDocPaneTabHeader: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Color.secondary)
                 .frame(width: 26, height: 26)
-                .background(StudyDesign.mutedFill(colorScheme), in: Circle())
-                .frame(minWidth: 34, minHeight: StudyDesign.minTapTarget)
+                .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .hoverEffect(.highlight)
         .accessibilityLabel("在此窗口新开文稿标签")
     }
 }
@@ -1295,7 +1304,7 @@ struct SplitRatioDividerView: View {
 
             Capsule(style: .continuous)
                 .fill(isDragging ? accent : Color.secondary.opacity(0.42))
-                .frame(width: isDragging ? 5 : 4, height: isDragging ? 54 : 42)
+                .frame(width: isDragging ? 4 : 3, height: isDragging ? 48 : 36)
 
             if isDragging {
                 Text(SplitRatioAllocator.percentageLabel(for: displayedRatio))
@@ -1307,51 +1316,59 @@ struct SplitRatioDividerView: View {
                     .fixedSize()
                     .offset(y: -48)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .allowsHitTesting(false)
             }
         }
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .named("splitWorkspace"))
-                .onChanged { value in
-                    if dragStartRatio == nil {
-                        dragStartRatio = SplitRatioAllocator.clamp(splitRatio)
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            isDragging = true
-                        }
-                    }
-                    let base = dragStartRatio ?? 0.50
-                    let raw = base + Double(value.translation.width / max(1, totalAvailableWidth))
-                    let snapped = SplitRatioAllocator.snap(raw)
+        .frame(width: 8)
+        .frame(maxHeight: .infinity)
+        .overlay {
+            Color.clear
+                .frame(width: 24)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("splitWorkspace"))
+                        .onChanged { value in
+                            if dragStartRatio == nil {
+                                dragStartRatio = SplitRatioAllocator.clamp(splitRatio)
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    isDragging = true
+                                }
+                            }
+                            let base = dragStartRatio ?? 0.50
+                            let raw = base + Double(value.translation.width / max(1, totalAvailableWidth))
+                            let snapped = SplitRatioAllocator.snap(raw)
 
-                    if let detent = snapped.snappedDetent {
-                        if lastSnappedDetent != detent {
-                            lastSnappedDetent = detent
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if let detent = snapped.snappedDetent {
+                                if lastSnappedDetent != detent {
+                                    lastSnappedDetent = detent
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                            } else {
+                                lastSnappedDetent = nil
+                            }
+                            if let livePreviewRatio {
+                                livePreviewRatio.wrappedValue = snapped.ratio
+                            } else {
+                                splitRatio = snapped.ratio
+                            }
                         }
-                    } else {
-                        lastSnappedDetent = nil
-                    }
-                    if let livePreviewRatio {
-                        livePreviewRatio.wrappedValue = snapped.ratio
-                    } else {
-                        splitRatio = snapped.ratio
-                    }
+                        .onEnded { _ in
+                            if let livePreviewRatio, let finalRatio = livePreviewRatio.wrappedValue {
+                                splitRatio = SplitRatioAllocator.clamp(finalRatio)
+                                livePreviewRatio.wrappedValue = nil
+                            }
+                            dragStartRatio = nil
+                            lastSnappedDetent = nil
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                isDragging = false
+                            }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onResetToHalf()
                 }
-                .onEnded { _ in
-                    if let livePreviewRatio, let finalRatio = livePreviewRatio.wrappedValue {
-                        splitRatio = SplitRatioAllocator.clamp(finalRatio)
-                        livePreviewRatio.wrappedValue = nil
-                    }
-                    dragStartRatio = nil
-                    lastSnappedDetent = nil
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        isDragging = false
-                    }
-                }
-        )
-        .onTapGesture(count: 2) {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            onResetToHalf()
         }
         .accessibilityLabel("拖动调整左右窗口比例（25% 至 75%），双击恢复 50 比 50")
     }

@@ -311,6 +311,22 @@ struct PDFAnnotatorView: View {
     }
 }
 
+private final class StudyOSFitAwarePDFView: PDFView {
+    var onBoundsSizeChanged: ((CGSize) -> Void)?
+    private var lastReportedBoundsSize: CGSize = .zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = bounds.size
+        guard size.width > 10, size.height > 10 else { return }
+        if abs(size.width - lastReportedBoundsSize.width) > 1.0
+            || abs(size.height - lastReportedBoundsSize.height) > 1.0 {
+            lastReportedBoundsSize = size
+            onBoundsSizeChanged?(size)
+        }
+    }
+}
+
 private struct PDFInkRepresentable: UIViewRepresentable {
     let documentNode: DocumentNode
     let pencilOnly: Bool
@@ -330,7 +346,13 @@ private struct PDFInkRepresentable: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
+        let pdfView = StudyOSFitAwarePDFView()
+        pdfView.onBoundsSizeChanged = { [weak coordinator = context.coordinator, weak pdfView] _ in
+            guard let coordinator, let pdfView else { return }
+            DispatchQueue.main.async {
+                coordinator.handleBoundsSizeChanged(for: pdfView)
+            }
+        }
         let isContinuous = controller.isContinuousScroll
         pdfView.displayMode = isContinuous ? .singlePageContinuous : .singlePage
         pdfView.displayDirection = isContinuous ? .vertical : .horizontal
@@ -460,7 +482,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             coordinator.lastIsContinuousScroll = desiredContinuous
             pdfView.displayMode = desiredContinuous ? .singlePageContinuous : .singlePage
             pdfView.displayDirection = desiredContinuous ? .vertical : .horizontal
-            pdfView.autoScales = true
+            pdfView.autoScales = !controller.isZoomLocked
             if coordinator.needsScaleLimitsUpdate(for: pdfView) {
                 coordinator.updateScaleLimits(for: pdfView)
             }
@@ -542,6 +564,8 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         private var lastScaleBoundsSize: CGSize = .zero
         private var lastScaleDisplayMode: PDFDisplayMode?
         private var autoFitScale: CGFloat = 0
+        private var lockedScaleFactor: CGFloat? = nil
+        private var wasZoomLocked: Bool = false
         private var loadGeneration: Int = 0
         private var loadTask: Task<Void, Never>?
         private var ocrIndexTask: Task<Void, Never>?
@@ -759,7 +783,33 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                   let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) else {
                 return
             }
-            scrollView.pinchGestureRecognizer?.isEnabled = !locked
+            if locked {
+                if !wasZoomLocked || lockedScaleFactor == nil {
+                    if pdfView.scaleFactor > 0 {
+                        lockedScaleFactor = pdfView.scaleFactor
+                    }
+                    wasZoomLocked = true
+                }
+                if pdfView.autoScales {
+                    pdfView.autoScales = false
+                }
+                scrollView.pinchGestureRecognizer?.isEnabled = false
+                if let keep = lockedScaleFactor, keep > 0, abs(pdfView.scaleFactor - keep) > 0.002 {
+                    pdfView.scaleFactor = min(6.0, max(0.5, keep))
+                }
+            } else {
+                let didUnlock = wasZoomLocked
+                if wasZoomLocked {
+                    lockedScaleFactor = nil
+                    wasZoomLocked = false
+                }
+                scrollView.pinchGestureRecognizer?.isEnabled = true
+                if didUnlock,
+                   pdfView.scaleFactorForSizeToFit > 0,
+                   abs(pdfView.scaleFactor - pdfView.scaleFactorForSizeToFit) <= 0.02 {
+                    pdfView.autoScales = true
+                }
+            }
         }
 
         func highlightSearchHit(pageIndex: Int, wordBox: StudyOCRWordBox?) {
@@ -899,9 +949,16 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                 self.parent.controller.currentPageIndex = safeIndex
                 self.parent.controller.documentToken = UUID()
 
+                let locked = self.parent.controller.isZoomLocked
+                self.lockedScaleFactor = nil
+                pdfView.autoScales = !locked
+
                 self.updateScaleLimits(for: pdfView)
                 if let page = doc?.page(at: safeIndex) {
                     pdfView.go(to: page)
+                }
+                if locked {
+                    self.applyZoomLock(true)
                 }
                 self.notifyPageChanged()
             }
@@ -969,6 +1026,25 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             }
         }
 
+        func handleBoundsSizeChanged(for pdfView: PDFView) {
+            if needsScaleLimitsUpdate(for: pdfView) {
+                updateScaleLimits(for: pdfView, preserveManualZoom: true)
+                scheduleBackingScaleUpdate(for: pdfView)
+            }
+            let locked = MainActor.assumeIsolated { self.parent.controller.isZoomLocked }
+            if locked {
+                if pdfView.autoScales {
+                    pdfView.autoScales = false
+                }
+                if let keep = lockedScaleFactor, keep > 0 {
+                    let clamped = min(6.0, max(0.5, keep))
+                    if abs(pdfView.scaleFactor - clamped) > 0.002 {
+                        pdfView.scaleFactor = clamped
+                    }
+                }
+            }
+        }
+
         func needsScaleLimitsUpdate(for pdfView: PDFView) -> Bool {
             let size = pdfView.bounds.size
             guard size.width > 10, size.height > 10 else { return false }
@@ -982,23 +1058,42 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             guard fitScale > 0 else { return }
             let previousFit = autoFitScale
             let previousScale = pdfView.scaleFactor
+            let locked = MainActor.assumeIsolated { self.parent.controller.isZoomLocked }
             autoFitScale = fitScale
             lastScaleBoundsSize = pdfView.bounds.size
             lastScaleDisplayMode = pdfView.displayMode
-            let targetMin = min(6.0, max(0.5, fitScale * 0.75))
+            var targetMin = min(6.0, max(0.5, fitScale * 0.75))
+            if locked {
+                let keep = lockedScaleFactor ?? previousScale
+                if keep > 0 {
+                    targetMin = min(targetMin, min(6.0, max(0.5, keep)))
+                }
+            }
             if abs(pdfView.minScaleFactor - targetMin) > 0.001 {
                 pdfView.minScaleFactor = targetMin
             }
             if abs(pdfView.maxScaleFactor - 6.0) > 0.001 {
                 pdfView.maxScaleFactor = 6.0
             }
-            let locked = MainActor.assumeIsolated { self.parent.controller.isZoomLocked }
             if let scrollView = PDFInkRepresentable.findPDFScrollView(in: pdfView) {
                 scrollView.pinchGestureRecognizer?.isEnabled = !locked
             }
+            if locked && pdfView.autoScales {
+                pdfView.autoScales = false
+            }
             if preserveManualZoom {
-                if !locked && previousFit > 0 && abs(previousScale - previousFit) < 0.02 {
-                    pdfView.scaleFactor = fitScale
+                if locked {
+                    let keep = lockedScaleFactor ?? previousScale
+                    if keep > 0 {
+                        let clamped = min(6.0, max(0.5, keep))
+                        if abs(pdfView.scaleFactor - clamped) > 0.001 {
+                            pdfView.scaleFactor = clamped
+                        }
+                    }
+                } else if previousFit == 0 || previousScale <= previousFit * 1.08 {
+                    if abs(pdfView.scaleFactor - fitScale) > 0.005 {
+                        pdfView.scaleFactor = fitScale
+                    }
                 } else if previousScale > 0 {
                     let clamped = min(6.0, max(targetMin, previousScale))
                     if abs(pdfView.scaleFactor - clamped) > 0.001 {

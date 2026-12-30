@@ -630,134 +630,202 @@ struct DualPaneScratchpadView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: StudyDesign.spacingXS) {
-            StudySegmentedPill(
-                items: ScratchpadScope.allCases,
-                selection: $scope,
-                title: { item in
-                    item == .margin ? "随页 P.\(currentPDFPageIndex + 1)" : item.rawValue
-                }
-            )
+        GeometryReader { geo in
+            let isNarrow = geo.size.width < 430
+            let isUltraNarrow = geo.size.width < 340
 
-            Spacer(minLength: StudyDesign.spacingXS)
-
-            if let onReturnToDocument {
-                Button(action: onReturnToDocument) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.richtext")
-                            .font(.caption.weight(.semibold))
-                        Text("回文稿")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.primary.opacity(0.86))
-                    .padding(.horizontal, StudyDesign.spacingS)
-                    .frame(minHeight: 30)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(StudyDesign.mutedFill(colorScheme))
-                    )
-                    .fixedSize()
-                    .frame(minHeight: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("回文稿")
-            }
-
-            if let onSwapPanes {
-                StudyIconButton(
-                    systemImage: "arrow.left.arrow.right",
-                    accessibilityLabel: "交换左右窗口",
-                    size: 30,
-                    action: onSwapPanes
+            HStack(spacing: isNarrow ? 2 : StudyDesign.spacingXS) {
+                StudySegmentedPill(
+                    items: ScratchpadScope.allCases,
+                    selection: $scope,
+                    title: { item in
+                        if item == .margin {
+                            return isNarrow ? "P.\(currentPDFPageIndex + 1)" : "随页 P.\(currentPDFPageIndex + 1)"
+                        }
+                        return isUltraNarrow ? "草稿" : item.rawValue
+                    },
+                    compact: true
                 )
-            }
+                .frame(maxWidth: isNarrow ? 150 : 210)
+                .layoutPriority(1)
 
-            Menu {
-                ForEach(ScratchPaperTemplate.allCases) { tpl in
-                    Button {
-                        selectTemplate(tpl)
-                    } label: {
-                        Label(
-                            tpl.rawValue,
-                            systemImage: paperTemplate == tpl ? "checkmark" : tpl.systemImage
+                Spacer(minLength: StudyDesign.spacingXS)
+
+                if let onReturnToDocument {
+                    Button(action: onReturnToDocument) {
+                        if isNarrow {
+                            Image(systemName: "doc.richtext")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.84))
+                                .frame(width: 28, height: 28)
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        } else {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.richtext")
+                                    .font(.caption.weight(.semibold))
+                                Text("回文稿")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.primary.opacity(0.86))
+                            .padding(.horizontal, StudyDesign.spacingS)
+                            .frame(height: 26)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(StudyDesign.mutedFill(colorScheme).opacity(0.72))
+                            )
+                            .fixedSize()
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回文稿")
+                }
+
+                if !isUltraNarrow, let onSwapPanes {
+                    if isNarrow {
+                        Button(action: onSwapPanes) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.84))
+                                .frame(width: 28, height: 28)
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("交换左右窗口")
+                    } else {
+                        StudyIconButton(
+                            systemImage: "arrow.left.arrow.right",
+                            accessibilityLabel: "交换左右窗口",
+                            size: 28,
+                            action: onSwapPanes
                         )
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: paperTemplate.systemImage)
-                        .font(.caption.weight(.semibold))
-                    Text(paperTemplate.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.primary.opacity(0.86))
-                .padding(.horizontal, StudyDesign.spacingS)
-                .frame(minWidth: StudyDesign.minTapTarget, minHeight: 30)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(StudyDesign.mutedFill(colorScheme))
-                )
-                .fixedSize()
-                .frame(minHeight: StudyDesign.minTapTarget)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("切换纸张模板")
 
-            Menu {
-                Button {
-                    if let canvas = canvasRef, canvas.performUndo() {
-                        saveCurrentDocument(canvas.document)
+                Menu {
+                    ForEach(ScratchPaperTemplate.allCases) { tpl in
+                        Button {
+                            selectTemplate(tpl)
+                        } label: {
+                            Label(
+                                tpl.rawValue,
+                                systemImage: paperTemplate == tpl ? "checkmark" : tpl.systemImage
+                            )
+                        }
                     }
                 } label: {
-                    Label("撤销", systemImage: "arrow.uturn.backward")
+                    if isNarrow {
+                        Image(systemName: paperTemplate.systemImage)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.86))
+                            .frame(width: 30, height: 26)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(StudyDesign.mutedFill(colorScheme).opacity(0.72))
+                            )
+                            .frame(width: 30)
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .contentShape(Rectangle())
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: paperTemplate.systemImage)
+                                .font(.caption.weight(.semibold))
+                            Text(paperTemplate.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .padding(.horizontal, StudyDesign.spacingS)
+                        .frame(height: 26)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(StudyDesign.mutedFill(colorScheme).opacity(0.72))
+                        )
+                        .fixedSize()
+                        .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
+                    }
                 }
-                Button {
-                    if let canvas = canvasRef, canvas.performRedo() {
-                        saveCurrentDocument(canvas.document)
+                .accessibilityLabel("切换纸张模板")
+
+                Menu {
+                    if isUltraNarrow, let onSwapPanes {
+                        Button(action: onSwapPanes) {
+                            Label("交换左右窗口", systemImage: "arrow.left.arrow.right")
+                        }
+                        Divider()
+                    }
+                    Button {
+                        if let canvas = canvasRef, canvas.performUndo() {
+                            saveCurrentDocument(canvas.document)
+                        }
+                    } label: {
+                        Label("撤销", systemImage: "arrow.uturn.backward")
+                    }
+                    Button {
+                        if let canvas = canvasRef, canvas.performRedo() {
+                            saveCurrentDocument(canvas.document)
+                        }
+                    } label: {
+                        Label("重做", systemImage: "arrow.uturn.forward")
+                    }
+                    Button {
+                        refreshSnippets()
+                    } label: {
+                        Label("刷新参考切片", systemImage: "arrow.clockwise")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        showClearConfirm = true
+                    } label: {
+                        Label(scope == .notebook ? "清空当前草稿页" : "清空随页批注", systemImage: "trash")
                     }
                 } label: {
-                    Label("重做", systemImage: "arrow.uturn.forward")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .frame(minWidth: isNarrow ? 28 : StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
                 }
-                Button {
-                    refreshSnippets()
-                } label: {
-                    Label("刷新参考切片", systemImage: "arrow.clockwise")
-                }
-                Divider()
-                Button(role: .destructive) {
-                    showClearConfirm = true
-                } label: {
-                    Label(scope == .notebook ? "清空当前草稿页" : "清空随页批注", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.86))
-                    .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多草稿操作")
+                .accessibilityLabel("更多草稿操作")
 
-            if let onClose {
-                StudyIconButton(
-                    systemImage: "xmark",
-                    accessibilityLabel: "收起演算栏",
-                    size: 30,
-                    action: onClose
-                )
+                if let onClose {
+                    if isNarrow {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.84))
+                                .frame(width: 28, height: 28)
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起演算栏")
+                    } else {
+                        StudyIconButton(
+                            systemImage: "xmark",
+                            accessibilityLabel: "收起演算栏",
+                            size: 28,
+                            action: onClose
+                        )
+                    }
+                }
             }
+            .padding(.horizontal, StudyDesign.spacingS)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
-        .padding(.horizontal, StudyDesign.spacingS)
-        .frame(minHeight: 38)
+        .frame(height: 36)
         .background(StudyDesign.elevatedSurface(colorScheme))
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(StudyDesign.hairline(colorScheme))
                 .frame(height: StudyDesign.hairlineWidth)
         }
+        .zIndex(1)
     }
 
     private var snippetReferenceStrip: some View {
@@ -809,28 +877,33 @@ struct DualPaneScratchpadView: View {
 
     private var notebookPaginationBar: some View {
         HStack(spacing: 2) {
-            StudyIconButton(
-                systemImage: "chevron.left",
-                accessibilityLabel: "上一页草稿",
-                size: 32,
-                action: { goToPage(scratchPageIndex - 1) }
-            )
-            .disabled(scratchPageIndex <= 0)
-            .opacity(scratchPageIndex <= 0 ? 0.35 : 1.0)
+            if scratchPageTotal > 1 {
+                StudyIconButton(
+                    systemImage: "chevron.left",
+                    accessibilityLabel: "上一页草稿",
+                    size: 32,
+                    action: { goToPage(scratchPageIndex - 1) }
+                )
+                .disabled(scratchPageIndex <= 0)
+                .opacity(scratchPageIndex <= 0 ? 0.42 : 1.0)
+            }
 
             Text("\(scratchPageIndex + 1) / \(max(1, scratchPageTotal))")
                 .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.primary.opacity(0.86))
-                .frame(minWidth: 44)
+                .foregroundStyle(.primary.opacity(0.90))
+                .frame(minWidth: scratchPageTotal > 1 ? 44 : 34)
+                .padding(.leading, scratchPageTotal > 1 ? 0 : 8)
 
-            StudyIconButton(
-                systemImage: "chevron.right",
-                accessibilityLabel: "下一页草稿",
-                size: 32,
-                action: { goToPage(scratchPageIndex + 1) }
-            )
-            .disabled(scratchPageIndex >= max(0, scratchPageTotal - 1))
-            .opacity(scratchPageIndex >= max(0, scratchPageTotal - 1) ? 0.35 : 1.0)
+            if scratchPageTotal > 1 {
+                StudyIconButton(
+                    systemImage: "chevron.right",
+                    accessibilityLabel: "下一页草稿",
+                    size: 32,
+                    action: { goToPage(scratchPageIndex + 1) }
+                )
+                .disabled(scratchPageIndex >= max(0, scratchPageTotal - 1))
+                .opacity(scratchPageIndex >= max(0, scratchPageTotal - 1) ? 0.42 : 1.0)
+            }
 
             Rectangle()
                 .fill(StudyDesign.hairline(colorScheme))
@@ -845,7 +918,13 @@ struct DualPaneScratchpadView: View {
             )
         }
         .padding(.horizontal, 6)
-        .studyOSGlassCapsule(prominent: true)
+        .frame(height: 38)
+        .background(StudyDesign.elevatedSurface(colorScheme), in: Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.26 : 0.07), radius: 4, x: 0, y: 1)
     }
 
     private func loadCurrentDocument() -> StudyInkDocument {

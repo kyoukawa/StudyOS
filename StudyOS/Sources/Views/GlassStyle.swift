@@ -76,7 +76,7 @@ struct StudyOSGlassCapsuleModifier: ViewModifier {
     var tint: Color? = nil
 
     func body(content: Content) -> some View {
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.08)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.06)
 
         content
             .background {
@@ -102,7 +102,7 @@ struct StudyOSGlassCapsuleModifier: ViewModifier {
                         lineWidth: 0.75
                     )
             }
-            .shadow(color: shadowColor, radius: prominent ? 12 : 6, x: 0, y: prominent ? 5 : 2)
+            .shadow(color: shadowColor, radius: prominent ? 8 : 4, x: 0, y: prominent ? 3 : 1)
     }
 }
 
@@ -114,7 +114,7 @@ struct StudyOSGlassCardModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.34) : Color.black.opacity(0.10)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.07)
 
         content
             .background {
@@ -138,7 +138,7 @@ struct StudyOSGlassCardModifier: ViewModifier {
                     lineWidth: 0.75
                 )
             }
-            .shadow(color: shadowColor, radius: prominent ? 18 : 8, x: 0, y: prominent ? 8 : 3)
+            .shadow(color: shadowColor, radius: prominent ? 10 : 5, x: 0, y: prominent ? 4 : 2)
     }
 }
 
@@ -410,8 +410,12 @@ struct StudySegmentedPill<Item: Identifiable & Hashable>: View {
     @Binding var selection: Item
     let title: (Item) -> String
     var systemImage: ((Item) -> String)? = nil
+    var compact: Bool = false
 
     var body: some View {
+        let innerHeight: CGFloat = compact ? 26 : StudyDesign.minTapTarget - 6
+        let horizontalPadding: CGFloat = compact ? StudyDesign.spacingS + 2 : StudyDesign.spacingM
+
         HStack(spacing: 2) {
             ForEach(items) { item in
                 let isSelected = selection == item
@@ -425,7 +429,7 @@ struct StudySegmentedPill<Item: Identifiable & Hashable>: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: compact ? 4 : 5) {
                         if let iconName = systemImage?(item) {
                             Image(systemName: iconName)
                                 .font(.caption.weight(.semibold))
@@ -436,8 +440,8 @@ struct StudySegmentedPill<Item: Identifiable & Hashable>: View {
                             .minimumScaleFactor(0.85)
                     }
                     .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                    .padding(.horizontal, StudyDesign.spacingM)
-                    .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget - 6)
+                    .padding(.horizontal, horizontalPadding)
+                    .frame(maxWidth: .infinity, minHeight: innerHeight, maxHeight: compact ? innerHeight : nil)
                     .background {
                         if isSelected {
                             Capsule(style: .continuous)
@@ -462,15 +466,17 @@ struct StudySegmentedPill<Item: Identifiable & Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 3)
-        .background(
+        .padding(.horizontal, compact ? 2 : 3)
+        .background {
             Capsule(style: .continuous)
                 .fill(StudyDesign.mutedFill(colorScheme))
                 .overlay(
                     Capsule(style: .continuous)
                         .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
                 )
-        )
+                .frame(height: compact ? 30 : nil)
+        }
+        .frame(height: compact ? 30 : nil)
     }
 }
 

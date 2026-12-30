@@ -601,7 +601,7 @@ struct InteractiveCardSheet: View {
                 ContentUnavailableView {
                     Label("暂无交互卡片内容", systemImage: "rectangle.on.rectangle.angled")
                 } description: {
-                    Text("在 AI 助教里复制 IUI Prompt 生成交互卡片后，点击「剪贴板粘贴」即可离线渲染并保存。")
+                    Text("复制外部 AI 生成的 <intelligent-ui> 交互卡片代码后，点击「从剪贴板粘贴」即可离线渲染并保存。")
                 } actions: {
                     HStack(spacing: 12) {
                         Button("从剪贴板粘贴") {

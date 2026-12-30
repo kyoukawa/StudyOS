@@ -374,11 +374,6 @@ struct StudyFloatingInkBar: View {
 
         if embeddedInBar {
             row
-                .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
-                }
         } else {
             row.studyOSGlassCapsule(prominent: true)
         }
@@ -395,6 +390,7 @@ struct StudyFloatingInkBar: View {
         let isActive = toolStore.activeSlotIndex == preset.id
         let swatchColor = Color(uiColor: preset.color.uiColor)
         let visualSize = chipVisualSize
+        let dotSize = min(15.5, max(10.5, 9.5 + preset.width * 0.9))
         let isPresented = Binding<Bool>(
             get: { editingPenSlot == preset.id },
             set: { presented in
@@ -413,32 +409,26 @@ struct StudyFloatingInkBar: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.22 : 0.12) : .clear)
+                    .fill(isActive ? swatchColor.opacity(colorScheme == .dark ? 0.20 : 0.12) : .clear)
                     .overlay(
                         Circle()
                             .strokeBorder(
-                                isActive ? swatchColor.opacity(0.60) : .clear,
-                                lineWidth: StudyDesign.hairlineWidth
+                                isActive ? swatchColor.opacity(0.68) : .clear,
+                                lineWidth: 1.25
                             )
                     )
                     .frame(width: visualSize, height: visualSize)
 
-                VStack(spacing: 2) {
-                    Circle()
-                        .fill(swatchColor)
-                        .frame(width: isActive ? 14 : 12, height: isActive ? 14 : 12)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    colorScheme == .dark ? Color.white.opacity(0.30) : Color.black.opacity(0.16),
-                                    lineWidth: StudyDesign.hairlineWidth
-                                )
-                        )
-
-                    Capsule(style: .continuous)
-                        .fill(swatchColor.opacity(isActive ? 0.92 : 0.50))
-                        .frame(width: min(15, max(8, preset.width * 2.0)), height: min(3.0, max(1.5, preset.width * 0.45)))
-                }
+                Circle()
+                    .fill(swatchColor)
+                    .frame(width: dotSize, height: dotSize)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                colorScheme == .dark ? Color.white.opacity(0.30) : Color.black.opacity(0.16),
+                                lineWidth: StudyDesign.hairlineWidth
+                            )
+                    )
             }
             .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
             .contentShape(Rectangle())

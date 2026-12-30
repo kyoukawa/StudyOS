@@ -151,7 +151,12 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private let lassoLoopLayer = CAShapeLayer()
     private let selectionBoxLayer = CAShapeLayer()
     private let scaleHandleView = UIView()
+    private let scaleKnobView = UIView()
     private let lassoMenuView = UIView()
+    private let lassoMenuDivider = UIView()
+    private var lassoActionButtons: [UIButton] = []
+    private var lassoDeleteButton: UIButton?
+    private var lassoSwatchDots: [UIView] = []
     private let scalePanRecognizer = UIPanGestureRecognizer()
 
     private static let lassoMenuHeight: CGFloat = 46
@@ -295,22 +300,18 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         scaleHandleView.isHidden = true
         scaleHandleView.accessibilityLabel = "缩放所选笔迹"
 
-        let knob = UIView(frame: CGRect(
+        scaleKnobView.frame = CGRect(
             x: (Self.scaleHandleHitSize - Self.scaleHandleVisualSize) * 0.5,
             y: (Self.scaleHandleHitSize - Self.scaleHandleVisualSize) * 0.5,
             width: Self.scaleHandleVisualSize,
             height: Self.scaleHandleVisualSize
-        ))
-        knob.isUserInteractionEnabled = false
-        knob.backgroundColor = UIColor(cgColor: CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.98))
-        knob.layer.cornerRadius = Self.scaleHandleVisualSize * 0.5
-        knob.layer.borderColor = accentCG
-        knob.layer.borderWidth = 2.0
-        knob.layer.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        knob.layer.shadowOpacity = 0.16
-        knob.layer.shadowRadius = 3
-        knob.layer.shadowOffset = CGSize(width: 0, height: 1)
-        scaleHandleView.addSubview(knob)
+        )
+        scaleKnobView.isUserInteractionEnabled = false
+        scaleKnobView.layer.cornerRadius = Self.scaleHandleVisualSize * 0.5
+        scaleKnobView.layer.borderWidth = 2.0
+        scaleKnobView.layer.shadowRadius = 3
+        scaleKnobView.layer.shadowOffset = CGSize(width: 0, height: 1)
+        scaleHandleView.addSubview(scaleKnobView)
 
         scalePanRecognizer.addTarget(self, action: #selector(handleScalePan(_:)))
         scalePanRecognizer.maximumNumberOfTouches = 1
@@ -318,15 +319,59 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         addSubview(scaleHandleView)
 
         configureLassoMenu()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: StudyInkCanvasView, _) in
+            self.applyLassoDynamicColors()
+        }
+        applyLassoDynamicColors()
+    }
+
+    private func applyLassoDynamicColors() {
+        let tc = traitCollection
+        let isDark = tc.userInterfaceStyle == .dark
+
+        let accentColor = isDark
+            ? UIColor(red: 0x5B / 255.0, green: 0x9B / 255.0, blue: 0xD5 / 255.0, alpha: 0.94)
+            : UIColor(red: 0.145, green: 0.329, blue: 0.502, alpha: 0.92)
+        let accentCG = accentColor.cgColor
+        let haloCG = (isDark
+            ? UIColor.black.withAlphaComponent(0.72)
+            : UIColor.white.withAlphaComponent(0.65)
+        ).cgColor
+
+        for shape in [lassoLoopLayer, selectionBoxLayer] {
+            shape.strokeColor = accentCG
+            shape.shadowColor = haloCG
+        }
+
+        let separatorCG = UIColor.separator.resolvedColor(with: tc).cgColor
+        let shadowCG = UIColor.black.cgColor
+
+        scaleKnobView.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.96)
+        scaleKnobView.layer.borderColor = accentCG
+        scaleKnobView.layer.shadowColor = shadowCG
+        scaleKnobView.layer.shadowOpacity = isDark ? 0.38 : 0.16
+
+        lassoMenuView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
+        lassoMenuView.layer.borderColor = separatorCG
+        lassoMenuView.layer.shadowColor = shadowCG
+        lassoMenuView.layer.shadowOpacity = isDark ? 0.36 : 0.14
+
+        lassoMenuDivider.backgroundColor = UIColor.separator
+
+        for dot in lassoSwatchDots {
+            dot.layer.borderColor = separatorCG
+        }
+
+        for btn in lassoActionButtons {
+            btn.tintColor = UIColor.label
+        }
+        lassoDeleteButton?.tintColor = UIColor.systemRed
     }
 
     private func configureLassoMenu() {
-        lassoMenuView.backgroundColor = UIColor(cgColor: CGColor(srgbRed: 0.985, green: 0.988, blue: 0.992, alpha: 0.97))
+        lassoMenuView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
         lassoMenuView.layer.cornerRadius = Self.lassoMenuHeight * 0.5
         lassoMenuView.layer.borderWidth = 0.75
-        lassoMenuView.layer.borderColor = CGColor(srgbRed: 0.12, green: 0.15, blue: 0.20, alpha: 0.14)
-        lassoMenuView.layer.shadowColor = CGColor(srgbRed: 0.05, green: 0.08, blue: 0.12, alpha: 1.0)
-        lassoMenuView.layer.shadowOpacity = 0.14
         lassoMenuView.layer.shadowRadius = 10
         lassoMenuView.layer.shadowOffset = CGSize(width: 0, height: 4)
         lassoMenuView.isHidden = true
@@ -346,6 +391,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             stack.bottomAnchor.constraint(equalTo: lassoMenuView.bottomAnchor)
         ])
 
+        lassoSwatchDots.removeAll()
         for (index, swatch) in Self.quickRecolorPalette.enumerated() {
             let btn = UIButton(type: .system)
             btn.tag = index
@@ -358,9 +404,9 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             dot.backgroundColor = swatch.uiColor
             dot.layer.cornerRadius = 9
             dot.layer.borderWidth = 1.0
-            dot.layer.borderColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.9)
             dot.translatesAutoresizingMaskIntoConstraints = false
             btn.addSubview(dot)
+            lassoSwatchDots.append(dot)
             NSLayoutConstraint.activate([
                 dot.widthAnchor.constraint(equalToConstant: 18),
                 dot.heightAnchor.constraint(equalToConstant: 18),
@@ -372,34 +418,33 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             stack.addArrangedSubview(btn)
         }
 
-        let divider = UIView()
-        divider.backgroundColor = UIColor(cgColor: CGColor(srgbRed: 0.12, green: 0.15, blue: 0.20, alpha: 0.14))
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        divider.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        stack.addArrangedSubview(divider)
-
-        let inkTint = UIColor(cgColor: CGColor(srgbRed: 0.12, green: 0.16, blue: 0.22, alpha: 1.0))
-        let dangerTint = UIColor(cgColor: CGColor(srgbRed: 0.706, green: 0.137, blue: 0.094, alpha: 1.0))
+        lassoMenuDivider.backgroundColor = UIColor.separator
+        lassoMenuDivider.translatesAutoresizingMaskIntoConstraints = false
+        lassoMenuDivider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        lassoMenuDivider.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        stack.addArrangedSubview(lassoMenuDivider)
 
         let duplicateBtn = makeMenuIconButton(
             systemName: "plus.square.on.square",
-            tint: inkTint,
+            tint: UIColor.label,
             label: "复制",
             action: #selector(didTapDuplicateSelection)
         )
         let extractBtn = makeMenuIconButton(
             systemName: "rectangle.portrait.and.arrow.right",
-            tint: inkTint,
+            tint: UIColor.label,
             label: "提取到草稿",
             action: #selector(didTapExtractSelection)
         )
         let deleteBtn = makeMenuIconButton(
             systemName: "trash",
-            tint: dangerTint,
+            tint: UIColor.systemRed,
             label: "删除",
             action: #selector(didTapDeleteSelection)
         )
+
+        lassoActionButtons = [duplicateBtn, extractBtn]
+        lassoDeleteButton = deleteBtn
 
         stack.addArrangedSubview(duplicateBtn)
         stack.addArrangedSubview(extractBtn)
