@@ -829,10 +829,9 @@ struct MainSplitView: View {
                     }
                 }
                 for item in pagesByDocKey.values {
-                    let sortedPages = Array(item.pages).sorted()
                     OfflineUploadQueue.shared.enqueue(
                         relativePath: item.doc.relativePath,
-                        pageIndices: sortedPages,
+                        pageIndices: item.pages,
                         notebookIndices: nil
                     )
                     Task { @MainActor in
