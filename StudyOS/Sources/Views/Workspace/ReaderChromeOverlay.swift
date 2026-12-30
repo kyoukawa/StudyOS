@@ -279,7 +279,7 @@ struct UnifiedReaderTopBar: View {
             if !recentEntries.isEmpty {
                 Section("新开标签 · 最近打开") {
                     ForEach(recentEntries.prefix(6)) { entry in
-                        let key = entry.documentKey ?? StableKeyBuilder.logicalKey(for: $0.relativePath)
+                        let key = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
                         if let node = workspaceStore.findDocumentNode(logicalKey: key) {
                             Button {
                                 onOpenDocumentInPrimaryPane(node, entry.lastPageIndex)
