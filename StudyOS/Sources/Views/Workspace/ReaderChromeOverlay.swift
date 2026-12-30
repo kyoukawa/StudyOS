@@ -18,9 +18,9 @@ struct UnifiedReaderTopBar: View {
     let pencilOnly: Bool
 
     let onSplitSameDocument: (Double?) -> Void
-    let onOpenDocumentInPrimaryPane: (DocumentNode, Int?) -> Void
+    let onOpenDocumentInFocusedPane: (DocumentNode, Int?) -> Void
     let onShowFileImporter: () -> Void
-    let onAlignSecondaryNextPage: () -> Void
+    let onAlignOtherPaneNextPage: () -> Void
     let onSwapSplitPanes: () -> Void
     let onCloseSplit: () -> Void
     let onShowNavigator: () -> Void
@@ -87,15 +87,11 @@ struct UnifiedReaderTopBar: View {
     }
 
     private var focusedSideShortTag: String? {
-        guard workbench.isShowingDualDocuments else { return nil }
-        let isPrimaryOnLeft = !workbench.isSplitSwapped
-        let isLeftFocused = (workbench.focusedPaneID == .primary && isPrimaryOnLeft)
-            || (workbench.focusedPaneID == .secondary && !isPrimaryOnLeft)
-        return isLeftFocused ? "左" : "右"
+        workbench.isShowingDualDocuments ? workbench.focusedPaneID.shortTag : nil
     }
 
     private var isSingleTabUnsplit: Bool {
-        !workbench.isSplitActive && workbench.primaryPane.tabs.count <= 1
+        !workbench.isSplitActive && workbench.leftPane.tabs.count <= 1
     }
 
     var body: some View {
@@ -285,7 +281,7 @@ struct UnifiedReaderTopBar: View {
                         let key = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
                         if let node = workspaceStore.findDocumentNode(logicalKey: key) {
                             Button {
-                                onOpenDocumentInPrimaryPane(node, entry.lastPageIndex)
+                                onOpenDocumentInFocusedPane(node, entry.lastPageIndex)
                             } label: {
                                 Label(entry.name, systemImage: node.kind.iconName)
                             }
@@ -329,7 +325,7 @@ struct UnifiedReaderTopBar: View {
 
             HStack(spacing: 4) {
                 if isPhoneWidth {
-                    phoneCompanionToggle(for: doc)
+                    phoneAuxiliaryToggle(for: doc)
                 } else {
                     splitAndRatioControl(for: doc, showTextLabel: !isVeryCompact)
                 }
@@ -384,19 +380,19 @@ struct UnifiedReaderTopBar: View {
         }
     }
 
-    private func phoneCompanionToggle(for doc: DocumentNode) -> some View {
-        let isCompanionActive = workbench.isSplitActive && workbench.auxiliaryMode != .none
+    private func phoneAuxiliaryToggle(for doc: DocumentNode) -> some View {
+        let isAuxActive = workbench.isSplitActive && workbench.auxiliaryMode != .none
         return StudyIconButton(
-            systemImage: isCompanionActive ? "doc.richtext" : "book.pages",
-            isActive: isCompanionActive,
-            accessibilityLabel: isCompanionActive ? "返回文稿阅读" : "打开本页交互学案",
+            systemImage: isAuxActive ? "doc.richtext" : "square.and.pencil",
+            isActive: isAuxActive,
+            accessibilityLabel: isAuxActive ? "返回文稿阅读" : "打开演算草稿",
             size: 34
         ) {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                if isCompanionActive {
+                if isAuxActive {
                     workbench.toggleAuxiliaryMode(.none)
                 } else {
-                    workbench.toggleAuxiliaryMode(doc.kind == .pdf ? .companion : .copilot)
+                    workbench.toggleAuxiliaryMode(.scratchpad)
                 }
             }
         }
@@ -407,14 +403,13 @@ struct UnifiedReaderTopBar: View {
         let accent = StudyDesign.accent(colorScheme)
 
         if workbench.isSplitActive {
-            let ratioText = SplitRatioAllocator.percentageLabel(for: splitRatio, isSwapped: workbench.isSplitSwapped)
+            let ratioText = SplitRatioAllocator.percentageLabel(for: splitRatio)
             Menu {
                 ForEach(SplitRatioPreset.allCases) { preset in
-                    let effectiveTarget = workbench.isSplitSwapped ? (1.0 - preset.ratio) : preset.ratio
-                    let isCurrent = abs(splitRatio - effectiveTarget) <= 0.025
+                    let isCurrent = abs(splitRatio - preset.ratio) <= 0.025
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            splitRatio = effectiveTarget
+                            splitRatio = preset.ratio
                         }
                     } label: {
                         if isCurrent {
@@ -427,10 +422,11 @@ struct UnifiedReaderTopBar: View {
 
                 Divider()
 
-                if workbench.auxiliaryMode != .none, workbench.secondaryPane.selectedDocument != nil {
+                if workbench.auxiliaryMode != .none,
+                   workbench.pane(for: workbench.auxiliaryHostPaneID.opposite).selectedDocument != nil {
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            workbench.auxiliaryMode = .none
+                            workbench.toggleAuxiliaryMode(.none)
                         }
                     } label: {
                         Label("返回双文稿并排", systemImage: "doc.on.doc")
@@ -440,10 +436,10 @@ struct UnifiedReaderTopBar: View {
                 if doc.kind == .pdf {
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            onAlignSecondaryNextPage()
+                            onAlignOtherPaneNextPage()
                         }
                     } label: {
-                        Label("右窗对齐下一页 (P+1)", systemImage: "doc.on.doc")
+                        Label("另一窗对齐下一页 (P+1)", systemImage: "doc.on.doc")
                     }
                 }
 
@@ -454,7 +450,7 @@ struct UnifiedReaderTopBar: View {
                 Divider()
 
                 Button(role: .destructive, action: onCloseSplit) {
-                    Label("收起分屏", systemImage: "rectangle.portrait")
+                    Label("仅保留当前窗（合并标签）", systemImage: "rectangle.portrait")
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -539,7 +535,7 @@ struct ReaderChromeOverlay: View {
     @Binding var isChromeHidden: Bool
     let showThumbnailBar: Bool
     let showPairedTeXSource: Bool
-    let isPhoneCompanionCoveringReader: Bool
+    let isPhoneAuxiliaryCoveringReader: Bool
     let toastMessage: String?
     var onShowToast: ((String) -> Void)? = nil
 
@@ -575,7 +571,7 @@ struct ReaderChromeOverlay: View {
     private var shouldShowPhoneBottomInkBar: Bool {
         horizontalSizeClass == .compact
             && !isChromeHidden
-            && !isPhoneCompanionCoveringReader
+            && !isPhoneAuxiliaryCoveringReader
             && workspaceStore.selectedDocument?.kind == .pdf
             && !showPairedTeXSource
     }

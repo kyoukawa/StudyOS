@@ -31,7 +31,7 @@ struct MainSplitView: View {
     @State private var showSettings: Bool = false
     @State private var showNavigatorSheet: Bool = false
     @State private var navigatorInitialTab: PDFNavigationTab = .outline
-    @State private var navigatorPaneID: WorkspacePaneID = .primary
+    @State private var navigatorPaneID: WorkspacePaneID = .left
     @State private var showShiftPopover: Bool = false
     @State private var showFolderImporter: Bool = false
     @State private var showFileImporter: Bool = false
@@ -82,29 +82,37 @@ struct MainSplitView: View {
                             onSplitSameDocument: { preferredRatio in
                                 triggerSameDocumentDualSplit(preferredRatio: preferredRatio)
                             },
-                            onOpenDocumentInPrimaryPane: { node, page in
-                                openDocumentInPane(node, paneID: .primary, atPage: page)
+                            onOpenDocumentInFocusedPane: { node, page in
+                                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
                             },
                             onShowFileImporter: {
-                                fileImportTargetPaneID = .primary
+                                fileImportTargetPaneID = focusedPane.paneID
                                 showFileImporter = true
                             },
-                            onAlignSecondaryNextPage: {
-                                workbench.alignSecondaryToNextPage()
-                                let rightPage = workbench.secondaryPane.currentPageIndex + 1
-                                showToast("右窗已对齐第 \(rightPage) 页")
+                            onAlignOtherPaneNextPage: {
+                                if let res = workbench.alignOtherPaneToNextPage(from: focusedPane.paneID) {
+                                    showToast("已在\(res.targetPaneID.label)对齐第 \(res.pageNumber) 页")
+                                    persistSceneSnapshot()
+                                }
                             },
                             onSwapSplitPanes: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                                     workbench.swapPanes()
+                                    sceneSplitRatio = SplitRatioAllocator.invert(sceneSplitRatio)
                                 }
                                 persistSceneSnapshot()
                             },
                             onCloseSplit: {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                                    workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: workspaceStore)
+                                    workbench.closePane(
+                                        workbench.focusedPaneID.opposite,
+                                        mergeTabsIntoRemaining: true,
+                                        workspaceStore: workspaceStore
+                                    )
                                 }
+                                loadPairedTeXIfNeeded()
+                                syncPlatformSnapshots()
                                 persistSceneSnapshot()
                             },
                             onShowNavigator: {
@@ -163,7 +171,7 @@ struct MainSplitView: View {
                             isChromeHidden: $isChromeHidden,
                             showThumbnailBar: showThumbnailBar,
                             showPairedTeXSource: focusedPane.showPairedTeXSource,
-                            isPhoneCompanionCoveringReader: isPhoneAuxiliaryActive,
+                            isPhoneAuxiliaryCoveringReader: isPhoneAuxiliaryActive,
                             toastMessage: toastMessage,
                             onShowToast: showToast
                         )
@@ -198,18 +206,35 @@ struct MainSplitView: View {
                         editingBookmark = item
                     },
                     onTriggerSync: { Task { await triggerOneClickSync() } },
-                    onOpenInPrimaryPane: { node, page in
+                    isSplitActive: workbench.isShowingDualDocuments,
+                    leftDocumentKey: workbench.leftPane.selectedDocument?.logicalKey,
+                    rightDocumentKey: workbench.rightPane.selectedDocument?.logicalKey,
+                    focusedDocumentKey: focusedPane.selectedDocument?.logicalKey,
+                    onOpenInFocusedPane: { node, page in
                         openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                             isSidebarPresented = false
                         }
                     },
-                    onOpenInSecondaryPane: { node, page in
-                        openDocumentInPane(node, paneID: .secondary, atPage: page)
+                    onOpenInSplitPane: { node, page in
+                        var targetID: WorkspacePaneID = .right
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
+                        }
+                        loadPairedTeXIfNeeded()
+                        syncPlatformSnapshots()
+                        persistSceneSnapshot()
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                             isSidebarPresented = false
                         }
-                        showToast("已在副窗并排打开：\(node.name)")
+                        showToast("已在\(targetID.label)并排打开：\(node.name)")
+                    },
+                    onOpenInPane: { node, paneID, page in
+                        openDocumentInPane(node, paneID: paneID, atPage: page)
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                            isSidebarPresented = false
+                        }
+                        showToast("已在\(paneID.label)打开：\(node.name)")
                     }
                 )
                 .transition(.move(edge: .leading).combined(with: .opacity))
@@ -260,11 +285,7 @@ struct MainSplitView: View {
             FolderDocumentPicker(
                 onPick: { url in
                     showFolderImporter = false
-                    workbench.primaryPane.tabs.removeAll()
-                    workbench.primaryPane.selectedDocument = nil
-                    workbench.secondaryPane.tabs.removeAll()
-                    workbench.secondaryPane.selectedDocument = nil
-                    workbench.isSplitActive = false
+                    workbench.resetAllPanes()
                     workspaceStore.mountFolder(url: url)
                 },
                 onCancel: { showFolderImporter = false }
@@ -332,7 +353,7 @@ struct MainSplitView: View {
         .onChange(of: workbench.isSplitActive) { _, _ in
             persistSceneSnapshot()
         }
-        .onChange(of: workbench.isSplitSwapped) { _, _ in
+        .onChange(of: workbench.auxiliaryHostPaneID) { _, _ in
             persistSceneSnapshot()
         }
         .onChange(of: workbench.auxiliaryMode) { _, _ in
@@ -355,8 +376,8 @@ struct MainSplitView: View {
 
     @ViewBuilder
     private var detailReader: some View {
-        if workbench.primaryPane.selectedDocument == nil
-            && workbench.secondaryPane.selectedDocument == nil
+        if workbench.leftPane.selectedDocument == nil
+            && workbench.rightPane.selectedDocument == nil
             && workspaceStore.selectedDocument == nil {
             emptyLaunchWorkspace
         } else {
@@ -368,126 +389,73 @@ struct MainSplitView: View {
         GeometryReader { geo in
             let totalWidth = max(1, geo.size.width)
             let canSplitSideBySide = totalWidth >= 560
+            let hasAuxHostDoc = workbench.pane(for: workbench.auxiliaryHostPaneID).selectedDocument != nil
             let showSideBySideSplit = workbench.isSplitActive && canSplitSideBySide
+                && (workbench.auxiliaryMode != .none ? hasAuxHostDoc : workbench.rightPane.selectedDocument != nil)
             let showPhoneFullWidthAux = workbench.isSplitActive && !canSplitSideBySide && workbench.auxiliaryMode != .none
             let clampedRatio = SplitRatioAllocator.clamp(sceneSplitRatio)
             let dividerWidth: CGFloat = 16
             let availableWidth = max(1, totalWidth - (showSideBySideSplit ? dividerWidth : 0))
-            let primaryWidth = showSideBySideSplit ? availableWidth * clampedRatio : totalWidth
-            let secondaryWidth = max(1, availableWidth - primaryWidth)
+            let leftWidth = showSideBySideSplit ? availableWidth * clampedRatio : totalWidth
+            let rightWidth = max(1, availableWidth - leftWidth)
 
-            if showPhoneFullWidthAux, let primaryDoc = workbench.primaryPane.selectedDocument ?? workspaceStore.selectedDocument {
-                auxiliaryPane(for: primaryDoc, isPhoneFullWidth: true)
+            if showPhoneFullWidthAux {
+                let hostPane = workbench.pane(for: workbench.auxiliaryHostPaneID)
+                auxiliaryPane(for: hostPane, isPhoneFullWidth: true)
                     .frame(width: totalWidth)
                     .frame(maxHeight: .infinity)
                     .transition(.opacity)
             } else {
                 HStack(spacing: 0) {
-                    if showSideBySideSplit && workbench.isSplitSwapped {
-                        secondarySplitSlot(showSplit: showSideBySideSplit)
-                            .frame(width: secondaryWidth)
+                    if showSideBySideSplit && workbench.auxiliaryMode != .none && workbench.auxiliaryHostPaneID == .right {
+                        auxiliaryPane(for: workbench.rightPane, isPhoneFullWidth: false)
+                            .frame(width: leftWidth)
                             .frame(maxHeight: .infinity)
                             .transition(.move(edge: .leading).combined(with: .opacity))
 
-                        SplitRatioDividerView(
-                            splitRatio: $sceneSplitRatio,
-                            isSwapped: workbench.isSplitSwapped,
-                            totalAvailableWidth: availableWidth,
-                            onResetToHalf: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    sceneSplitRatio = 0.50
-                                }
-                                showToast("已恢复 50:50 对称比例")
-                            },
-                            livePreviewRatio: $liveSplitPreviewRatio
-                        )
-                        .frame(width: dividerWidth)
-                        .frame(maxHeight: .infinity)
-                    }
+                        splitDivider(availableWidth: availableWidth)
+                            .frame(width: dividerWidth)
+                            .frame(maxHeight: .infinity)
 
-                    WorkspaceDocumentPaneView(
-                        pane: workbench.primaryPane,
-                        isSplitActive: showSideBySideSplit,
-                        isFocused: !showSideBySideSplit || workbench.auxiliaryMode != .none || workbench.focusedPaneID == .primary,
-                        isChromeHidden: isChromeHidden,
-                        pencilOnly: $pencilOnly,
-                        toolStore: toolStore,
-                        onFocus: {
-                            workbench.focusPane(.primary, workspaceStore: workspaceStore)
-                        },
-                        onSelectTab: { tab in
-                            workbench.primaryPane.selectTab(tab)
-                            workbench.focusPane(.primary, workspaceStore: workspaceStore)
-                            loadPairedTeXIfNeeded()
-                            syncPlatformSnapshots()
-                            persistSceneSnapshot()
-                        },
-                        onCloseTab: { tab in
-                            workbench.closeTab(tab, in: .primary, workspaceStore: workspaceStore)
-                            loadPairedTeXIfNeeded()
-                            syncPlatformSnapshots()
-                            persistSceneSnapshot()
-                        },
-                        onSplitSameDocument: {
-                            triggerSameDocumentDualSplit(preferredRatio: nil)
-                        },
-                        onOpenDocumentInThisPane: { node, page in
-                            openDocumentInPane(node, paneID: .primary, atPage: page)
-                        },
-                        onOpenDocumentInOtherPane: { node, page in
-                            openDocumentInPane(node, paneID: .secondary, atPage: page)
-                        },
-                        onShowFileImporter: {
-                            fileImportTargetPaneID = .primary
-                            showFileImporter = true
-                        },
-                        onShowPageNavigator: {
-                            navigatorPaneID = .primary
-                            navigatorInitialTab = .thumbnails
-                            showNavigatorSheet = true
-                        },
-                        onCloseSecondaryPane: nil,
-                        onPDFUpdated: { realignedCount in
-                            showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
-                        },
-                        onExtractSnippet: { image, doc, pageIdx in
-                            handleExtractedSnippet(image, for: doc, pageIndex: pageIdx)
-                        },
-                        onPageScrolled: {
-                            syncPlatformSnapshots()
-                            persistSceneSnapshot()
-                        }
-                    )
-                    .frame(width: primaryWidth)
-                    .frame(maxHeight: .infinity)
+                        documentPaneView(for: workbench.rightPane, showSplit: true)
+                            .frame(width: rightWidth)
+                            .frame(maxHeight: .infinity)
+                    } else if showSideBySideSplit && workbench.auxiliaryMode != .none && workbench.auxiliaryHostPaneID == .left {
+                        documentPaneView(for: workbench.leftPane, showSplit: true)
+                            .frame(width: leftWidth)
+                            .frame(maxHeight: .infinity)
 
-                    if showSideBySideSplit && !workbench.isSplitSwapped {
-                        SplitRatioDividerView(
-                            splitRatio: $sceneSplitRatio,
-                            isSwapped: workbench.isSplitSwapped,
-                            totalAvailableWidth: availableWidth,
-                            onResetToHalf: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    sceneSplitRatio = 0.50
-                                }
-                                showToast("已恢复 50:50 对称比例")
-                            },
-                            livePreviewRatio: $liveSplitPreviewRatio
-                        )
-                        .frame(width: dividerWidth)
-                        .frame(maxHeight: .infinity)
+                        splitDivider(availableWidth: availableWidth)
+                            .frame(width: dividerWidth)
+                            .frame(maxHeight: .infinity)
 
-                        secondarySplitSlot(showSplit: showSideBySideSplit)
-                            .frame(width: secondaryWidth)
+                        auxiliaryPane(for: workbench.leftPane, isPhoneFullWidth: false)
+                            .frame(width: rightWidth)
                             .frame(maxHeight: .infinity)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
+                    } else if showSideBySideSplit {
+                        documentPaneView(for: workbench.leftPane, showSplit: true)
+                            .frame(width: leftWidth)
+                            .frame(maxHeight: .infinity)
+
+                        splitDivider(availableWidth: availableWidth)
+                            .frame(width: dividerWidth)
+                            .frame(maxHeight: .infinity)
+
+                        documentPaneView(for: workbench.rightPane, showSplit: true)
+                            .frame(width: rightWidth)
+                            .frame(maxHeight: .infinity)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    } else {
+                        documentPaneView(for: workbench.leftPane, showSplit: false)
+                            .frame(width: totalWidth)
+                            .frame(maxHeight: .infinity)
                     }
                 }
                 .overlay(alignment: .leading) {
                     if showSideBySideSplit, let previewRatio = liveSplitPreviewRatio {
                         let clampedPreview = SplitRatioAllocator.clamp(previewRatio)
-                        let leftFraction = workbench.isSplitSwapped ? (1.0 - clampedPreview) : clampedPreview
-                        let guideX = availableWidth * leftFraction + dividerWidth * 0.5
+                        let guideX = availableWidth * clampedPreview + dividerWidth * 0.5
                         Rectangle()
                             .fill(StudyDesign.accent(colorScheme).opacity(0.65))
                             .frame(width: 2)
@@ -501,223 +469,138 @@ struct MainSplitView: View {
         }
     }
 
-    @ViewBuilder
-    private func secondarySplitSlot(showSplit: Bool) -> some View {
-        if workbench.auxiliaryMode == .none {
-            WorkspaceDocumentPaneView(
-                pane: workbench.secondaryPane,
-                isSplitActive: showSplit,
-                isFocused: workbench.focusedPaneID == .secondary,
-                isChromeHidden: isChromeHidden,
-                pencilOnly: $pencilOnly,
-                toolStore: toolStore,
-                onFocus: {
-                    workbench.focusPane(.secondary, workspaceStore: workspaceStore)
-                },
-                onSelectTab: { tab in
-                    workbench.secondaryPane.selectTab(tab)
-                    workbench.focusPane(.secondary, workspaceStore: workspaceStore)
-                    loadPairedTeXIfNeeded()
-                    syncPlatformSnapshots()
-                    persistSceneSnapshot()
-                },
-                onCloseTab: { tab in
-                    workbench.closeTab(tab, in: .secondary, workspaceStore: workspaceStore)
-                    loadPairedTeXIfNeeded()
-                    syncPlatformSnapshots()
-                    persistSceneSnapshot()
-                },
-                onSplitSameDocument: {
-                    workbench.alignSecondaryToNextPage()
-                },
-                onOpenDocumentInThisPane: { node, page in
-                    openDocumentInPane(node, paneID: .secondary, atPage: page)
-                },
-                onOpenDocumentInOtherPane: { node, page in
-                    openDocumentInPane(node, paneID: .primary, atPage: page)
-                },
-                onShowFileImporter: {
-                    fileImportTargetPaneID = .secondary
-                    showFileImporter = true
-                },
-                onShowPageNavigator: {
-                    navigatorPaneID = .secondary
-                    navigatorInitialTab = .thumbnails
-                    showNavigatorSheet = true
-                },
-                onCloseSecondaryPane: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                        workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: workspaceStore)
-                    }
-                    persistSceneSnapshot()
-                },
-                onPDFUpdated: { realignedCount in
-                    showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
-                },
-                onExtractSnippet: { image, doc, pageIdx in
-                    handleExtractedSnippet(image, for: doc, pageIndex: pageIdx)
-                },
-                onPageScrolled: {
-                    syncPlatformSnapshots()
-                    persistSceneSnapshot()
+    private func splitDivider(availableWidth: CGFloat) -> some View {
+        SplitRatioDividerView(
+            splitRatio: $sceneSplitRatio,
+            totalAvailableWidth: availableWidth,
+            onResetToHalf: {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    sceneSplitRatio = 0.50
                 }
-            )
-        } else if let primaryDoc = workbench.primaryPane.selectedDocument ?? workspaceStore.selectedDocument {
-            auxiliaryPane(for: primaryDoc, isPhoneFullWidth: false)
-        }
+                showToast("已恢复 50:50 对称比例")
+            },
+            livePreviewRatio: $liveSplitPreviewRatio
+        )
     }
 
-    private func auxiliaryPane(for doc: DocumentNode, isPhoneFullWidth: Bool) -> some View {
-        let auxModes: [WorkspaceInspectorMode] = [.companion, .scratchpad, .copilot]
-        return VStack(spacing: 0) {
-            if !isChromeHidden {
-                HStack(spacing: StudyDesign.spacingXS) {
-                    StudySegmentedPill(
-                        items: auxModes,
-                        selection: Binding(
-                            get: { workbench.auxiliaryMode },
-                            set: { workbench.auxiliaryMode = $0 }
-                        ),
-                        title: { $0.title }
-                    )
+    private func documentPaneView(for pane: DocumentPaneState, showSplit: Bool) -> some View {
+        let paneID = pane.paneID
+        let isPaneFocused = !showSplit
+            || (workbench.auxiliaryMode != .none && workbench.auxiliaryHostPaneID == paneID)
+            || (workbench.auxiliaryMode == .none && workbench.focusedPaneID == paneID)
 
-                    Spacer(minLength: StudyDesign.spacingXS)
-
-                    if isPhoneFullWidth || workbench.secondaryPane.selectedDocument != nil {
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                if isPhoneFullWidth {
-                                    workbench.toggleAuxiliaryMode(.none)
-                                } else {
-                                    workbench.auxiliaryMode = .none
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc.richtext")
-                                    .font(.caption2.weight(.semibold))
-                                Text("回文稿")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(StudyDesign.accent(colorScheme))
-                            .padding(.horizontal, 8)
-                            .frame(height: 26)
-                            .background(
-                                StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.20 : 0.10),
-                                in: Capsule(style: .continuous)
-                            )
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+        return WorkspaceDocumentPaneView(
+            pane: pane,
+            isSplitActive: showSplit,
+            isFocused: isPaneFocused,
+            isChromeHidden: isChromeHidden,
+            pencilOnly: $pencilOnly,
+            toolStore: toolStore,
+            onFocus: {
+                workbench.focusPane(paneID, workspaceStore: workspaceStore)
+            },
+            onSelectTab: { tab in
+                pane.selectTab(tab)
+                workbench.focusPane(paneID, workspaceStore: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            },
+            onCloseTab: { tab in
+                workbench.closeTab(tab, in: paneID, workspaceStore: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            },
+            onSplitSameDocument: {
+                if showSplit {
+                    if let res = workbench.alignOtherPaneToNextPage(from: paneID) {
+                        showToast("已在\(res.targetPaneID.label)对齐第 \(res.pageNumber) 页")
+                        persistSceneSnapshot()
                     }
-
-                    if !isPhoneFullWidth {
-                        StudyIconButton(
-                            systemImage: "arrow.left.arrow.right",
-                            isActive: workbench.isSplitSwapped,
-                            accessibilityLabel: "交换左右窗口",
-                            size: 28
-                        ) {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                workbench.swapPanes()
-                            }
-                        }
-                    }
-
-                    StudyIconButton(
-                        systemImage: "xmark",
-                        accessibilityLabel: "关闭辅助面板",
-                        size: 28
-                    ) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                            workbench.toggleAuxiliaryMode(.none)
-                        }
-                    }
+                } else {
+                    triggerSameDocumentDualSplit(preferredRatio: nil, from: paneID)
                 }
-                .padding(.horizontal, StudyDesign.spacingS)
-                .frame(height: 34)
-                .background(StudyDesign.elevatedSurface(colorScheme))
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(StudyDesign.hairline(colorScheme))
-                        .frame(height: StudyDesign.hairlineWidth)
+            },
+            onOpenDocumentInThisPane: { node, page in
+                openDocumentInPane(node, paneID: paneID, atPage: page)
+            },
+            onOpenDocumentInOtherPane: { node, page in
+                openDocumentInPane(node, paneID: paneID.opposite, atPage: page)
+            },
+            onMoveTabToOtherPane: { tab in
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    workbench.moveTab(tab, from: paneID, workspaceStore: workspaceStore)
                 }
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            },
+            onShowFileImporter: {
+                fileImportTargetPaneID = paneID
+                showFileImporter = true
+            },
+            onShowPageNavigator: {
+                navigatorPaneID = paneID
+                navigatorInitialTab = .thumbnails
+                showNavigatorSheet = true
+            },
+            onClosePane: showSplit ? {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    workbench.closePane(paneID, mergeTabsIntoRemaining: true, workspaceStore: workspaceStore)
+                }
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            } : nil,
+            onPDFUpdated: { realignedCount in
+                showToast(realignedCount > 0 ? "已更新至新版 PDF · 批注已自动对齐" : "已加载新版 PDF")
+            },
+            onExtractSnippet: { image, doc, pageIdx in
+                handleExtractedSnippet(image, for: doc, pageIndex: pageIdx, sourcePaneID: paneID)
+            },
+            onPageScrolled: {
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
             }
+        )
+        .id(pane.instanceID)
+    }
 
-            switch workbench.auxiliaryMode {
-            case .companion:
-                StudyUIInlineCompanionView(
-                    documentNode: doc,
-                    pageIndex: workbench.primaryPane.currentPageIndex,
-                    pageTextSnippet: workbench.primaryPane.currentSnippet,
-                    pairedTeXSnippet: workspaceStore.activeContext.activeTeXSnippet,
-                    pencilOnly: pencilOnly,
-                    mountedRootURL: workspaceStore.mountedFolderURL,
-                    onJumpToPage: { targetPage in
-                        workbench.primaryPane.jumpToPage(targetPage)
-                        if isPhoneFullWidth {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
-                                workbench.toggleAuxiliaryMode(.none)
-                            }
-                        }
-                    },
-                    onClose: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                            workbench.toggleAuxiliaryMode(.none)
-                        }
+    @ViewBuilder
+    private func auxiliaryPane(for hostPane: DocumentPaneState, isPhoneFullWidth: Bool) -> some View {
+        if let hostDoc = hostPane.selectedDocument ?? workspaceStore.selectedDocument {
+            let canReturnToOtherDoc = isPhoneFullWidth || workbench.pane(for: hostPane.paneID.opposite).selectedDocument != nil
+            DualPaneScratchpadView(
+                documentKey: hostDoc.logicalKey,
+                currentPDFPageIndex: hostPane.currentPageIndex,
+                pencilOnly: pencilOnly,
+                toolStore: toolStore,
+                controller: hostPane.pdfController,
+                onClose: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                        workbench.toggleAuxiliaryMode(.none)
                     }
-                )
-            case .scratchpad:
-                DualPaneScratchpadView(
-                    documentKey: doc.logicalKey,
-                    currentPDFPageIndex: workbench.primaryPane.currentPageIndex,
-                    pencilOnly: pencilOnly,
-                    toolStore: toolStore,
-                    controller: workbench.primaryPane.pdfController,
-                    onClose: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                            workbench.toggleAuxiliaryMode(.none)
-                        }
+                },
+                showsHeader: !isChromeHidden,
+                onReturnToDocument: canReturnToOtherDoc ? {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        workbench.toggleAuxiliaryMode(.none)
                     }
-                )
-            case .copilot:
-                AICopilotDrawer(
-                    showsHeader: false,
-                    onClose: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                            workbench.toggleAuxiliaryMode(.none)
-                        }
-                    },
-                    onOpenSettings: { showSettings = true },
-                    onCopyCurrentPageImage: copyCurrentPageImage,
-                    onCopyCurrentPageText: copyCurrentPageText,
-                    onCopyPromptTemplate: copyPromptTemplate,
-                    onShareCurrentPage: shareCurrentPage,
-                    onJumpToBookmarks: {
-                        sidebarTab = .bookmarks
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                            isSidebarPresented = true
-                        }
-                    },
-                    onCopyIUIPrompt: {
-                        let ctx = workspaceStore.activeContext
-                        GeminiBridge.copyTextToPasteboard(
-                            GeminiBridge.buildIUIPromptTemplate(
-                                documentTitle: ctx.documentTitle,
-                                pageLabel: ctx.pageLabel,
-                                snippet: ctx.effectiveSnippet
-                            )
-                        )
-                        showToast("已复制 IUI 讲解 Prompt")
+                } : nil,
+                onSwapPanes: !isPhoneFullWidth ? {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                        workbench.swapPanes()
+                        sceneSplitRatio = SplitRatioAllocator.invert(sceneSplitRatio)
                     }
-                )
-            case .comparePDF, .none:
-                EmptyView()
-            }
+                    persistSceneSnapshot()
+                } : nil
+            )
+            .background(StudyDesign.elevatedSurface(colorScheme))
+        } else {
+            EmptyView()
         }
-        .background(StudyDesign.elevatedSurface(colorScheme))
     }
 
     private var emptyLaunchWorkspace: some View {
@@ -802,7 +685,7 @@ struct MainSplitView: View {
             .tint(StudyDesign.accent(colorScheme))
 
             Button {
-                fileImportTargetPaneID = .primary
+                fileImportTargetPaneID = focusedPane.paneID
                 showFileImporter = true
             } label: {
                 Label("导入文件", systemImage: "plus")
@@ -837,7 +720,7 @@ struct MainSplitView: View {
 
             HStack(spacing: StudyDesign.spacingS) {
                 Button {
-                    fileImportTargetPaneID = .primary
+                    fileImportTargetPaneID = focusedPane.paneID
                     showFileImporter = true
                 } label: {
                     Label("导入文件", systemImage: "plus")
@@ -941,7 +824,7 @@ struct MainSplitView: View {
             }
         case .openDocument(let logicalKey, let pageIndex):
             if let node = workspaceStore.findDocumentNode(logicalKey: logicalKey) {
-                openDocumentInPane(node, paneID: .primary, atPage: pageIndex)
+                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: pageIndex)
             }
         case .focusSession(let command, let minutes):
             switch command {
@@ -970,14 +853,14 @@ struct MainSplitView: View {
         persistSceneSnapshot()
     }
 
-    private func triggerSameDocumentDualSplit(preferredRatio: Double?) {
+    private func triggerSameDocumentDualSplit(preferredRatio: Double?, from sourcePaneID: WorkspacePaneID? = nil) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         var pages: (leftPage: Int, rightPage: Int)?
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             let resolved = SplitRatioAllocator.clamp(preferredRatio ?? sceneSplitRatio)
             sceneSplitRatio = resolved
             inspectorSplitRatio = resolved
-            pages = workbench.splitCurrentDocumentForReadingAndAnswering(workspaceStore: workspaceStore)
+            pages = workbench.splitCurrentDocumentForReadingAndAnswering(from: sourcePaneID, workspaceStore: workspaceStore)
         }
         persistSceneSnapshot()
         if let pages {
@@ -1032,29 +915,17 @@ struct MainSplitView: View {
         for doc in allDocs {
             byKey[doc.logicalKey] = doc
         }
-        workbench.primaryPane.refreshMetadata(from: byKey)
-        workbench.secondaryPane.refreshMetadata(from: byKey)
-    }
-
-    private func wireInkAutoSync(for pane: DocumentPaneState) {
-        pane.pdfController.onInkDirtyForSync = { [weak pane] dirtyPages in
-            guard backgroundAutoSync,
-                  googleDriveAuth.isSignedIn,
-                  !googleDriveSync.isSyncing,
-                  let doc = pane?.selectedDocument,
-                  doc.kind == .pdf,
-                  !dirtyPages.isEmpty else { return }
-            Task { @MainActor in
-                await googleDriveSync.uploadSingleDocumentInk(
-                    for: doc,
-                    authService: googleDriveAuth,
-                    targetPageIndices: dirtyPages
-                )
-            }
+        for pane in workbench.allPanes {
+            pane.refreshMetadata(from: byKey)
         }
     }
 
-    private func handleExtractedSnippet(_ image: UIImage, for doc: DocumentNode, pageIndex: Int) {
+    private func handleExtractedSnippet(
+        _ image: UIImage,
+        for doc: DocumentNode,
+        pageIndex: Int,
+        sourcePaneID: WorkspacePaneID
+    ) {
         let savedFileName = DrawingStore.shared.saveSnippetImage(
             image,
             documentKey: doc.logicalKey,
@@ -1063,8 +934,7 @@ struct MainSplitView: View {
         if savedFileName != nil {
             NotificationCenter.default.post(name: Notification.Name("studyos.scratchSnippetsDidUpdate"), object: nil)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                workbench.auxiliaryMode = .scratchpad
-                workbench.isSplitActive = true
+                workbench.openAuxiliaryMode(.scratchpad, for: sourcePaneID)
             }
             showToast("已摘录至演算草稿")
         } else {
@@ -1076,8 +946,21 @@ struct MainSplitView: View {
         let initialRatio = WorkbenchSceneSnapshot.decode(from: sceneSnapshotJSON)?.splitRatio ?? inspectorSplitRatio
         sceneSplitRatio = SplitRatioAllocator.clamp(initialRatio)
         inspectorSplitRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)
-        wireInkAutoSync(for: workbench.primaryPane)
-        wireInkAutoSync(for: workbench.secondaryPane)
+
+        workbench.onInkDirtyForSync = { doc, dirtyPages in
+            guard backgroundAutoSync,
+                  googleDriveAuth.isSignedIn,
+                  !googleDriveSync.isSyncing,
+                  doc.kind == .pdf,
+                  !dirtyPages.isEmpty else { return }
+            Task { @MainActor in
+                await googleDriveSync.uploadSingleDocumentInk(
+                    for: doc,
+                    authService: googleDriveAuth,
+                    targetPageIndices: dirtyPages
+                )
+            }
+        }
 
         restoreSceneSnapshotIfNeeded()
         if !didRestoreSceneSnapshot {
@@ -1131,7 +1014,7 @@ struct MainSplitView: View {
             syncPlatformSnapshots()
             if backgroundAutoSync, googleDriveAuth.isSignedIn {
                 var pagesByDocKey: [String: (doc: DocumentNode, pages: Set<Int>)] = [:]
-                for pane in [workbench.primaryPane, workbench.secondaryPane] {
+                for pane in workbench.allPanes {
                     if let doc = pane.selectedDocument, doc.kind == .pdf {
                         var entry = pagesByDocKey[doc.logicalKey] ?? (doc, Set<Int>())
                         entry.pages.insert(max(0, pane.currentPageIndex))
@@ -1190,7 +1073,7 @@ struct MainSplitView: View {
                 ? "\(doc.relativePath) 第 \(page - 1)–\(page)/\(totalCount) 页"
                 : "\(doc.relativePath) 第 \(page)/\(totalCount) 页"
             if workbench.isSamePDFDualEditing {
-                let otherPane = (activePane.paneID == .primary) ? workbench.secondaryPane : workbench.primaryPane
+                let otherPane = workbench.pane(for: activePane.paneID.opposite)
                 let otherPage = max(1, otherPane.currentPageIndex + 1)
                 if otherPage != page {
                     refBody += "（双窗对照第 \(otherPage) 页）"
@@ -1212,8 +1095,9 @@ struct MainSplitView: View {
                 Task { @MainActor in
                     var targetPages: Set<Int> = (includePreviousPage && pageIdx > 0) ? [pageIdx - 1, pageIdx] : [max(0, pageIdx)]
                     if workbench.isSamePDFDualEditing {
-                        targetPages.insert(max(0, workbench.primaryPane.currentPageIndex))
-                        targetPages.insert(max(0, workbench.secondaryPane.currentPageIndex))
+                        for pane in workbench.allPanes {
+                            targetPages.insert(max(0, pane.currentPageIndex))
+                        }
                     }
                     let targetNotebook: Set<Int>? = activePane.pdfController.isScratchpadOpen
                         ? [max(0, activePane.pdfController.scratchPageIndex)]
@@ -1263,18 +1147,6 @@ struct MainSplitView: View {
         guard !text.isEmpty else { showToast("当前页暂无可复制文本"); return }
         GeminiBridge.copyTextToPasteboard(text)
         showToast("已复制当前页文字")
-    }
-
-    private func copyPromptTemplate() {
-        let ctx = workspaceStore.activeContext
-        GeminiBridge.copyTextToPasteboard(
-            GeminiBridge.buildPromptTemplate(
-                documentTitle: ctx.documentTitle,
-                pageLabel: ctx.pageLabel,
-                snippet: ctx.effectiveSnippet
-            )
-        )
-        showToast("已复制提问模板")
     }
 
     private func shareCurrentPage() {
@@ -1380,7 +1252,7 @@ struct MainSplitView: View {
         case .openSidebar:
             withAnimation(.none) { isSidebarPresented = true }
         case .openClassroom:
-            openDebugSamplePDF(withAuxiliary: .companion, splitSamePDF: false)
+            openDebugSamplePDF(withAuxiliary: .scratchpad, splitSamePDF: false)
         case .openSamplePDF:
             openDebugSamplePDF(withAuxiliary: .none, splitSamePDF: false)
         case .openDualSamePDF:
@@ -1432,7 +1304,7 @@ struct MainSplitView: View {
                 pageIndex: 1,
                 pdfURL: pdfURL
             )
-            workbench.openDocument(node, in: .primary, atPage: 0, workspaceStore: workspaceStore)
+            workbench.openDocument(node, in: .left, atPage: 0, workspaceStore: workspaceStore)
             if splitSamePDF {
                 withAnimation(.none) {
                     inspectorSplitRatio = SplitRatioPreset.twoToThree.ratio
@@ -1466,9 +1338,10 @@ private struct WorkspaceDocumentPaneView: View {
     let onSplitSameDocument: () -> Void
     let onOpenDocumentInThisPane: (DocumentNode, Int?) -> Void
     let onOpenDocumentInOtherPane: (DocumentNode, Int?) -> Void
+    let onMoveTabToOtherPane: (DocumentNode) -> Void
     let onShowFileImporter: () -> Void
     let onShowPageNavigator: () -> Void
-    let onCloseSecondaryPane: (() -> Void)?
+    let onClosePane: (() -> Void)?
     let onPDFUpdated: (Int) -> Void
     let onExtractSnippet: (UIImage, DocumentNode, Int) -> Void
     let onPageScrolled: () -> Void
@@ -1490,9 +1363,10 @@ private struct WorkspaceDocumentPaneView: View {
                     onSplitSameDocument: onSplitSameDocument,
                     onOpenDocumentInThisPane: onOpenDocumentInThisPane,
                     onOpenDocumentInOtherPane: onOpenDocumentInOtherPane,
+                    onMoveTabToOtherPane: onMoveTabToOtherPane,
                     onShowFileImporter: onShowFileImporter,
                     onShowPageNavigator: onShowPageNavigator,
-                    onCloseSecondaryPane: onCloseSecondaryPane
+                    onClosePane: onClosePane
                 )
             }
 

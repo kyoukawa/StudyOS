@@ -2,7 +2,7 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Single-path batched vector dot-grid background for handwriting margins, scratch sheets, and StudyUI notes.
+/// Single-path batched vector dot-grid background for handwriting margins and scratch sheets.
 struct DotGridBackground: View {
     var spacing: CGFloat = 22
     var dotSize: CGFloat = 1.6
@@ -182,8 +182,10 @@ private extension ScratchPaperTemplate {
     }
 }
 
-/// Hosts a CATiledLayer committed ink layer directly beneath a 240Hz wet-ink StudyInkCanvasView.
+/// Hosts a zero-fade CATiledLayer committed ink layer with grouped marker underlay directly beneath
+/// a 240Hz wet-ink StudyInkCanvasView.
 final class SidecarInkHostView: UIView {
+    let markerUnderlayView = UIView(frame: .zero)
     let tiledView = StudyOSInkTiledView(frame: .zero)
     let liveCanvas = StudyInkCanvasView(frame: .zero)
 
@@ -193,11 +195,20 @@ final class SidecarInkHostView: UIView {
         isOpaque = false
         isUserInteractionEnabled = true
 
+        markerUnderlayView.backgroundColor = .clear
+        markerUnderlayView.isOpaque = false
+        markerUnderlayView.isUserInteractionEnabled = false
+        markerUnderlayView.clipsToBounds = false
+        markerUnderlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        markerUnderlayView.frame = bounds
+        addSubview(markerUnderlayView)
+
         tiledView.backgroundColor = .clear
         tiledView.isOpaque = false
         tiledView.isUserInteractionEnabled = false
         tiledView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         tiledView.frame = bounds
+        tiledView.markerUnderlayLayer = markerUnderlayView.layer
         addSubview(tiledView)
 
         liveCanvas.backgroundColor = .clear
@@ -214,6 +225,7 @@ final class SidecarInkHostView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        markerUnderlayView.frame = bounds
         tiledView.frame = bounds
         liveCanvas.frame = bounds
     }
@@ -429,7 +441,6 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         @objc func handleTwoFingerUndo(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, let canvas = hostView?.liveCanvas else { return }
             if canvas.performUndo() {
-                hostView?.tiledView.updateDocument(canvas.document, invalidateRect: nil)
                 handleDocumentChanged(canvas.document)
             }
         }
@@ -437,7 +448,6 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         @objc func handleThreeFingerRedo(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, let canvas = hostView?.liveCanvas else { return }
             if canvas.performRedo() {
-                hostView?.tiledView.updateDocument(canvas.document, invalidateRect: nil)
                 handleDocumentChanged(canvas.document)
             }
         }
@@ -466,6 +476,9 @@ struct DualPaneScratchpadView: View {
     @ObservedObject var toolStore: StudyInkToolStore
     let controller: PDFReaderController
     var onClose: (() -> Void)? = nil
+    var showsHeader: Bool = true
+    var onReturnToDocument: (() -> Void)? = nil
+    var onSwapPanes: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var scope: ScratchpadScope = .notebook
@@ -484,7 +497,10 @@ struct DualPaneScratchpadView: View {
         pencilOnly: Bool,
         toolStore: StudyInkToolStore = .shared,
         controller: PDFReaderController,
-        onClose: (() -> Void)? = nil
+        onClose: (() -> Void)? = nil,
+        showsHeader: Bool = true,
+        onReturnToDocument: (() -> Void)? = nil,
+        onSwapPanes: (() -> Void)? = nil
     ) {
         self.documentKey = documentKey
         self.currentPDFPageIndex = currentPDFPageIndex
@@ -492,6 +508,9 @@ struct DualPaneScratchpadView: View {
         self._toolStore = ObservedObject(wrappedValue: toolStore)
         self.controller = controller
         self.onClose = onClose
+        self.showsHeader = showsHeader
+        self.onReturnToDocument = onReturnToDocument
+        self.onSwapPanes = onSwapPanes
     }
 
     private var currentLoadKey: String {
@@ -507,7 +526,9 @@ struct DualPaneScratchpadView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            if showsHeader {
+                headerBar
+            }
 
             if hasSnippets {
                 snippetReferenceStrip
@@ -620,6 +641,39 @@ struct DualPaneScratchpadView: View {
 
             Spacer(minLength: StudyDesign.spacingXS)
 
+            if let onReturnToDocument {
+                Button(action: onReturnToDocument) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.richtext")
+                            .font(.caption.weight(.semibold))
+                        Text("回文稿")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.primary.opacity(0.86))
+                    .padding(.horizontal, StudyDesign.spacingS)
+                    .frame(minHeight: 30)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(StudyDesign.mutedFill(colorScheme))
+                    )
+                    .fixedSize()
+                    .frame(minHeight: StudyDesign.minTapTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("回文稿")
+            }
+
+            if let onSwapPanes {
+                StudyIconButton(
+                    systemImage: "arrow.left.arrow.right",
+                    accessibilityLabel: "交换左右窗口",
+                    size: 30,
+                    action: onSwapPanes
+                )
+            }
+
             Menu {
                 ForEach(ScratchPaperTemplate.allCases) { tpl in
                     Button {
@@ -637,16 +691,18 @@ struct DualPaneScratchpadView: View {
                         .font(.caption.weight(.semibold))
                     Text(paperTemplate.rawValue)
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.primary.opacity(0.86))
                 .padding(.horizontal, StudyDesign.spacingS)
-                .frame(minWidth: StudyDesign.minTapTarget, minHeight: 34)
+                .frame(minWidth: StudyDesign.minTapTarget, minHeight: 30)
                 .background(
                     Capsule(style: .continuous)
                         .fill(StudyDesign.mutedFill(colorScheme))
                 )
-                .contentShape(Rectangle())
+                .fixedSize()
                 .frame(minHeight: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel("切换纸张模板")
 
@@ -654,9 +710,6 @@ struct DualPaneScratchpadView: View {
                 Button {
                     if let canvas = canvasRef, canvas.performUndo() {
                         saveCurrentDocument(canvas.document)
-                        if let host = canvas.superview as? SidecarInkHostView {
-                            host.tiledView.updateDocument(canvas.document, invalidateRect: nil)
-                        }
                     }
                 } label: {
                     Label("撤销", systemImage: "arrow.uturn.backward")
@@ -664,9 +717,6 @@ struct DualPaneScratchpadView: View {
                 Button {
                     if let canvas = canvasRef, canvas.performRedo() {
                         saveCurrentDocument(canvas.document)
-                        if let host = canvas.superview as? SidecarInkHostView {
-                            host.tiledView.updateDocument(canvas.document, invalidateRect: nil)
-                        }
                     }
                 } label: {
                     Label("重做", systemImage: "arrow.uturn.forward")
@@ -695,13 +745,13 @@ struct DualPaneScratchpadView: View {
                 StudyIconButton(
                     systemImage: "xmark",
                     accessibilityLabel: "收起演算栏",
-                    size: 32,
+                    size: 30,
                     action: onClose
                 )
             }
         }
         .padding(.horizontal, StudyDesign.spacingS)
-        .padding(.vertical, 2)
+        .frame(minHeight: 38)
         .background(StudyDesign.elevatedSurface(colorScheme))
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -1028,9 +1078,6 @@ struct ScratchPageSheetView: View {
 
     private func performUndo() {
         guard let canvas = canvasRef, canvas.performUndo() else { return }
-        if let host = canvas.superview as? SidecarInkHostView {
-            host.tiledView.updateDocument(canvas.document, invalidateRect: nil)
-        }
         DrawingStore.shared.saveScratchInkDocument(
             canvas.document,
             documentKey: currentMeta.documentKey,
@@ -1040,9 +1087,6 @@ struct ScratchPageSheetView: View {
 
     private func performRedo() {
         guard let canvas = canvasRef, canvas.performRedo() else { return }
-        if let host = canvas.superview as? SidecarInkHostView {
-            host.tiledView.updateDocument(canvas.document, invalidateRect: nil)
-        }
         DrawingStore.shared.saveScratchInkDocument(
             canvas.document,
             documentKey: currentMeta.documentKey,

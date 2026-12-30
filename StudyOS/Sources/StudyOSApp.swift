@@ -38,7 +38,6 @@ enum StudyOSSceneActivity {
 
 private struct StudyOSSceneRootView: View {
     let pencilOnlyDefault: Bool
-    @ObservedObject var aiClient: AIClient
     @ObservedObject var kbSyncService: KBSyncService
     @ObservedObject var googleDriveAuth: GoogleDriveAuthService
     @ObservedObject var googleDriveSync: GoogleDriveSyncService
@@ -48,7 +47,6 @@ private struct StudyOSSceneRootView: View {
     var body: some View {
         MainSplitView(pencilOnlyDefault: pencilOnlyDefault)
             .environmentObject(workspaceStore)
-            .environmentObject(aiClient)
             .environmentObject(kbSyncService)
             .environmentObject(googleDriveAuth)
             .environmentObject(googleDriveSync)
@@ -105,7 +103,6 @@ private struct StudyOSSceneRootView: View {
 @main
 struct StudyOSApp: App {
     @UIApplicationDelegateAdaptor(StudyOSAppDelegate.self) private var appDelegate
-    @StateObject private var aiClient = AIClient()
     @StateObject private var kbSyncService = KBSyncService()
     @StateObject private var googleDriveAuth = GoogleDriveAuthService()
     @StateObject private var googleDriveSync = GoogleDriveSyncService()
@@ -119,7 +116,6 @@ struct StudyOSApp: App {
         WindowGroup {
             StudyOSSceneRootView(
                 pencilOnlyDefault: pencilOnlyDefault,
-                aiClient: aiClient,
                 kbSyncService: kbSyncService,
                 googleDriveAuth: googleDriveAuth,
                 googleDriveSync: googleDriveSync

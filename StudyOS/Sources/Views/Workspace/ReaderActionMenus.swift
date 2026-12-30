@@ -99,32 +99,12 @@ struct MoreMenuButton: View {
                 Label("专注全屏", systemImage: "arrow.up.left.and.arrow.down.right")
             }
 
-            if doc.kind == .pdf {
-                Button {
-                    onToggleAuxiliary(.companion)
-                } label: {
-                    Label(
-                        activeAuxiliaryMode == .companion ? "收起交互学案" : "交互学案",
-                        systemImage: "book.pages"
-                    )
-                }
-
-                Button {
-                    onToggleAuxiliary(.scratchpad)
-                } label: {
-                    Label(
-                        activeAuxiliaryMode == .scratchpad ? "收起演算草稿" : "演算草稿",
-                        systemImage: "square.and.pencil"
-                    )
-                }
-            }
-
             Button {
-                onToggleAuxiliary(.copilot)
+                onToggleAuxiliary(.scratchpad)
             } label: {
                 Label(
-                    activeAuxiliaryMode == .copilot ? "收起 AI 助教" : "AI 助教",
-                    systemImage: "bubble.left.and.text.bubble.right"
+                    activeAuxiliaryMode == .scratchpad ? "收起演算草稿" : "演算草稿",
+                    systemImage: "square.and.pencil"
                 )
             }
 

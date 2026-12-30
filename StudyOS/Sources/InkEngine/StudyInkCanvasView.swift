@@ -1166,8 +1166,9 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         let preSnapped = activeSnappedStrokes
 
         resetActiveGestureState()
-        clearWetInkLayers()
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         _ = commitPenPoints(
             rawPoints,
             brush: brush,
@@ -1176,6 +1177,8 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             preSnappedStrokes: preSnapped,
             prevDirty: prevDirty
         )
+        hideAllWetInkLayers()
+        CATransaction.commit()
     }
 
     @discardableResult

@@ -17,7 +17,6 @@ struct FloatingSidebarView: View {
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
-    @ObservedObject private var cardStore = StudyUICardStore.shared
 
     @Binding var sidebarTab: SidebarTab
     @Binding var isPresented: Bool
@@ -26,8 +25,13 @@ struct FloatingSidebarView: View {
     let onShowFolderImporter: () -> Void
     let onEditBookmark: (BookmarkItem) -> Void
     let onTriggerSync: () -> Void
-    var onOpenInPrimaryPane: ((DocumentNode, Int?) -> Void)? = nil
-    var onOpenInSecondaryPane: ((DocumentNode, Int?) -> Void)? = nil
+    var isSplitActive: Bool = false
+    var leftDocumentKey: String? = nil
+    var rightDocumentKey: String? = nil
+    var focusedDocumentKey: String? = nil
+    var onOpenInFocusedPane: ((DocumentNode, Int?) -> Void)? = nil
+    var onOpenInSplitPane: ((DocumentNode, Int?) -> Void)? = nil
+    var onOpenInPane: ((DocumentNode, WorkspacePaneID, Int?) -> Void)? = nil
 
     private var isAnySyncing: Bool {
         googleDriveSync.isSyncing || kbSyncService.isSyncing
@@ -229,7 +233,15 @@ struct FloatingSidebarView: View {
             } else {
                 ForEach(workspaceStore.filteredBookmarks) { item in
                     Button {
-                        workspaceStore.openBookmark(item)
+                        if let matchedNode = workspaceStore.findDocumentNode(logicalKey: item.stableKey),
+                           let onOpenInFocusedPane {
+                            onOpenInFocusedPane(matchedNode, item.pageIndex)
+                        } else {
+                            workspaceStore.openBookmark(item)
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                                isPresented = false
+                            }
+                        }
                     } label: {
                         HStack(spacing: StudyDesign.spacingS) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -283,8 +295,8 @@ struct FloatingSidebarView: View {
                     let matchedNode = workspaceStore.findDocumentNode(logicalKey: resolvedKey)
                     HStack(spacing: 4) {
                         Button {
-                            if let matchedNode, let onOpenInPrimaryPane {
-                                onOpenInPrimaryPane(matchedNode, entry.lastPageIndex)
+                            if let matchedNode, let onOpenInFocusedPane {
+                                onOpenInFocusedPane(matchedNode, entry.lastPageIndex)
                             } else {
                                 workspaceStore.openRecent(entry)
                             }
@@ -306,13 +318,13 @@ struct FloatingSidebarView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if let matchedNode, let onOpenInSecondaryPane {
+                        if let matchedNode, let onOpenInSplitPane {
                             StudyIconButton(
-                                systemImage: "rectangle.righthalf.inset.filled",
-                                accessibilityLabel: "在右侧分屏打开 \(entry.name)",
+                                systemImage: "rectangle.split.2x1",
+                                accessibilityLabel: "在另一窗并排打开 \(entry.name)",
                                 size: 28
                             ) {
-                                onOpenInSecondaryPane(matchedNode, entry.lastPageIndex)
+                                onOpenInSplitPane(matchedNode, entry.lastPageIndex)
                             }
                         }
                     }
@@ -342,10 +354,20 @@ struct FloatingSidebarView: View {
         }
     }
 
+    private func paneBadgeText(for logicalKey: String) -> String? {
+        guard isSplitActive else { return nil }
+        let inLeft = leftDocumentKey == logicalKey
+        let inRight = rightDocumentKey == logicalKey
+        if inLeft && inRight { return "左·右" }
+        if inLeft { return "左" }
+        if inRight { return "右" }
+        return nil
+    }
+
     private func documentRow(for node: DocumentNode) -> some View {
-        let isSelected = workspaceStore.selectedDocument?.logicalKey == node.logicalKey
+        let isFocusedDoc = (focusedDocumentKey ?? workspaceStore.selectedDocument?.logicalKey) == node.logicalKey
         let normPath = node.relativePath.precomposedStringWithCanonicalMapping
-        let hasCompanion = cardStore.hasCompanionCard(for: node)
+        let paneTag = paneBadgeText(for: node.logicalKey)
         let rowStatus: StudyStatusDot.State? = {
             if googleDriveSync.uploadingDocumentPaths.contains(normPath) { return .syncing }
             if offlineQueue.entriesByPath[normPath] != nil { return .pending }
@@ -355,27 +377,28 @@ struct FloatingSidebarView: View {
 
         return HStack(spacing: 2) {
             Button {
-                if let onOpenInPrimaryPane {
-                    onOpenInPrimaryPane(node, nil)
+                if let onOpenInFocusedPane {
+                    onOpenInFocusedPane(node, nil)
                 } else {
                     workspaceStore.openDocument(node)
                 }
             } label: {
                 HStack(spacing: StudyDesign.spacingS - 2) {
                     Label(node.name, systemImage: node.kind.iconName)
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? accentColor : Color.primary)
+                        .font(.subheadline.weight(isFocusedDoc ? .semibold : .regular))
+                        .foregroundStyle(isFocusedDoc ? accentColor : Color.primary)
                         .lineLimit(1)
 
                     Spacer(minLength: StudyDesign.spacingXS)
 
-                    if hasCompanion {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(accentColor.opacity(0.85))
-                            .padding(4)
-                            .background(accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Circle())
-                            .accessibilityLabel("含配套学案")
+                    if let paneTag {
+                        Text(paneTag)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                            .accessibilityLabel("已在\(paneTag)窗打开")
                     }
 
                     if let rowStatus {
@@ -391,33 +414,47 @@ struct FloatingSidebarView: View {
             }
             .buttonStyle(.plain)
 
-            if let onOpenInSecondaryPane {
+            if let onOpenInSplitPane {
                 StudyIconButton(
-                    systemImage: "rectangle.righthalf.inset.filled",
-                    accessibilityLabel: "在右侧分屏并排打开 \(node.name)",
+                    systemImage: "rectangle.split.2x1",
+                    accessibilityLabel: "在另一窗并排打开 \(node.name)",
                     size: 28
                 ) {
-                    onOpenInSecondaryPane(node, nil)
+                    onOpenInSplitPane(node, nil)
                 }
             }
         }
-        .studyOSGlassSelection(isSelected: isSelected, cornerRadius: StudyDesign.controlRadius)
+        .studyOSGlassSelection(isSelected: isFocusedDoc, cornerRadius: StudyDesign.controlRadius)
         .contextMenu {
-            Button {
-                if let onOpenInPrimaryPane {
-                    onOpenInPrimaryPane(node, nil)
-                } else {
-                    workspaceStore.openDocument(node)
-                }
-            } label: {
-                Label("在当前窗口打开", systemImage: "doc.text")
-            }
-
-            if let onOpenInSecondaryPane {
+            if isSplitActive, let onOpenInPane {
                 Button {
-                    onOpenInSecondaryPane(node, nil)
+                    onOpenInPane(node, .left, nil)
                 } label: {
-                    Label("在副窗口分屏并排打开", systemImage: "rectangle.split.2x1")
+                    Label("在左窗打开", systemImage: "rectangle.lefthalf.inset.filled")
+                }
+
+                Button {
+                    onOpenInPane(node, .right, nil)
+                } label: {
+                    Label("在右窗打开", systemImage: "rectangle.righthalf.inset.filled")
+                }
+            } else {
+                Button {
+                    if let onOpenInFocusedPane {
+                        onOpenInFocusedPane(node, nil)
+                    } else {
+                        workspaceStore.openDocument(node)
+                    }
+                } label: {
+                    Label("在当前窗口打开", systemImage: "doc.text")
+                }
+
+                if let onOpenInSplitPane {
+                    Button {
+                        onOpenInSplitPane(node, nil)
+                    } label: {
+                        Label("并排分屏打开", systemImage: "rectangle.split.2x1")
+                    }
                 }
             }
 

@@ -4,17 +4,154 @@ import SwiftUI
 import UIKit
 
 struct WorkbenchSceneSnapshot: Codable, Equatable, Sendable {
-    var primaryTabKeys: [String]
-    var primarySelectedKey: String?
-    var primaryPageByKey: [String: Int]
-    var secondaryTabKeys: [String]
-    var secondarySelectedKey: String?
-    var secondaryPageByKey: [String: Int]
+    var leftTabKeys: [String]
+    var leftSelectedKey: String?
+    var leftPageByKey: [String: Int]
+    var rightTabKeys: [String]
+    var rightSelectedKey: String?
+    var rightPageByKey: [String: Int]
     var focusedPaneRaw: String
     var isSplitActive: Bool
-    var isSplitSwapped: Bool
     var splitRatio: Double
     var auxiliaryModeRaw: String
+    var auxiliaryHostPaneRaw: String
+
+    private enum CodingKeys: String, CodingKey {
+        case leftTabKeys
+        case leftSelectedKey
+        case leftPageByKey
+        case rightTabKeys
+        case rightSelectedKey
+        case rightPageByKey
+        case focusedPaneRaw
+        case isSplitActive
+        case splitRatio
+        case auxiliaryModeRaw
+        case auxiliaryHostPaneRaw
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case primaryTabKeys
+        case primarySelectedKey
+        case primaryPageByKey
+        case secondaryTabKeys
+        case secondarySelectedKey
+        case secondaryPageByKey
+        case focusedPaneRaw
+        case isSplitActive
+        case isSplitSwapped
+        case splitRatio
+        case auxiliaryModeRaw
+    }
+
+    init(
+        leftTabKeys: [String],
+        leftSelectedKey: String?,
+        leftPageByKey: [String: Int],
+        rightTabKeys: [String],
+        rightSelectedKey: String?,
+        rightPageByKey: [String: Int],
+        focusedPaneRaw: String,
+        isSplitActive: Bool,
+        splitRatio: Double,
+        auxiliaryModeRaw: String,
+        auxiliaryHostPaneRaw: String = WorkspacePaneID.left.rawValue
+    ) {
+        self.leftTabKeys = leftTabKeys
+        self.leftSelectedKey = leftSelectedKey
+        self.leftPageByKey = leftPageByKey
+        self.rightTabKeys = rightTabKeys
+        self.rightSelectedKey = rightSelectedKey
+        self.rightPageByKey = rightPageByKey
+        self.focusedPaneRaw = focusedPaneRaw
+        self.isSplitActive = isSplitActive
+        self.splitRatio = splitRatio
+        self.auxiliaryModeRaw = auxiliaryModeRaw
+        self.auxiliaryHostPaneRaw = auxiliaryHostPaneRaw
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.leftTabKeys) {
+            self.leftTabKeys = try container.decode([String].self, forKey: .leftTabKeys)
+            self.leftSelectedKey = try container.decodeIfPresent(String.self, forKey: .leftSelectedKey)
+            self.leftPageByKey = try container.decodeIfPresent([String: Int].self, forKey: .leftPageByKey) ?? [:]
+            self.rightTabKeys = try container.decodeIfPresent([String].self, forKey: .rightTabKeys) ?? []
+            self.rightSelectedKey = try container.decodeIfPresent(String.self, forKey: .rightSelectedKey)
+            self.rightPageByKey = try container.decodeIfPresent([String: Int].self, forKey: .rightPageByKey) ?? [:]
+            let rawFocus = try container.decodeIfPresent(String.self, forKey: .focusedPaneRaw) ?? WorkspacePaneID.left.rawValue
+            self.focusedPaneRaw = WorkspacePaneID(rawValue: rawFocus)?.rawValue ?? WorkspacePaneID.left.rawValue
+            self.isSplitActive = try container.decodeIfPresent(Bool.self, forKey: .isSplitActive) ?? false
+            self.splitRatio = SplitRatioAllocator.clamp(try container.decodeIfPresent(Double.self, forKey: .splitRatio) ?? 0.50)
+            let rawAux = try container.decodeIfPresent(String.self, forKey: .auxiliaryModeRaw) ?? WorkspaceInspectorMode.none.rawValue
+            self.auxiliaryModeRaw = (WorkspaceInspectorMode(rawValue: rawAux) ?? .none).rawValue
+            let rawHost = try container.decodeIfPresent(String.self, forKey: .auxiliaryHostPaneRaw) ?? WorkspacePaneID.left.rawValue
+            self.auxiliaryHostPaneRaw = WorkspacePaneID(rawValue: rawHost)?.rawValue ?? WorkspacePaneID.left.rawValue
+            return
+        }
+
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let primaryTabs = try legacy.decodeIfPresent([String].self, forKey: .primaryTabKeys) ?? []
+        let primarySelected = try legacy.decodeIfPresent(String.self, forKey: .primarySelectedKey)
+        let primaryPages = try legacy.decodeIfPresent([String: Int].self, forKey: .primaryPageByKey) ?? [:]
+        let secondaryTabs = try legacy.decodeIfPresent([String].self, forKey: .secondaryTabKeys) ?? []
+        let secondarySelected = try legacy.decodeIfPresent(String.self, forKey: .secondarySelectedKey)
+        let secondaryPages = try legacy.decodeIfPresent([String: Int].self, forKey: .secondaryPageByKey) ?? [:]
+        let legacyFocus = try legacy.decodeIfPresent(String.self, forKey: .focusedPaneRaw) ?? "primary"
+        let legacySplitActive = try legacy.decodeIfPresent(Bool.self, forKey: .isSplitActive) ?? false
+        let legacySwapped = try legacy.decodeIfPresent(Bool.self, forKey: .isSplitSwapped) ?? false
+        let legacyRatio = try legacy.decodeIfPresent(Double.self, forKey: .splitRatio) ?? 0.50
+        let legacyAux = try legacy.decodeIfPresent(String.self, forKey: .auxiliaryModeRaw) ?? WorkspaceInspectorMode.none.rawValue
+
+        if legacySwapped {
+            self.leftTabKeys = secondaryTabs
+            self.leftSelectedKey = secondarySelected
+            self.leftPageByKey = secondaryPages
+            self.rightTabKeys = primaryTabs
+            self.rightSelectedKey = primarySelected
+            self.rightPageByKey = primaryPages
+            self.splitRatio = SplitRatioAllocator.invert(legacyRatio)
+            self.auxiliaryHostPaneRaw = WorkspacePaneID.right.rawValue
+        } else {
+            self.leftTabKeys = primaryTabs
+            self.leftSelectedKey = primarySelected
+            self.leftPageByKey = primaryPages
+            self.rightTabKeys = secondaryTabs
+            self.rightSelectedKey = secondarySelected
+            self.rightPageByKey = secondaryPages
+            self.splitRatio = SplitRatioAllocator.clamp(legacyRatio)
+            self.auxiliaryHostPaneRaw = WorkspacePaneID.left.rawValue
+        }
+
+        switch legacyFocus {
+        case "primary":
+            self.focusedPaneRaw = (legacySwapped ? WorkspacePaneID.right : WorkspacePaneID.left).rawValue
+        case "secondary":
+            self.focusedPaneRaw = (legacySwapped ? WorkspacePaneID.left : WorkspacePaneID.right).rawValue
+        case WorkspacePaneID.left.rawValue, WorkspacePaneID.right.rawValue:
+            self.focusedPaneRaw = legacyFocus
+        default:
+            self.focusedPaneRaw = WorkspacePaneID.left.rawValue
+        }
+
+        self.isSplitActive = legacySplitActive
+        self.auxiliaryModeRaw = (WorkspaceInspectorMode(rawValue: legacyAux) ?? .none).rawValue
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(leftTabKeys, forKey: .leftTabKeys)
+        try container.encodeIfPresent(leftSelectedKey, forKey: .leftSelectedKey)
+        try container.encode(leftPageByKey, forKey: .leftPageByKey)
+        try container.encode(rightTabKeys, forKey: .rightTabKeys)
+        try container.encodeIfPresent(rightSelectedKey, forKey: .rightSelectedKey)
+        try container.encode(rightPageByKey, forKey: .rightPageByKey)
+        try container.encode(focusedPaneRaw, forKey: .focusedPaneRaw)
+        try container.encode(isSplitActive, forKey: .isSplitActive)
+        try container.encode(splitRatio, forKey: .splitRatio)
+        try container.encode(auxiliaryModeRaw, forKey: .auxiliaryModeRaw)
+        try container.encode(auxiliaryHostPaneRaw, forKey: .auxiliaryHostPaneRaw)
+    }
 
     static func decode(from json: String) -> WorkbenchSceneSnapshot? {
         guard !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
@@ -31,16 +168,27 @@ struct WorkbenchSceneSnapshot: Codable, Equatable, Sendable {
 }
 
 enum WorkspacePaneID: String, CaseIterable, Identifiable, Hashable {
-    case primary
-    case secondary
+    case left = "left"
+    case right = "right"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .primary: return "主窗口"
-        case .secondary: return "副窗口"
+        case .left: return "左窗"
+        case .right: return "右窗"
         }
+    }
+
+    var shortTag: String {
+        switch self {
+        case .left: return "左"
+        case .right: return "右"
+        }
+    }
+
+    var opposite: WorkspacePaneID {
+        self == .left ? .right : .left
     }
 }
 
@@ -94,6 +242,10 @@ enum SplitRatioAllocator {
         min(maxRatio, max(minRatio, value))
     }
 
+    static func invert(_ value: Double) -> Double {
+        clamp(1.0 - clamp(value))
+    }
+
     static func snap(_ rawValue: Double) -> (ratio: Double, snappedDetent: Double?) {
         let clamped = clamp(rawValue)
         if let detent = snapDetents.first(where: { abs(clamped - $0) <= snapThreshold }) {
@@ -112,8 +264,9 @@ enum SplitRatioAllocator {
 
 @MainActor
 final class DocumentPaneState: ObservableObject, Identifiable {
-    let paneID: WorkspacePaneID
-    var id: String { paneID.rawValue }
+    let instanceID = UUID()
+    var paneID: WorkspacePaneID
+    var id: UUID { instanceID }
 
     @Published var tabs: [DocumentNode] = []
     @Published var selectedDocument: DocumentNode?
@@ -222,6 +375,19 @@ final class DocumentPaneState: ObservableObject, Identifiable {
         tabs = [node]
     }
 
+    func mergeTabs(from other: DocumentPaneState) {
+        var knownKeys = Set(tabs.map(\.logicalKey))
+        for tab in other.tabs where knownKeys.insert(tab.logicalKey).inserted {
+            tabs.append(tab)
+        }
+        for (key, page) in other.pageIndexByKey where pageIndexByKey[key] == nil {
+            pageIndexByKey[key] = max(0, page)
+        }
+        for (key, total) in other.totalPagesByKey where totalPagesByKey[key] == nil {
+            totalPagesByKey[key] = max(0, total)
+        }
+    }
+
     func recordScrollPageChange(pageIndex: Int, totalPages: Int, pageText: String, for logicalKey: String) {
         let clampedPage = max(0, pageIndex)
         let clampedTotal = max(0, totalPages)
@@ -270,51 +436,91 @@ final class DocumentPaneState: ObservableObject, Identifiable {
 
 @MainActor
 final class MultiDocWorkbenchController: ObservableObject {
-    let primaryPane = DocumentPaneState(paneID: .primary)
-    let secondaryPane = DocumentPaneState(paneID: .secondary)
+    private(set) var leftPane: DocumentPaneState
+    private(set) var rightPane: DocumentPaneState
 
-    @Published var focusedPaneID: WorkspacePaneID = .primary
+    @Published var focusedPaneID: WorkspacePaneID = .left
     @Published var isSplitActive: Bool = false
-    @Published var isSplitSwapped: Bool = false
     @Published var auxiliaryMode: WorkspaceInspectorMode = .none
+    @Published var auxiliaryHostPaneID: WorkspacePaneID = .left
 
-    private var cancellables: Set<AnyCancellable> = []
+    private var paneCancellables: [UUID: AnyCancellable] = [:]
+
+    var onInkDirtyForSync: ((DocumentNode, Set<Int>) -> Void)? {
+        didSet {
+            bindInkDirtyCallback(for: leftPane)
+            bindInkDirtyCallback(for: rightPane)
+        }
+    }
 
     init() {
-        primaryPane.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        secondaryPane.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
+        let left = DocumentPaneState(paneID: .left)
+        let right = DocumentPaneState(paneID: .right)
+        self.leftPane = left
+        self.rightPane = right
+        configurePane(left)
+        configurePane(right)
+    }
+
+    private func configurePane(_ pane: DocumentPaneState) {
+        paneCancellables[pane.instanceID] = pane.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        bindInkDirtyCallback(for: pane)
+    }
+
+    private func bindInkDirtyCallback(for pane: DocumentPaneState) {
+        pane.pdfController.onInkDirtyForSync = { [weak pane, weak self] dirtyPages in
+            guard let self,
+                  let doc = pane?.selectedDocument,
+                  doc.kind == .pdf,
+                  !dirtyPages.isEmpty else { return }
+            self.onInkDirtyForSync?(doc, dirtyPages)
+        }
+    }
+
+    var allPanes: [DocumentPaneState] {
+        [leftPane, rightPane]
+    }
+
+    var allOpenDocumentKeys: Set<String> {
+        Set(allPanes.flatMap { $0.tabs.map(\.logicalKey) })
     }
 
     var focusedPane: DocumentPaneState {
-        if isSplitActive && auxiliaryMode == .none && focusedPaneID == .secondary {
-            return secondaryPane
+        if isSplitActive && auxiliaryMode != .none {
+            return pane(for: auxiliaryHostPaneID)
         }
-        return primaryPane
+        if isSplitActive && focusedPaneID == .right && rightPane.selectedDocument != nil {
+            return rightPane
+        }
+        return leftPane
     }
 
     func pane(for id: WorkspacePaneID) -> DocumentPaneState {
-        id == .primary ? primaryPane : secondaryPane
+        id == .left ? leftPane : rightPane
     }
 
     var isShowingDualDocuments: Bool {
-        isSplitActive && auxiliaryMode == .none && secondaryPane.selectedDocument != nil
+        isSplitActive && auxiliaryMode == .none && leftPane.selectedDocument != nil && rightPane.selectedDocument != nil
     }
 
     var isSamePDFDualEditing: Bool {
         guard isShowingDualDocuments,
-              let leftDoc = primaryPane.selectedDocument,
-              let rightDoc = secondaryPane.selectedDocument else {
+              let leftDoc = leftPane.selectedDocument,
+              let rightDoc = rightPane.selectedDocument else {
             return false
         }
         return leftDoc.kind == .pdf && leftDoc.logicalKey == rightDoc.logicalKey
     }
 
     func focusPane(_ id: WorkspacePaneID, workspaceStore: WorkspaceStore? = nil) {
-        guard id == .primary || (isSplitActive && auxiliaryMode == .none) else { return }
+        if isSplitActive && auxiliaryMode != .none {
+            guard id == auxiliaryHostPaneID else { return }
+        } else {
+            guard id == .left || (isSplitActive && rightPane.selectedDocument != nil) else { return }
+        }
         if focusedPaneID != id {
             focusedPaneID = id
         }
@@ -330,46 +536,106 @@ final class MultiDocWorkbenchController: ObservableObject {
         workspaceStore: WorkspaceStore
     ) {
         guard !node.isDirectory else { return }
-        let destinationID = targetPaneID ?? focusedPane.paneID
+        let requestedID = targetPaneID ?? focusedPane.paneID
+        let isSwappedSingleAux = isSplitActive && auxiliaryMode != .none && auxiliaryHostPaneID == .right && rightPane.selectedDocument != nil
+        let destinationID: WorkspacePaneID = (requestedID == .right && leftPane.selectedDocument == nil && !isSwappedSingleAux) ? .left : requestedID
         let savedPage = initialPage ?? workspaceStore.savedPageIndex(for: node.logicalKey)
         workspaceStore.registerOpenedDocument(node, pageIndex: savedPage)
 
-        if destinationID == .secondary {
+        if auxiliaryMode != .none && auxiliaryHostPaneID != destinationID {
             auxiliaryMode = .none
-            isSplitActive = true
-            secondaryPane.openDocument(node, atPage: initialPage, fallbackSavedPage: savedPage)
-            focusedPaneID = .secondary
-        } else {
-            primaryPane.openDocument(node, atPage: initialPage, fallbackSavedPage: savedPage)
-            focusedPaneID = .primary
         }
+
+        if destinationID == .right {
+            isSplitActive = true
+            rightPane.openDocument(node, atPage: initialPage, fallbackSavedPage: savedPage)
+        } else {
+            leftPane.openDocument(node, atPage: initialPage, fallbackSavedPage: savedPage)
+            if rightPane.selectedDocument == nil && auxiliaryMode == .none {
+                isSplitActive = false
+            }
+        }
+        focusedPaneID = destinationID
         syncWorkspaceTabsAndSelection(to: workspaceStore)
     }
 
     @discardableResult
+    func openInOppositePane(
+        _ node: DocumentNode,
+        atPage initialPage: Int? = nil,
+        workspaceStore: WorkspaceStore
+    ) -> WorkspacePaneID {
+        guard !node.isDirectory else { return focusedPane.paneID }
+        if leftPane.selectedDocument == nil {
+            openDocument(node, in: .left, atPage: initialPage, workspaceStore: workspaceStore)
+            return .left
+        }
+        let targetID: WorkspacePaneID = isSplitActive ? focusedPane.paneID.opposite : .right
+        if auxiliaryMode != .none {
+            auxiliaryMode = .none
+        }
+        openDocument(node, in: targetID, atPage: initialPage, workspaceStore: workspaceStore)
+        return targetID
+    }
+
+    @discardableResult
     func splitCurrentDocumentForReadingAndAnswering(
+        from sourcePaneID: WorkspacePaneID? = nil,
         workspaceStore: WorkspaceStore
     ) -> (leftPage: Int, rightPage: Int)? {
-        guard let activeDoc = focusedPane.selectedDocument ?? primaryPane.selectedDocument ?? workspaceStore.selectedDocument else {
+        let preferredSourceID = sourcePaneID ?? focusedPane.paneID
+        let preferredPane = pane(for: preferredSourceID)
+        guard let activeDoc = preferredPane.selectedDocument
+            ?? focusedPane.selectedDocument
+            ?? leftPane.selectedDocument
+            ?? rightPane.selectedDocument
+            ?? workspaceStore.selectedDocument else {
             return nil
         }
 
-        let sourcePane = (focusedPane.selectedDocument != nil) ? focusedPane : primaryPane
+        if isShowingDualDocuments, preferredPane.selectedDocument != nil {
+            let currentPage = preferredPane.currentPageIndex
+            let total = max(preferredPane.currentTotalPages, 1)
+            let oppositeID = preferredPane.paneID.opposite
+            let oppositePane = pane(for: oppositeID)
+            let targetPage: Int
+            if activeDoc.kind == .pdf && total > 1 {
+                if currentPage + 1 < total {
+                    targetPage = currentPage + 1
+                } else {
+                    let adjusted = max(0, currentPage - 1)
+                    preferredPane.jumpToPage(adjusted)
+                    targetPage = currentPage
+                }
+            } else {
+                targetPage = currentPage
+            }
+            oppositePane.openDocument(activeDoc, atPage: targetPage, fallbackSavedPage: targetPage)
+            auxiliaryMode = .none
+            isSplitActive = true
+            focusedPaneID = oppositeID
+            syncWorkspaceTabsAndSelection(to: workspaceStore)
+            return (leftPane.currentPageIndex + 1, rightPane.currentPageIndex + 1)
+        }
+
+        let sourcePane = (preferredPane.selectedDocument != nil)
+            ? preferredPane
+            : ((focusedPane.selectedDocument != nil) ? focusedPane : leftPane)
         let currentPage = sourcePane.currentPageIndex
         let total = max(sourcePane.currentTotalPages, 1)
 
-        if primaryPane.selectedDocument?.logicalKey != activeDoc.logicalKey {
-            primaryPane.openDocument(activeDoc, atPage: currentPage, fallbackSavedPage: currentPage)
+        if leftPane.selectedDocument?.logicalKey != activeDoc.logicalKey {
+            leftPane.openDocument(activeDoc, atPage: currentPage, fallbackSavedPage: currentPage)
         }
 
-        let leftPage = primaryPane.currentPageIndex
+        let leftPage = leftPane.currentPageIndex
         let rightTargetPage: Int
         if activeDoc.kind == .pdf && total > 1 {
             if leftPage + 1 < total {
                 rightTargetPage = leftPage + 1
             } else {
                 let adjustedLeft = max(0, leftPage - 1)
-                primaryPane.jumpToPage(adjustedLeft)
+                leftPane.jumpToPage(adjustedLeft)
                 rightTargetPage = leftPage
             }
         } else {
@@ -378,104 +644,205 @@ final class MultiDocWorkbenchController: ObservableObject {
 
         auxiliaryMode = .none
         isSplitActive = true
-        secondaryPane.openDocument(activeDoc, atPage: rightTargetPage, fallbackSavedPage: rightTargetPage)
-        focusedPaneID = .secondary
+        rightPane.openDocument(activeDoc, atPage: rightTargetPage, fallbackSavedPage: rightTargetPage)
+        focusedPaneID = .right
         syncWorkspaceTabsAndSelection(to: workspaceStore)
-        return (primaryPane.currentPageIndex + 1, rightTargetPage + 1)
+        return (leftPane.currentPageIndex + 1, rightTargetPage + 1)
     }
 
-    func alignSecondaryToNextPage() {
-        guard let doc = primaryPane.selectedDocument else { return }
-        let total = max(primaryPane.currentTotalPages, secondaryPane.currentTotalPages)
-        let target = total > 0 ? min(primaryPane.currentPageIndex + 1, total - 1) : primaryPane.currentPageIndex
-        if secondaryPane.selectedDocument?.logicalKey != doc.logicalKey {
-            secondaryPane.openDocument(doc, atPage: target, fallbackSavedPage: target)
+    @discardableResult
+    func alignOtherPaneToNextPage(
+        from sourcePaneID: WorkspacePaneID? = nil
+    ) -> (targetPaneID: WorkspacePaneID, pageNumber: Int)? {
+        let sourceID = sourcePaneID ?? focusedPane.paneID
+        let sourcePane = pane(for: sourceID)
+        guard let doc = sourcePane.selectedDocument else { return nil }
+        let targetID = sourceID.opposite
+        let targetPane = pane(for: targetID)
+        let total = max(sourcePane.currentTotalPages, targetPane.currentTotalPages)
+        let targetPage = total > 0 ? min(sourcePane.currentPageIndex + 1, total - 1) : sourcePane.currentPageIndex
+        if targetPane.selectedDocument?.logicalKey != doc.logicalKey {
+            targetPane.openDocument(doc, atPage: targetPage, fallbackSavedPage: targetPage)
         } else {
-            secondaryPane.jumpToPage(target)
+            targetPane.jumpToPage(targetPage)
         }
         auxiliaryMode = .none
         isSplitActive = true
+        return (targetID, targetPage + 1)
     }
 
     func toggleAuxiliaryMode(_ mode: WorkspaceInspectorMode) {
         if mode == .none {
+            let previousHost = auxiliaryHostPaneID
             auxiliaryMode = .none
-            if secondaryPane.selectedDocument == nil {
+            if pane(for: previousHost.opposite).selectedDocument != nil {
+                isSplitActive = true
+                focusedPaneID = previousHost
+            } else {
+                if previousHost == .right && rightPane.selectedDocument != nil && leftPane.selectedDocument == nil {
+                    objectWillChange.send()
+                    paneCancellables.removeValue(forKey: leftPane.instanceID)
+                    let promoted = rightPane
+                    promoted.paneID = .left
+                    leftPane = promoted
+                    let freshRight = DocumentPaneState(paneID: .right)
+                    rightPane = freshRight
+                    configurePane(freshRight)
+                }
                 isSplitActive = false
-                focusedPaneID = .primary
+                focusedPaneID = .left
+                auxiliaryHostPaneID = .left
             }
             return
         }
         if isSplitActive && auxiliaryMode == mode {
-            auxiliaryMode = .none
-            if secondaryPane.selectedDocument == nil {
-                isSplitActive = false
-            }
-            focusedPaneID = .primary
+            toggleAuxiliaryMode(.none)
         } else {
-            auxiliaryMode = mode
-            isSplitActive = true
-            focusedPaneID = .primary
+            openAuxiliaryMode(mode, for: focusedPane.paneID)
         }
     }
 
+    func openAuxiliaryMode(_ mode: WorkspaceInspectorMode, for hostPaneID: WorkspacePaneID) {
+        if mode == .none {
+            toggleAuxiliaryMode(.none)
+            return
+        }
+        let resolvedHost: WorkspacePaneID = (hostPaneID == .right && rightPane.selectedDocument == nil) ? .left : hostPaneID
+        auxiliaryHostPaneID = resolvedHost
+        auxiliaryMode = mode
+        isSplitActive = true
+        focusedPaneID = resolvedHost
+    }
+
     func swapPanes() {
-        isSplitSwapped.toggle()
+        guard isSplitActive else { return }
+        if auxiliaryMode == .none && rightPane.selectedDocument == nil {
+            return
+        }
+        objectWillChange.send()
+        let oldLeft = leftPane
+        let oldRight = rightPane
+        leftPane = oldRight
+        rightPane = oldLeft
+        leftPane.paneID = .left
+        rightPane.paneID = .right
+        if auxiliaryMode != .none {
+            auxiliaryHostPaneID = auxiliaryHostPaneID.opposite
+            focusedPaneID = auxiliaryHostPaneID
+        } else {
+            focusedPaneID = focusedPaneID.opposite
+            auxiliaryHostPaneID = auxiliaryHostPaneID.opposite
+        }
+    }
+
+    func closePane(
+        _ paneID: WorkspacePaneID,
+        mergeTabsIntoRemaining: Bool = true,
+        workspaceStore: WorkspaceStore
+    ) {
+        objectWillChange.send()
+        switch paneID {
+        case .right:
+            rightPane.pdfController.flushPendingSaves()
+            if mergeTabsIntoRemaining {
+                leftPane.mergeTabs(from: rightPane)
+            }
+            paneCancellables.removeValue(forKey: rightPane.instanceID)
+            let freshRight = DocumentPaneState(paneID: .right)
+            rightPane = freshRight
+            configurePane(freshRight)
+        case .left:
+            leftPane.pdfController.flushPendingSaves()
+            if rightPane.selectedDocument != nil {
+                if mergeTabsIntoRemaining {
+                    rightPane.mergeTabs(from: leftPane)
+                }
+                paneCancellables.removeValue(forKey: leftPane.instanceID)
+                let promoted = rightPane
+                promoted.paneID = .left
+                leftPane = promoted
+                let freshRight = DocumentPaneState(paneID: .right)
+                rightPane = freshRight
+                configurePane(freshRight)
+            } else {
+                paneCancellables.removeValue(forKey: leftPane.instanceID)
+                let freshLeft = DocumentPaneState(paneID: .left)
+                leftPane = freshLeft
+                configurePane(freshLeft)
+            }
+        }
+        isSplitActive = false
+        auxiliaryMode = .none
+        focusedPaneID = .left
+        auxiliaryHostPaneID = .left
+        syncWorkspaceTabsAndSelection(to: workspaceStore)
     }
 
     func closeTab(_ node: DocumentNode, in paneID: WorkspacePaneID, workspaceStore: WorkspaceStore) {
         let targetPane = pane(for: paneID)
         let hasRemaining = targetPane.closeTab(node)
-        if paneID == .secondary && !hasRemaining {
+        if !hasRemaining {
+            if isSplitActive && pane(for: paneID.opposite).selectedDocument != nil {
+                closePane(paneID, mergeTabsIntoRemaining: false, workspaceStore: workspaceStore)
+                return
+            }
             isSplitActive = false
             auxiliaryMode = .none
-            focusedPaneID = .primary
-        } else if paneID == .primary && !hasRemaining && isSplitActive && secondaryPane.selectedDocument != nil {
-            for tab in secondaryPane.tabs {
-                let saved = secondaryPane.pageIndex(for: tab.logicalKey)
-                primaryPane.openDocument(tab, atPage: saved, fallbackSavedPage: saved)
-            }
-            if let activeSecondary = secondaryPane.selectedDocument {
-                primaryPane.selectTab(activeSecondary)
-            }
-            secondaryPane.tabs.removeAll()
-            secondaryPane.selectedDocument = nil
-            isSplitActive = false
-            auxiliaryMode = .none
-            focusedPaneID = .primary
+            focusedPaneID = .left
+            auxiliaryHostPaneID = .left
         }
         syncWorkspaceTabsAndSelection(to: workspaceStore)
     }
 
-    func closeSecondarySplit(mergeTabsIntoPrimary: Bool = true, workspaceStore: WorkspaceStore) {
-        secondaryPane.pdfController.flushPendingSaves()
-        if mergeTabsIntoPrimary {
-            for tab in secondaryPane.tabs where !primaryPane.tabs.contains(where: { $0.logicalKey == tab.logicalKey }) {
-                primaryPane.tabs.append(tab)
-            }
+    func moveTab(_ node: DocumentNode, from sourcePaneID: WorkspacePaneID, workspaceStore: WorkspaceStore) {
+        let sourcePane = pane(for: sourcePaneID)
+        guard sourcePane.tabs.count > 1,
+              sourcePane.tabs.contains(where: { $0.logicalKey == node.logicalKey }) else {
+            return
         }
+        let savedPage = sourcePane.pageIndex(for: node.logicalKey)
+        sourcePane.closeTab(node)
+        openDocument(node, in: sourcePaneID.opposite, atPage: savedPage, workspaceStore: workspaceStore)
+    }
+
+    func resetAllPanes() {
+        objectWillChange.send()
+        for existing in allPanes {
+            existing.pdfController.flushPendingSaves()
+            paneCancellables.removeValue(forKey: existing.instanceID)
+        }
+        let freshLeft = DocumentPaneState(paneID: .left)
+        let freshRight = DocumentPaneState(paneID: .right)
+        leftPane = freshLeft
+        rightPane = freshRight
+        configurePane(freshLeft)
+        configurePane(freshRight)
         isSplitActive = false
         auxiliaryMode = .none
-        focusedPaneID = .primary
-        syncWorkspaceTabsAndSelection(to: workspaceStore)
+        focusedPaneID = .left
+        auxiliaryHostPaneID = .left
     }
 
     func flushAllPendingSaves() {
-        primaryPane.pdfController.flushPendingSaves()
-        secondaryPane.pdfController.flushPendingSaves()
+        for pane in allPanes {
+            pane.pdfController.flushPendingSaves()
+        }
     }
 
     func reloadAllPDFDocuments() {
-        primaryPane.pdfController.reloadDocument()
+        leftPane.pdfController.reloadDocument()
         if isSplitActive {
-            secondaryPane.pdfController.reloadDocument()
+            rightPane.pdfController.reloadDocument()
         }
     }
 
     func reconcileWithWorkspaceSelection(workspaceStore: WorkspaceStore) {
         guard let storeDoc = workspaceStore.selectedDocument else {
-            if primaryPane.tabs.isEmpty && secondaryPane.tabs.isEmpty {
+            if allPanes.allSatisfy({ $0.tabs.isEmpty }) {
                 isSplitActive = false
+                auxiliaryMode = .none
+                focusedPaneID = .left
+                auxiliaryHostPaneID = .left
             }
             return
         }
@@ -494,7 +861,7 @@ final class MultiDocWorkbenchController: ObservableObject {
     func syncWorkspaceTabsAndSelection(to workspaceStore: WorkspaceStore) {
         var combined: [DocumentNode] = []
         var seen = Set<String>()
-        for doc in primaryPane.tabs + secondaryPane.tabs where seen.insert(doc.logicalKey).inserted {
+        for doc in allPanes.flatMap(\.tabs) where seen.insert(doc.logicalKey).inserted {
             combined.append(doc)
         }
         if workspaceStore.openTabs != combined {
@@ -506,7 +873,7 @@ final class MultiDocWorkbenchController: ObservableObject {
     func syncActiveContext(to workspaceStore: WorkspaceStore) {
         let active = focusedPane
         guard let doc = active.selectedDocument else {
-            if primaryPane.selectedDocument == nil && secondaryPane.selectedDocument == nil {
+            if allPanes.allSatisfy({ $0.selectedDocument == nil }) {
                 workspaceStore.selectedDocument = nil
             }
             return
@@ -526,17 +893,17 @@ final class MultiDocWorkbenchController: ObservableObject {
 
     func makeSceneSnapshot(splitRatio: Double) -> WorkbenchSceneSnapshot {
         WorkbenchSceneSnapshot(
-            primaryTabKeys: primaryPane.tabs.map(\.logicalKey),
-            primarySelectedKey: primaryPane.selectedDocument?.logicalKey,
-            primaryPageByKey: primaryPane.pageIndexByKey,
-            secondaryTabKeys: secondaryPane.tabs.map(\.logicalKey),
-            secondarySelectedKey: secondaryPane.selectedDocument?.logicalKey,
-            secondaryPageByKey: secondaryPane.pageIndexByKey,
+            leftTabKeys: leftPane.tabs.map(\.logicalKey),
+            leftSelectedKey: leftPane.selectedDocument?.logicalKey,
+            leftPageByKey: leftPane.pageIndexByKey,
+            rightTabKeys: rightPane.tabs.map(\.logicalKey),
+            rightSelectedKey: rightPane.selectedDocument?.logicalKey,
+            rightPageByKey: rightPane.pageIndexByKey,
             focusedPaneRaw: focusedPaneID.rawValue,
             isSplitActive: isSplitActive,
-            isSplitSwapped: isSplitSwapped,
             splitRatio: SplitRatioAllocator.clamp(splitRatio),
-            auxiliaryModeRaw: auxiliaryMode.rawValue
+            auxiliaryModeRaw: auxiliaryMode.rawValue,
+            auxiliaryHostPaneRaw: auxiliaryHostPaneID.rawValue
         )
     }
 
@@ -557,76 +924,84 @@ final class MultiDocWorkbenchController: ObservableObject {
             return result
         }
 
-        let primaryDocs = uniqueNodes(for: snapshot.primaryTabKeys)
-        let secondaryDocs = uniqueNodes(for: snapshot.secondaryTabKeys)
+        let leftDocs = uniqueNodes(for: snapshot.leftTabKeys)
+        let rightDocs = uniqueNodes(for: snapshot.rightTabKeys)
         let restoredAux = WorkspaceInspectorMode(rawValue: snapshot.auxiliaryModeRaw) ?? .none
 
-        guard !primaryDocs.isEmpty || !secondaryDocs.isEmpty else {
+        guard !leftDocs.isEmpty || !rightDocs.isEmpty else {
             return false
         }
 
-        primaryPane.tabs = primaryDocs
-        if let selKey = snapshot.primarySelectedKey,
-           let selNode = primaryDocs.first(where: { $0.logicalKey == selKey }) {
-            let page = max(0, snapshot.primaryPageByKey[selKey] ?? workspaceStore.savedPageIndex(for: selKey))
-            primaryPane.openDocument(selNode, atPage: page, fallbackSavedPage: page)
-        } else if let first = primaryDocs.first {
-            let page = max(0, snapshot.primaryPageByKey[first.logicalKey] ?? workspaceStore.savedPageIndex(for: first.logicalKey))
-            primaryPane.openDocument(first, atPage: page, fallbackSavedPage: page)
-        } else {
-            primaryPane.selectedDocument = nil
-            primaryPane.requestedPageIndex = 0
-        }
-        for (key, page) in snapshot.primaryPageByKey where availableDocumentsByKey[key] != nil {
-            primaryPane.recordScrollPageChange(
-                pageIndex: max(0, page),
-                totalPages: primaryPane.totalPages(for: key),
-                pageText: "",
-                for: key
-            )
-        }
-
-        secondaryPane.tabs = secondaryDocs
-        if let selKey = snapshot.secondarySelectedKey,
-           let selNode = secondaryDocs.first(where: { $0.logicalKey == selKey }) {
-            let page = max(0, snapshot.secondaryPageByKey[selKey] ?? workspaceStore.savedPageIndex(for: selKey))
-            secondaryPane.openDocument(selNode, atPage: page, fallbackSavedPage: page)
-        } else if let first = secondaryDocs.first {
-            let page = max(0, snapshot.secondaryPageByKey[first.logicalKey] ?? workspaceStore.savedPageIndex(for: first.logicalKey))
-            secondaryPane.openDocument(first, atPage: page, fallbackSavedPage: page)
-        } else {
-            secondaryPane.selectedDocument = nil
-            secondaryPane.requestedPageIndex = 0
-        }
-        for (key, page) in snapshot.secondaryPageByKey where availableDocumentsByKey[key] != nil {
-            secondaryPane.recordScrollPageChange(
-                pageIndex: max(0, page),
-                totalPages: secondaryPane.totalPages(for: key),
-                pageText: "",
-                for: key
-            )
-        }
-
-        // If primary ended up empty but secondary still has docs, promote secondary into primary.
-        if primaryPane.selectedDocument == nil, let secDoc = secondaryPane.selectedDocument {
-            for tab in secondaryPane.tabs {
-                let page = secondaryPane.pageIndex(for: tab.logicalKey)
-                primaryPane.openDocument(tab, atPage: page, fallbackSavedPage: page)
+        func populate(
+            _ targetPane: DocumentPaneState,
+            docs: [DocumentNode],
+            selectedKey: String?,
+            pageByKey: [String: Int]
+        ) {
+            targetPane.tabs = docs
+            if let selKey = selectedKey,
+               let selNode = docs.first(where: { $0.logicalKey == selKey }) {
+                let page = max(0, pageByKey[selKey] ?? workspaceStore.savedPageIndex(for: selKey))
+                targetPane.openDocument(selNode, atPage: page, fallbackSavedPage: page)
+            } else if let first = docs.first {
+                let page = max(0, pageByKey[first.logicalKey] ?? workspaceStore.savedPageIndex(for: first.logicalKey))
+                targetPane.openDocument(first, atPage: page, fallbackSavedPage: page)
+            } else {
+                targetPane.selectedDocument = nil
+                targetPane.requestedPageIndex = 0
             }
-            primaryPane.selectTab(secDoc)
-            secondaryPane.tabs.removeAll()
-            secondaryPane.selectedDocument = nil
+            for (key, page) in pageByKey where availableDocumentsByKey[key] != nil {
+                targetPane.recordScrollPageChange(
+                    pageIndex: max(0, page),
+                    totalPages: targetPane.totalPages(for: key),
+                    pageText: "",
+                    for: key
+                )
+            }
+        }
+
+        populate(leftPane, docs: leftDocs, selectedKey: snapshot.leftSelectedKey, pageByKey: snapshot.leftPageByKey)
+        populate(rightPane, docs: rightDocs, selectedKey: snapshot.rightSelectedKey, pageByKey: snapshot.rightPageByKey)
+
+        let preferredAuxHost = WorkspacePaneID(rawValue: snapshot.auxiliaryHostPaneRaw) ?? .left
+        let keepSwappedSingleAux = restoredAux != .none
+            && snapshot.isSplitActive
+            && preferredAuxHost == .right
+            && leftPane.selectedDocument == nil
+            && rightPane.selectedDocument != nil
+
+        // If left ended up empty while right still has documents, promote right into left without losing instance state.
+        var didPromoteRightToLeft = false
+        if leftPane.selectedDocument == nil, rightPane.selectedDocument != nil, !keepSwappedSingleAux {
+            objectWillChange.send()
+            paneCancellables.removeValue(forKey: leftPane.instanceID)
+            let promoted = rightPane
+            promoted.paneID = .left
+            leftPane = promoted
+            let freshRight = DocumentPaneState(paneID: .right)
+            rightPane = freshRight
+            configurePane(freshRight)
+            didPromoteRightToLeft = true
         }
 
         auxiliaryMode = restoredAux
-        isSplitSwapped = snapshot.isSplitSwapped
-        if secondaryPane.tabs.isEmpty && restoredAux == .none {
+        if rightPane.tabs.isEmpty && restoredAux == .none {
             isSplitActive = false
-            focusedPaneID = .primary
+            focusedPaneID = .left
+            auxiliaryHostPaneID = .left
         } else {
             isSplitActive = snapshot.isSplitActive
-            let preferredFocus = WorkspacePaneID(rawValue: snapshot.focusedPaneRaw) ?? .primary
-            focusedPaneID = (preferredFocus == .secondary && isSplitActive && restoredAux == .none) ? .secondary : .primary
+            let preferredHost: WorkspacePaneID = didPromoteRightToLeft ? .left : preferredAuxHost
+            auxiliaryHostPaneID = (preferredHost == .right && rightPane.selectedDocument == nil) ? .left : preferredHost
+
+            if restoredAux != .none && isSplitActive {
+                focusedPaneID = auxiliaryHostPaneID
+            } else {
+                let preferredFocus = WorkspacePaneID(rawValue: snapshot.focusedPaneRaw) ?? .left
+                focusedPaneID = (!didPromoteRightToLeft && preferredFocus == .right && isSplitActive && rightPane.selectedDocument != nil)
+                    ? .right
+                    : .left
+            }
         }
 
         syncWorkspaceTabsAndSelection(to: workspaceStore)
@@ -649,9 +1024,10 @@ struct MultiDocPaneTabHeader: View {
     let onSplitSameDocument: () -> Void
     let onOpenDocumentInThisPane: (DocumentNode, Int?) -> Void
     let onOpenDocumentInOtherPane: (DocumentNode, Int?) -> Void
+    let onMoveTabToOtherPane: (DocumentNode) -> Void
     let onShowFileImporter: () -> Void
     let onShowPageNavigator: () -> Void
-    let onCloseSecondaryPane: (() -> Void)?
+    let onClosePane: (() -> Void)?
 
     private var accentColor: Color {
         StudyDesign.accent(colorScheme)
@@ -701,7 +1077,7 @@ struct MultiDocPaneTabHeader: View {
 
     private func tabPill(for tab: DocumentNode) -> some View {
         let isActive = pane.selectedDocument?.logicalKey == tab.logicalKey
-        let canClose = pane.tabs.count > 1 || pane.paneID == .secondary
+        let canClose = pane.tabs.count > 1 || isSplitActive
 
         return HStack(spacing: 2) {
             Button {
@@ -746,7 +1122,15 @@ struct MultiDocPaneTabHeader: View {
                 let targetPage = tab.kind == .pdf ? pane.pageIndex(for: tab.logicalKey) + 1 : 0
                 onOpenDocumentInOtherPane(tab, targetPage)
             } label: {
-                Label("在另一窗双开 (P+1)", systemImage: "rectangle.split.2x1")
+                Label(tab.kind == .pdf ? "在另一窗双开 (P+1)" : "在另一窗打开", systemImage: "rectangle.split.2x1")
+            }
+
+            if pane.tabs.count > 1 {
+                Button {
+                    onMoveTabToOtherPane(tab)
+                } label: {
+                    Label("移至另一窗", systemImage: "arrow.left.arrow.right")
+                }
             }
 
             if UIApplication.shared.supportsMultipleScenes {
@@ -788,12 +1172,12 @@ struct MultiDocPaneTabHeader: View {
 
             openTabMenuButton
 
-            if let onCloseSecondaryPane, isSplitActive {
+            if let onClosePane, isSplitActive {
                 StudyIconButton(
                     systemImage: "xmark",
-                    accessibilityLabel: "收起副窗口并合并标签",
+                    accessibilityLabel: "关闭\(pane.paneID.label)并保留\(pane.paneID.opposite.label)",
                     size: 26,
-                    action: onCloseSecondaryPane
+                    action: onClosePane
                 )
             }
         }
@@ -829,7 +1213,7 @@ struct MultiDocPaneTabHeader: View {
                 Button {
                     onSplitSameDocument()
                 } label: {
-                    Label(isSplitActive ? "对齐下一页 (P+1)" : "同卷双开 (P / P+1)", systemImage: "rectangle.split.2x1")
+                    Label(isSplitActive ? "在另一窗对齐下一页 (P+1)" : "同卷双开 (P / P+1)", systemImage: "rectangle.split.2x1")
                 }
                 Divider()
             }
@@ -886,7 +1270,6 @@ struct SplitRatioDividerView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @Binding var splitRatio: Double
-    let isSwapped: Bool
     let totalAvailableWidth: CGFloat
     let onResetToHalf: () -> Void
     var livePreviewRatio: Binding<Double?>? = nil
@@ -915,7 +1298,7 @@ struct SplitRatioDividerView: View {
                 .frame(width: isDragging ? 5 : 4, height: isDragging ? 54 : 42)
 
             if isDragging {
-                Text(SplitRatioAllocator.percentageLabel(for: displayedRatio, isSwapped: isSwapped))
+                Text(SplitRatioAllocator.percentageLabel(for: displayedRatio))
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 10)
@@ -937,8 +1320,7 @@ struct SplitRatioDividerView: View {
                         }
                     }
                     let base = dragStartRatio ?? 0.50
-                    let signedDelta = isSwapped ? -value.translation.width : value.translation.width
-                    let raw = base + Double(signedDelta / max(1, totalAvailableWidth))
+                    let raw = base + Double(value.translation.width / max(1, totalAvailableWidth))
                     let snapped = SplitRatioAllocator.snap(raw)
 
                     if let detent = snapped.snappedDetent {

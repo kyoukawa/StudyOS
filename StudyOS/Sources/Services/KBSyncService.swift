@@ -105,14 +105,9 @@ final class KBSyncService: ObservableObject {
             var cachedHashes = UserDefaults.standard.dictionary(forKey: Self.fileHashesDefaultsKey) as? [String: String] ?? [:]
             var downloadedCount = 0
             var skippedCount = 0
-            var didUpdateStudyUICards = false
-            var updatedCardCount = 0
-            var invalidCardCount = 0
 
             let canonicalRoot = syncRoot.resolvingSymlinksInPath().standardizedFileURL
             let rootComponents = SyncPathSanitizer.normalizedPathComponents(for: canonicalRoot)
-            let studyUICacheDir = StudyUICardStore.cacheDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
-            let studyUICacheComponents = SyncPathSanitizer.normalizedPathComponents(for: studyUICacheDir)
 
             for (index, entry) in manifest.files.enumerated() {
                 guard let segments = SyncPathSanitizer.validateRelativePath(entry.path) else {
@@ -120,27 +115,14 @@ final class KBSyncService: ObservableObject {
                 }
                 let rawFileName = (segments.last ?? "").precomposedStringWithCanonicalMapping
                 let lowerFileName = rawFileName.lowercased()
-                let isStudyUICard = lowerFileName.hasSuffix(".studyui.json")
-                    && lowerFileName.count > ".studyui.json".count
-                    && !rawFileName.hasPrefix(".")
-                // Defense-in-depth: never download plain `.json` outside the compound `.studyui.json` suffix.
-                if lowerFileName.hasSuffix(".json") && !isStudyUICard {
+                // Defense-in-depth: never download any `.json` files.
+                if lowerFileName.hasSuffix(".json") {
                     continue
                 }
 
-                let destinationURL: URL
-                if isStudyUICard {
-                    let candidate = studyUICacheDir.appendingPathComponent(rawFileName)
-                    guard SyncPathSanitizer.isStrictlyInsideRoot(candidate, rootComponents: studyUICacheComponents) else {
-                        throw KBSyncError.unsafeRelativePath(entry.path)
-                    }
-                    destinationURL = candidate
-                } else {
-                    let candidate = segments.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                    guard SyncPathSanitizer.isStrictlyInsideRoot(candidate, rootComponents: rootComponents) else {
-                        throw KBSyncError.unsafeRelativePath(entry.path)
-                    }
-                    destinationURL = candidate
+                let destinationURL = segments.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
+                guard SyncPathSanitizer.isStrictlyInsideRoot(destinationURL, rootComponents: rootComponents) else {
+                    throw KBSyncError.unsafeRelativePath(entry.path)
                 }
 
                 let expectedHash = entry.sha256.lowercased()
@@ -173,18 +155,6 @@ final class KBSyncService: ObservableObject {
                 let actualHash = SyncPathSanitizer.sha256Hex(of: fileData)
                 if !expectedHash.isEmpty && actualHash != expectedHash {
                     throw KBSyncError.hashMismatch(entry.path)
-                }
-                if isStudyUICard {
-                    guard StudyUIParser.validate(data: fileData) != nil else {
-                        invalidCardCount += 1
-                        continue
-                    }
-                    try SyncPathSanitizer.atomicWriteViaPartFile(data: fileData, to: destinationURL)
-                    cachedHashes[entry.path] = actualHash
-                    didUpdateStudyUICards = true
-                    updatedCardCount += 1
-                    downloadedCount += 1
-                    continue
                 }
                 cachedHashes[entry.path] = actualHash
                 try SyncPathSanitizer.atomicWriteViaPartFile(data: fileData, to: destinationURL)
@@ -247,14 +217,8 @@ final class KBSyncService: ObservableObject {
             }
 
             workspaceStore.rescanWorkspace()
-            if didUpdateStudyUICards {
-                await StudyUICardStore.shared.reloadLocalCatalogAsync(mountedRootURL: workspaceStore.mountedFolderURL)
-                NotificationCenter.default.post(name: .studyUICardsDidUpdate, object: nil)
-            }
             lastSyncAt = Date()
-            let cardSuffix = updatedCardCount > 0 ? "，热更新卡片 \(updatedCardCount) 张" : ""
-            let invalidSuffix = invalidCardCount > 0 ? "，跳过无效卡片 \(invalidCardCount) 张" : ""
-            statusMessage = "同步完成：下载 \(downloadedCount) 份，跳过 \(skippedCount) 份，回传批注 \(uploadedCount) 份\(cardSuffix)\(invalidSuffix)"
+            statusMessage = "同步完成：下载 \(downloadedCount) 份，跳过 \(skippedCount) 份，回传批注 \(uploadedCount) 份"
         } catch {
             errorMessage = "同步失败：\(error.localizedDescription)"
             statusMessage = nil

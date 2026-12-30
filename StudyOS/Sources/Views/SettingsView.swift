@@ -4,7 +4,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
-    @EnvironmentObject private var aiClient: AIClient
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
@@ -13,8 +12,6 @@ struct SettingsView: View {
     @AppStorage("studyos.backgroundAutoSync") private var backgroundAutoSync: Bool = true
     @AppStorage("studyos.previewPDFOnManualSync") private var previewPDFOnManualSync: Bool = false
 
-    @State private var apiKeyInput: String = ""
-    @State private var keySavedNotice: Bool = false
     @State private var syncTokenInput: String = ""
     @State private var syncTokenSavedNotice: Bool = false
     @State private var cacheSizeText: String = "计算中…"
@@ -240,42 +237,9 @@ struct SettingsView: View {
                 }
                 .listRowBackground(StudyOSGlassListRowSurface())
 
-                Section("AI 接口（可选）") {
-                    TextField("Base URL", text: $aiClient.baseURLString)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField("模型", text: $aiClient.modelName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("API Key", text: $apiKeyInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    HStack {
-                        Button("保存密钥") {
-                            let ok = KeychainStore.save(apiKeyInput, for: KeychainStore.Keys.apiKey)
-                            if ok { keySavedNotice = true }
-                        }
-                        .frame(minHeight: StudyDesign.minTapTarget)
-                        .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        Spacer()
-
-                        if keySavedNotice || aiClient.hasAPIKey {
-                            Button("删除", role: .destructive) {
-                                KeychainStore.delete(key: KeychainStore.Keys.apiKey)
-                                apiKeyInput = ""
-                                keySavedNotice = false
-                            }
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                        }
-                    }
-                }
-                .listRowBackground(StudyOSGlassListRowSurface())
-
                 Section("关于") {
-                    LabeledContent("StudyOS", value: "v2.0.0")
+                    let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+                    LabeledContent("StudyOS", value: "v\(appVersion)")
                     LabeledContent("Bundle ID", value: "com.studyos.app")
                 }
                 .listRowBackground(StudyOSGlassListRowSurface())
@@ -295,7 +259,6 @@ struct SettingsView: View {
                 }
             }
             .onAppear {
-                apiKeyInput = KeychainStore.load(key: KeychainStore.Keys.apiKey) ?? ""
                 syncTokenInput = KeychainStore.load(key: KeychainStore.Keys.syncBearerToken) ?? ""
                 syncTokenSavedNotice = !syncTokenInput.isEmpty
                 refreshCacheSize()

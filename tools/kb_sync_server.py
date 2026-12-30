@@ -36,7 +36,6 @@ EXCLUDED_DIRS = frozenset({
     "GoodNotes",
     "00_StudyOS笔迹回传",
 })
-STUDYUI_SUFFIX = ".studyui.json"
 ALLOWED_READ_EXTENSIONS = frozenset({".pdf", ".tex", ".html", ".md"})
 ALLOWED_LAYERED_EXTENSIONS = frozenset({".drawing", ".png", ".json", ".pdf"})
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -51,12 +50,9 @@ CONTENT_TYPES: dict[str, str] = {
 
 
 def _is_allowed_read_filename(filename: str) -> bool:
-    """Allow standard study extensions plus compound `*.studyui.json` only (never plain `.json`)."""
+    """Allow standard study extensions only (reject all `.json` files)."""
     if not filename or filename.startswith("."):
         return False
-    lower = filename.lower()
-    if lower.endswith(STUDYUI_SUFFIX):
-        return len(filename) > len(STUDYUI_SUFFIX)
     return Path(filename).suffix.lower() in ALLOWED_READ_EXTENSIONS
 
 logger = logging.getLogger("kb_sync_server")
@@ -394,8 +390,6 @@ def build_manifest(
 
 
 def _guess_content_type(path: Path) -> str:
-    if path.name.lower().endswith(STUDYUI_SUFFIX):
-        return "application/json; charset=utf-8"
     ext = path.suffix.lower()
     if ext in CONTENT_TYPES:
         return CONTENT_TYPES[ext]

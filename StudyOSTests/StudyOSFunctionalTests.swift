@@ -7,7 +7,7 @@ import XCTest
 @testable import StudyOS
 
 /// StudyOS v2.0 功能测试：自研矢量墨迹引擎（`StudyInkDocument` / `StudyInkCanvasView` / `StudyOSInkTiledView`）、
-/// SINK 二进制编解码、CRDT 合并、Drive 基线 MD5 冲突判定、StudyUI v2 与 3-gram 批注重对齐。
+/// SINK 二进制编解码、CRDT 合并、Drive 基线 MD5 冲突判定与 3-gram 批注重对齐。
 /// 业务视图层不再依赖 `PKCanvasView`；`PencilKit` 仅用于旧版 `.drawing` 无损迁移断言。
 @MainActor
 final class StudyOSFunctionalTests: XCTestCase {
@@ -786,93 +786,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         saveScreenshot(board, named: "07-eraser-undo-redo.png")
     }
 
-    // MARK: - 5. Classroom Dual-Column .studyui.json Parsing
-
-    func testStudyUIClassroomJSONParsing() {
-        let demo = StudyUIDemoFixtures.openUIReadingCard
-        XCTAssertEqual(demo.kind, .vstack)
-        XCTAssertEqual(demo.children?.count, 3)
-
-        guard let split = demo.children?.first(where: { $0.kind == .split }) else {
-            XCTFail("Expected split node in demo fixture")
-            return
-        }
-        XCTAssertFalse((split.left ?? []).isEmpty)
-        XCTAssertFalse((split.right ?? []).isEmpty)
-
-        if let url = Bundle.main.url(forResource: "gaosan_yuwen_tonglian12.studyui", withExtension: "json"),
-           let data = try? Data(contentsOf: url) {
-            let parsed = StudyUIParser.validate(data: data)
-            XCTAssertNotNil(parsed)
-            XCTAssertEqual(parsed?.kind, .vstack)
-            let hasSplit = parsed?.children?.contains(where: { $0.kind == .split }) ?? false
-            XCTAssertTrue(hasSplit, "Bundled classroom JSON must contain a dual-column split node")
-        }
-    }
-
-    // MARK: - 6. SDUI v1 Widgets, State, Conditions & Unknown Fallback
-
-    func testSDUIV1WidgetsStateConditionsAndFallback() {
-        let sduiJSON = """
-        {
-          "schemaVersion": 1,
-          "id": "sdui-v1-smoke",
-          "type": "vstack",
-          "style": { "padding": 16, "spacing": 12, "colorToken": "background" },
-          "state": {
-            "tab": "question",
-            "revealed": false,
-            "score": 2
-          },
-          "children": [
-            { "type": "hstack", "children": [ { "type": "badge", "text": "v1" }, { "type": "spacer" } ] },
-            { "type": "zstack", "children": [ { "type": "text", "text": "layer" } ] },
-            { "type": "grid", "columns": 2, "children": [ { "type": "card", "text": "A" }, { "type": "card", "text": "B" } ] },
-            { "type": "scroll", "children": [ { "type": "divider" } ] },
-            { "type": "callout", "variant": "tip", "title": "提示", "text": "先画受力分析图" },
-            { "type": "tabs", "bind": "tab", "items": [ { "label": "题面", "value": "question" }, { "label": "思路", "value": "hint" } ] },
-            { "type": "checklist", "items": [ { "id": "c1", "label": "核对单位" } ] },
-            { "type": "flashcard", "front": "v = dx/dt", "back": "瞬时速度" },
-            { "type": "fillBlank", "segments": [ { "text": "牛顿第二定律: " }, { "blank": "F=ma" } ] },
-            { "type": "table", "headers": ["量", "单位"], "rows": [["力", "N"]] },
-            { "type": "kvList", "items": [ { "label": "考点", "value": "动量守恒" } ] },
-            { "type": "progressBar", "progress": 0.6, "label": "完成度" },
-            { "type": "stepper", "bind": "score", "min": 0, "max": 10 },
-            { "type": "steps", "items": [ { "title": "审题", "text": "标注已知量" } ] },
-            { "type": "formula", "text": "E = mc^2" },
-            { "type": "button", "label": "显示提示", "actions": [ { "type": "toggleState", "key": "revealed" } ] },
-            { "type": "actionRow", "children": [ { "type": "button", "label": "重置", "actions": [ { "type": "resetState" } ] } ] },
-            { "type": "futureWidgetFrom2028", "text": "graceful fallback" }
-          ]
-        }
-        """
-        guard let data = sduiJSON.data(using: .utf8) else {
-            XCTFail("Failed to encode SDUI JSON")
-            return
-        }
-        let parsed = StudyUIParser.validate(data: data)
-        XCTAssertNotNil(parsed, "SDUI v1 JSON with future unknown node must still parse cleanly")
-        XCTAssertEqual(parsed?.schemaVersion, 1)
-        XCTAssertEqual(parsed?.state?["tab"], .string("question"))
-        XCTAssertEqual(parsed?.state?["revealed"], .bool(false))
-        XCTAssertEqual(parsed?.state?["score"], .number(2))
-        XCTAssertEqual(parsed?.children?.last?.kind, .unknown, "Unknown future node type must degrade to .unknown")
-        XCTAssertNil(parsed?.targetDocumentKey, "v1 cards carry no v2 routing fields")
-        XCTAssertNil(parsed?.revision)
-
-        let state: [String: StudyUIValue] = [
-            "tab": .string("hint"),
-            "revealed": .bool(true),
-            "score": .number(3)
-        ]
-        XCTAssertTrue(StudyUICondition(key: "tab", eq: .string("hint")).evaluate(in: state))
-        XCTAssertFalse(StudyUICondition(key: "tab", neq: .string("hint")).evaluate(in: state))
-        XCTAssertTrue(StudyUICondition(key: "revealed", isTrue: true).evaluate(in: state))
-        XCTAssertTrue(StudyUICondition(key: "score", lt: 5, gte: 2).evaluate(in: state))
-        XCTAssertFalse(StudyUICondition(key: "score", gt: 3).evaluate(in: state))
-    }
-
-    // MARK: - 7. Native Overlay: Tiled Layer Always Visible & ClearAll Consistency
+    // MARK: - 5. Native Overlay: Tiled Layer Always Visible & ClearAll Consistency
 
     func testInkOverlayTiledViewAlwaysVisibleAndClearAllConsistency() {
         let overlay = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 220))
@@ -914,43 +828,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(overlay.liveCanvas.pencilOnly)
     }
 
-    // MARK: - 8. Observable StudyUI State & Strict Document/Page Matching
-
-    func testStudyUIPageStateObservableAndStrictMatching() {
-        let docID = "unit-test-observable-\(UUID().uuidString.prefix(8))"
-        let store = StudyUIPageStateStore(docID: docID, defaults: ["tab": .string("overview"), "score": .number(1)])
-        XCTAssertEqual(store.values["tab"], .string("overview"))
-        store.set("tab", value: .string("drill"))
-        XCTAssertEqual(store.values["tab"], .string("drill"))
-        store.toggle("flag")
-        XCTAssertEqual(store.values["flag"], .bool(true))
-        store.reset(key: "tab")
-        XCTAssertEqual(store.values["tab"], .string("overview"))
-        store.flushPersist()
-
-        UserDefaults.standard.removeObject(forKey: "studyui.state.\(docID)")
-
-        // Strict matching must return nil for an unrelated PDF (no demo fallback)
-        let fakeURL = URL(fileURLWithPath: "/tmp/no_such_companion_\(UUID().uuidString.prefix(6)).pdf")
-        let fakeDoc = DocumentNode(
-            id: fakeURL.lastPathComponent,
-            name: fakeURL.lastPathComponent,
-            url: fakeURL,
-            relativePath: fakeURL.lastPathComponent,
-            logicalKey: StableKeyBuilder.logicalKey(for: fakeURL.lastPathComponent),
-            kind: .pdf,
-            subject: .math,
-            fileSize: 0,
-            modifiedAt: Date(),
-            pairedTeXURL: nil,
-            isRecentlyUpdated: false,
-            children: nil
-        )
-        XCTAssertNil(StudyUICardStore.shared.matchingDescriptor(for: fakeDoc, pageIndex: 0))
-        XCTAssertFalse(StudyUICardStore.shared.hasCompanionCard(for: fakeDoc))
-    }
-
-    // MARK: - 9. SyncPathSanitizer & Precompiled StableKeyBuilder
+    // MARK: - 6. SyncPathSanitizer & Precompiled StableKeyBuilder
 
     func testSyncPathSanitizerAndStableKeyBuilder() {
         XCTAssertEqual(
@@ -1379,9 +1257,9 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(record?.byteCount, StudyInkCodec.encode(local).count)
     }
 
-    // MARK: - v2.0 E. 3-Gram Realignment, StudyUI v2 Generator & State-Preserving Hot Reload
+    // MARK: - v2.0 E. 3-Gram Annotation Realignment
 
-    func testTrigramAnnotationRealignmentAndStudyUIV2Generator() async {
+    func testTrigramAnnotationRealignment() async {
         let pageA = "第一章 导数与单调性 例题1 已知函数 f(x)=ln x - ax + 1 讨论 f(x) 的单调区间与极值 求导得 f'(x)=1/x - a 驻点 x=1/a"
         let pageB = "第二章 数列求和 例题2 已知等差数列 a_n 的通项公式与前 n 项和 利用错位相减法求和并验证首项公差"
         let pageC = "第三章 立体几何 例题3 如图 建立空间直角坐标系 求平面法向量 并计算二面角的余弦值 注意坐标符号"
@@ -1423,139 +1301,6 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(result.realignedCount, 2)
         XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 2).strokes.first?.id, strokeA.id, "Chapter 1 annotations follow the page to index 2")
         XCTAssertEqual(DrawingStore.shared.loadInkDocument(documentKey: docKey, pageIndex: 1).strokes.first?.id, strokeC.id, "Chapter 3 annotations follow the page to index 1")
-
-        // --- Offline StudyUI v2 generator ---
-        let pageText = """
-        第三章 导数的应用
-        例题 1：已知函数 f(x) = ln x - ax + 1，讨论单调区间。
-        注意：分类讨论时不要漏掉 a ≤ 0 的情形。
-        $$f'(x) = \\frac{1}{x} - a$$
-        练习 2：求函数 g(x) = x e^x 的极值。
-        """
-        let started = CFAbsoluteTimeGetCurrent()
-        let card = StudyUIGeneratorService.generateOfflineCard(
-            title: "导数专题",
-            documentKey: "02_数学/导数专题",
-            pageIndex: 2,
-            pageText: pageText
-        )
-        let elapsed = CFAbsoluteTimeGetCurrent() - started
-        XCTAssertLessThan(elapsed, 0.5, "Offline generation must be near-instant (took \(elapsed)s)")
-        XCTAssertEqual(card.kind, .vstack)
-        XCTAssertEqual(card.schemaVersion, 2)
-        XCTAssertEqual(card.targetDocumentKey, "02_数学/导数专题")
-        XCTAssertEqual(card.targetPage, 3, "targetPage is 1-based")
-        XCTAssertEqual(card.revision, 1)
-        let kinds = Set((card.children ?? []).map(\.kind))
-        XCTAssertTrue(kinds.contains(.callout))
-        XCTAssertTrue(kinds.contains(.collapse))
-        XCTAssertTrue(kinds.contains(.checklist))
-        XCTAssertTrue(kinds.contains(.stepper))
-        XCTAssertTrue(kinds.contains(.noteArea))
-        let jump = (card.children ?? []).first(where: { $0.kind == .button })?.actions?.first
-        XCTAssertEqual(jump?.type, .jumpToPage)
-        XCTAssertEqual(jump?.pageIndex, 2)
-        XCTAssertEqual(jump?.page, 3)
-
-        // Generated JSON must validate and round-trip the v2 routing fields.
-        guard let json = try? JSONEncoder().encode(card), let reparsed = StudyUIParser.validate(data: json) else {
-            XCTFail("Generated card must encode to valid StudyUI JSON")
-            return
-        }
-        XCTAssertEqual(reparsed.targetDocumentKey, "02_数学/导数专题")
-        XCTAssertEqual(reparsed.targetPage, 3)
-        XCTAssertEqual(reparsed.revision, 1)
-        XCTAssertEqual(reparsed.children?.count, card.children?.count)
-
-        // Empty (scanned) pages still yield a valid, usable card.
-        let blank = StudyUIGeneratorService.generateOfflineCard(title: "", documentKey: "scan_doc", pageIndex: 0, pageText: "")
-        XCTAssertEqual(blank.kind, .vstack)
-        XCTAssertEqual(blank.targetPage, 1)
-        XCTAssertTrue((blank.children ?? []).contains(where: { $0.kind == .noteArea }))
-
-        // v2 JSON literal: routing fields + jumpToPage action decode.
-        let v2JSON = """
-        {
-          "schemaVersion": 2,
-          "id": "v2-literal",
-          "type": "vstack",
-          "targetDocumentKey": "02_数学/导数专题",
-          "targetPage": 3,
-          "revision": 7,
-          "children": [
-            { "id": "back", "type": "button", "title": "回到原页", "actions": [ { "type": "jumpToPage", "pageIndex": 2, "page": 3 } ] }
-          ]
-        }
-        """
-        let v2Node = v2JSON.data(using: .utf8).flatMap { StudyUIParser.validate(data: $0) }
-        XCTAssertEqual(v2Node?.targetDocumentKey, "02_数学/导数专题")
-        XCTAssertEqual(v2Node?.targetPage, 3)
-        XCTAssertEqual(v2Node?.revision, 7)
-        XCTAssertEqual(v2Node?.children?.first?.actions?.first?.type, .jumpToPage)
-        XCTAssertEqual(v2Node?.children?.first?.actions?.first?.pageIndex, 2)
-
-        // --- Normalized PDF title matching (date prefix / _v2 / _11页 suffixes) ---
-        let suffix = String(UUID().uuidString.prefix(6)).lowercased()
-        let baseName = "qa导数专题\(suffix)"
-        let routedCard = StudyUIGeneratorService.generateOfflineCard(
-            title: baseName,
-            documentKey: baseName,
-            pageIndex: 2,
-            pageText: pageText
-        )
-        guard let descriptor = try? StudyUIGeneratorService.saveGeneratedCard(routedCard, documentKey: baseName, pageIndex: 2) else {
-            XCTFail("Generated card must be saved into the card cache")
-            return
-        }
-        defer {
-            try? FileManager.default.removeItem(at: descriptor.url)
-            StudyUICardStore.shared.reloadLocalCatalog(mountedRootURL: nil)
-        }
-        let renamedFile = "2026-12-29_\(baseName)_v2_11页.pdf"
-        let renamedURL = URL(fileURLWithPath: "/tmp/\(renamedFile)")
-        func makeNode(file: String, url: URL) -> DocumentNode {
-            DocumentNode(
-                id: file,
-                name: file,
-                url: url,
-                relativePath: file,
-                logicalKey: StableKeyBuilder.logicalKey(for: file),
-                kind: .pdf,
-                subject: .math,
-                fileSize: 0,
-                modifiedAt: Date(),
-                pairedTeXURL: nil,
-                isRecentlyUpdated: false,
-                children: nil
-            )
-        }
-        let renamedNode = makeNode(file: renamedFile, url: renamedURL)
-        XCTAssertEqual(renamedNode.logicalKey, baseName)
-        XCTAssertNotNil(StudyUICardStore.shared.matchingDescriptor(for: renamedNode, pageIndex: 2), "Date-prefixed / _v2 / _11页 PDF still matches its companion card")
-        XCTAssertTrue(StudyUICardStore.shared.hasCompanionCard(for: renamedNode))
-        let unrelatedNode = makeNode(file: "完全无关的试卷\(suffix).pdf", url: URL(fileURLWithPath: "/tmp/unrelated_\(suffix).pdf"))
-        XCTAssertNil(StudyUICardStore.shared.matchingDescriptor(for: unrelatedNode, pageIndex: 2))
-        XCTAssertFalse(StudyUICardStore.shared.hasCompanionCard(for: unrelatedNode))
-
-        // --- mergeDefaults preserves user-modified state across hot reloads ---
-        let stateDocID = "unit-test-merge-\(UUID().uuidString.prefix(8))"
-        let stateStore = StudyUIPageStateStore(docID: stateDocID, defaults: ["tab": .string("drill"), "score": .number(0)])
-        stateStore.set("score", value: .number(7))
-        stateStore.set("tab", value: .string("notes"))
-        stateStore.mergeDefaults([
-            "tab": .string("drill"),
-            "score": .number(0),
-            "selfScore": .number(3),
-            "checklist": .string("fresh")
-        ])
-        XCTAssertEqual(stateStore.values["score"], .number(7), "User score survives hot reload")
-        XCTAssertEqual(stateStore.values["tab"], .string("notes"), "User tab survives hot reload")
-        XCTAssertEqual(stateStore.values["selfScore"], .number(3), "New default keys are introduced")
-        XCTAssertEqual(stateStore.values["checklist"], .string("fresh"))
-        stateStore.reset(key: "selfScore")
-        XCTAssertEqual(stateStore.values["selfScore"], .number(3), "Merged defaults become reset targets")
-        stateStore.flushPersist()
-        UserDefaults.standard.removeObject(forKey: "studyui.state.\(stateDocID)")
     }
 
     // MARK: - v2.1 Multi-Document Workbench, Flexible 25%–75% Ratio & Concurrent Dual-Window Same-PDF Editing
@@ -1571,8 +1316,10 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(SplitRatioAllocator.snap(0.665).ratio, 0.66, accuracy: 0.0001)
         XCTAssertNil(SplitRatioAllocator.snap(0.28).snappedDetent)
         XCTAssertEqual(SplitRatioAllocator.snap(0.28).ratio, 0.28, accuracy: 0.0001)
-        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40, isSwapped: false), "40:60")
-        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40, isSwapped: true), "60:40")
+        XCTAssertEqual(SplitRatioAllocator.invert(0.40), 0.60, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.invert(0.10), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.40), "40:60")
+        XCTAssertEqual(SplitRatioAllocator.percentageLabel(for: 0.60), "60:40")
 
         // 2. Multi-document tabs & independent dual-window page tracking on the exact same PDF
         let readingURL = makeTextPDF(
@@ -1625,16 +1372,16 @@ final class StudyOSFunctionalTests: XCTestCase {
         let store = WorkspaceStore()
         let workbench = MultiDocWorkbenchController()
 
-        workbench.openDocument(readingNode, in: .primary, atPage: 0, workspaceStore: store)
-        workbench.primaryPane.recordScrollPageChange(
+        workbench.openDocument(readingNode, in: .left, atPage: 0, workspaceStore: store)
+        workbench.leftPane.recordScrollPageChange(
             pageIndex: 0,
             totalPages: 4,
             pageText: "Reading Passage Page 1",
             for: readingNode.logicalKey
         )
         XCTAssertFalse(workbench.isSplitActive)
-        XCTAssertEqual(workbench.primaryPane.tabs.count, 1)
-        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0)
+        XCTAssertEqual(workbench.leftPane.tabs.count, 1)
+        XCTAssertEqual(workbench.leftPane.currentPageIndex, 0)
 
         // One-tap same-PDF dual split: Left stays on P.1 passage (index 0), Right opens at P.2 (index 1)
         let splitPages = workbench.splitCurrentDocumentForReadingAndAnswering(workspaceStore: store)
@@ -1642,30 +1389,91 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(splitPages?.rightPage, 2)
         XCTAssertTrue(workbench.isSplitActive)
         XCTAssertTrue(workbench.isSamePDFDualEditing)
-        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0)
-        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 1)
+        XCTAssertEqual(workbench.leftPane.currentPageIndex, 0)
+        XCTAssertEqual(workbench.rightPane.currentPageIndex, 1)
 
         // Right window scrolls independently to Questions Page 4 (index 3); Left window stays anchored on Page 1 (index 0)
-        workbench.secondaryPane.recordScrollPageChange(
+        workbench.rightPane.recordScrollPageChange(
             pageIndex: 1,
             totalPages: 4,
             pageText: "Reading Passage Page 2",
             for: readingNode.logicalKey
         )
-        workbench.secondaryPane.jumpToPage(3)
-        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 3)
-        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 0, "Left passage window must never jump when right question window scrolls")
+        workbench.rightPane.jumpToPage(3)
+        XCTAssertEqual(workbench.rightPane.currentPageIndex, 3)
+        XCTAssertEqual(workbench.leftPane.currentPageIndex, 0, "Left passage window must never jump when right question window scrolls")
 
-        // Open a second distinct tab in the right window, switch tabs, and collapse split merging tabs cleanly
-        workbench.openDocument(answerNode, in: .secondary, atPage: 1, workspaceStore: store)
-        XCTAssertEqual(workbench.secondaryPane.tabs.count, 2)
+        // Symmetric alignOtherPaneToNextPage from RIGHT aligns LEFT pane
+        workbench.rightPane.jumpToPage(1)
+        let aligned = workbench.alignOtherPaneToNextPage(from: .right)
+        XCTAssertEqual(aligned?.targetPaneID, .left)
+        XCTAssertEqual(aligned?.pageNumber, 3)
+        XCTAssertEqual(workbench.leftPane.currentPageIndex, 2)
+        workbench.leftPane.jumpToPage(0)
+        workbench.rightPane.jumpToPage(3)
+
+        // Open a second distinct tab in the right window and verify bidirectional moveTab
+        workbench.openDocument(answerNode, in: .right, atPage: 1, workspaceStore: store)
+        XCTAssertEqual(workbench.rightPane.tabs.count, 2)
         XCTAssertEqual(store.openTabs.count, 2)
-        workbench.secondaryPane.selectTab(readingNode)
-        XCTAssertEqual(workbench.secondaryPane.currentPageIndex, 3, "Per-pane page memory restores Page 4 on tab switch")
+        workbench.rightPane.selectTab(readingNode)
+        XCTAssertEqual(workbench.rightPane.currentPageIndex, 3, "Per-pane page memory restores Page 4 on tab switch")
 
-        workbench.closeSecondarySplit(mergeTabsIntoPrimary: true, workspaceStore: store)
+        // Move tab right -> left, then left -> right
+        workbench.moveTab(answerNode, from: .right, workspaceStore: store)
+        XCTAssertEqual(workbench.leftPane.tabs.map(\.logicalKey), [readingNode.logicalKey, answerNode.logicalKey])
+        XCTAssertEqual(workbench.leftPane.pageIndex(for: answerNode.logicalKey), 1)
+        XCTAssertEqual(workbench.rightPane.tabs.map(\.logicalKey), [readingNode.logicalKey])
+        workbench.moveTab(answerNode, from: .left, workspaceStore: store)
+        XCTAssertEqual(workbench.rightPane.tabs.map(\.logicalKey), [readingNode.logicalKey, answerNode.logicalKey])
+        XCTAssertEqual(workbench.rightPane.pageIndex(for: answerNode.logicalKey), 1)
+        XCTAssertEqual(workbench.leftPane.tabs.map(\.logicalKey), [readingNode.logicalKey])
+
+        // Swap panes exchanges instance references, paneIDs, and focus
+        let preSwapLeftID = workbench.leftPane.instanceID
+        let preSwapRightID = workbench.rightPane.instanceID
+        workbench.focusPane(.right, workspaceStore: store)
+        workbench.swapPanes()
+        XCTAssertEqual(workbench.leftPane.instanceID, preSwapRightID)
+        XCTAssertEqual(workbench.rightPane.instanceID, preSwapLeftID)
+        XCTAssertEqual(workbench.leftPane.paneID, .left)
+        XCTAssertEqual(workbench.rightPane.paneID, .right)
+        XCTAssertEqual(workbench.focusedPaneID, .left)
+        workbench.swapPanes()
+        XCTAssertEqual(workbench.leftPane.instanceID, preSwapLeftID)
+        XCTAssertEqual(workbench.rightPane.instanceID, preSwapRightID)
+
+        // Focusing right pane and opening scratchpad keeps auxiliaryHostPaneID == .right & restores dual view on close
+        workbench.focusPane(.right, workspaceStore: store)
+        workbench.toggleAuxiliaryMode(.scratchpad)
+        XCTAssertEqual(workbench.auxiliaryHostPaneID, .right)
+        XCTAssertEqual(workbench.auxiliaryMode, .scratchpad)
+        XCTAssertEqual(workbench.focusedPane.instanceID, workbench.rightPane.instanceID)
+        workbench.toggleAuxiliaryMode(.scratchpad)
+        XCTAssertEqual(workbench.auxiliaryMode, .none)
+        XCTAssertTrue(workbench.isSplitActive)
+        XCTAssertEqual(workbench.focusedPaneID, .right)
+
+        // Closing RIGHT pane keeps original leftPane instanceID and merges unique tabs + pages
+        let keptLeftInstanceID = workbench.leftPane.instanceID
+        workbench.closePane(.right, mergeTabsIntoRemaining: true, workspaceStore: store)
         XCTAssertFalse(workbench.isSplitActive)
-        XCTAssertEqual(workbench.primaryPane.tabs.count, 2, "Closing split merges unique tabs into primary window")
+        XCTAssertEqual(workbench.leftPane.instanceID, keptLeftInstanceID)
+        XCTAssertEqual(workbench.leftPane.tabs.count, 2, "Closing right pane merges unique tabs into left window")
+        XCTAssertEqual(workbench.leftPane.pageIndex(for: answerNode.logicalKey), 1)
+
+        // Re-open in opposite pane and test closing LEFT pane promotes rightPane losslessly
+        let reopenedTarget = workbench.openInOppositePane(answerNode, atPage: 1, workspaceStore: store)
+        XCTAssertEqual(reopenedTarget, .right)
+        XCTAssertTrue(workbench.isSplitActive)
+        let promotedCandidateID = workbench.rightPane.instanceID
+        workbench.closePane(.left, mergeTabsIntoRemaining: true, workspaceStore: store)
+        XCTAssertFalse(workbench.isSplitActive)
+        XCTAssertEqual(workbench.leftPane.instanceID, promotedCandidateID, "Closing left pane must promote rightPane instance without destroying it")
+        XCTAssertEqual(workbench.leftPane.paneID, .left)
+        XCTAssertEqual(workbench.leftPane.tabs.count, 2, "Closing left pane merges unique tabs into promoted pane")
+        XCTAssertEqual(workbench.leftPane.pageIndex(for: readingNode.logicalKey), 0)
+        XCTAssertEqual(workbench.focusedPaneID, .left)
 
         // 3. Live Concurrent Dual-Window Ink Editing on the SAME (documentKey, pageIndex)
         let sharedDocKey = "unit_test_dual_window_live_\(UUID().uuidString.prefix(8))"
@@ -1801,6 +1609,64 @@ final class StudyOSFunctionalTests: XCTestCase {
         isApplyingRemoteB = true; overlayB.clearAll(); isApplyingRemoteB = false; DrawingStore.shared.clearPage(documentKey: sharedDocKey, pageIndex: sharedPage, editorID: editorB)
         XCTAssertTrue(overlayA.currentDocument.isEmpty, "Explicit page clear in Window B clears Window A live")
         XCTAssertTrue(overlayB.currentDocument.isEmpty)
+
+        // 4. Swapped single-document auxiliary mode ([Scratchpad | Doc A]) regressions
+        let swappedStore = WorkspaceStore()
+        let swappedWB = MultiDocWorkbenchController()
+        swappedWB.openDocument(readingNode, in: .left, atPage: 0, workspaceStore: swappedStore)
+        swappedWB.openAuxiliaryMode(.scratchpad, for: .left)
+        swappedWB.swapPanes()
+        XCTAssertTrue(swappedWB.isSplitActive)
+        XCTAssertNil(swappedWB.leftPane.selectedDocument)
+        XCTAssertEqual(swappedWB.rightPane.selectedDocument?.logicalKey, readingNode.logicalKey)
+        XCTAssertEqual(swappedWB.auxiliaryMode, .scratchpad)
+        XCTAssertEqual(swappedWB.auxiliaryHostPaneID, .right)
+        XCTAssertEqual(swappedWB.focusedPaneID, .right)
+
+        // Opening another document in .right must NOT redirect to .left or dismiss scratchpad
+        swappedWB.openDocument(answerNode, in: .right, atPage: 0, workspaceStore: swappedStore)
+        XCTAssertEqual(swappedWB.auxiliaryMode, .scratchpad)
+        XCTAssertEqual(swappedWB.auxiliaryHostPaneID, .right)
+        XCTAssertEqual(swappedWB.rightPane.selectedDocument?.logicalKey, answerNode.logicalKey)
+        XCTAssertNil(swappedWB.leftPane.selectedDocument)
+        XCTAssertEqual(swappedWB.focusedPaneID, .right)
+
+        // Snapshot/restore preserves swapped [Scratchpad (65%) | Doc A (35%)] geometry and host
+        let swappedSnapshot = swappedWB.makeSceneSnapshot(splitRatio: 0.65)
+        let decodedSwappedSnapshot = WorkbenchSceneSnapshot.decode(from: swappedSnapshot.encodeToJSON())
+        XCTAssertEqual(decodedSwappedSnapshot?.splitRatio ?? 0, 0.65, accuracy: 0.0001)
+        let restoredSwappedWB = MultiDocWorkbenchController()
+        let restoredStore = WorkspaceStore()
+        XCTAssertTrue(
+            restoredSwappedWB.restore(
+                from: decodedSwappedSnapshot ?? swappedSnapshot,
+                availableDocumentsByKey: [
+                    readingNode.logicalKey: readingNode,
+                    answerNode.logicalKey: answerNode
+                ],
+                workspaceStore: restoredStore
+            )
+        )
+        XCTAssertTrue(restoredSwappedWB.leftPane.tabs.isEmpty)
+        XCTAssertEqual(restoredSwappedWB.rightPane.selectedDocument?.logicalKey, answerNode.logicalKey)
+        XCTAssertEqual(restoredSwappedWB.auxiliaryMode, .scratchpad)
+        XCTAssertEqual(restoredSwappedWB.auxiliaryHostPaneID, .right)
+        XCTAssertEqual(restoredSwappedWB.focusedPaneID, .right)
+        XCTAssertTrue(restoredSwappedWB.isSplitActive)
+
+        // Closing the last tab in .right exits split & auxiliary cleanly
+        swappedWB.closeTab(readingNode, in: .right, workspaceStore: swappedStore)
+        XCTAssertTrue(swappedWB.isSplitActive)
+        XCTAssertEqual(swappedWB.rightPane.tabs.map(\.logicalKey), [answerNode.logicalKey])
+        swappedWB.closeTab(answerNode, in: .right, workspaceStore: swappedStore)
+        XCTAssertFalse(swappedWB.isSplitActive)
+        XCTAssertEqual(swappedWB.auxiliaryMode, .none)
+        XCTAssertEqual(swappedWB.focusedPaneID, .left)
+        XCTAssertEqual(swappedWB.auxiliaryHostPaneID, .left)
+
+        // Reopening in .left stays unsplit
+        swappedWB.openDocument(readingNode, in: .left, workspaceStore: swappedStore)
+        XCTAssertFalse(swappedWB.isSplitActive)
     }
 
     // MARK: - v2.2 iOS Signature Features (Deep Links, Widget Snapshot, Spotlight & Offline IUI Store)
@@ -2149,11 +2015,12 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(parsed?.pageIndex, 0)
     }
 
-    // MARK: - v2.3 22. Scene Snapshot Filtering, StudyUI Unknown Fields & Offline Math Typesetter
+    // MARK: - v2.3 22. Scene Snapshot Filtering & Legacy v2.3 Migration
 
-    func testWorkbenchSceneSnapshotFilteringAndStudyUIUnknownFieldsAndMathTypesetter() {
-        // 1. WorkbenchSceneSnapshot JSON round-trip & deleted-document filtering
+    func testWorkbenchSceneSnapshotFilteringAndLegacyMigration() {
+        // 1. New left/right WorkbenchSceneSnapshot JSON round-trip & deleted-document filtering
         let docAURL = URL(fileURLWithPath: "/tmp/scene_doc_a_\(UUID().uuidString.prefix(6)).pdf")
+        let docBURL = URL(fileURLWithPath: "/tmp/scene_doc_b_\(UUID().uuidString.prefix(6)).pdf")
         let docA = DocumentNode(
             id: "02_数学/导数讲义.pdf",
             name: "导数讲义.pdf",
@@ -2168,18 +2035,32 @@ final class StudyOSFunctionalTests: XCTestCase {
             isRecentlyUpdated: false,
             children: nil
         )
+        let docB = DocumentNode(
+            id: "02_数学/数列讲义.pdf",
+            name: "数列讲义.pdf",
+            url: docBURL,
+            relativePath: "02_数学/数列讲义.pdf",
+            logicalKey: StableKeyBuilder.logicalKey(for: "02_数学/数列讲义.pdf"),
+            kind: .pdf,
+            subject: .math,
+            fileSize: 1024,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
         let snapshot = WorkbenchSceneSnapshot(
-            primaryTabKeys: [docA.logicalKey, "02_数学/已删除讲义"],
-            primarySelectedKey: docA.logicalKey,
-            primaryPageByKey: [docA.logicalKey: 5, "02_数学/已删除讲义": 2],
-            secondaryTabKeys: ["02_数学/已删除讲义"],
-            secondarySelectedKey: "02_数学/已删除讲义",
-            secondaryPageByKey: ["02_数学/已删除讲义": 3],
-            focusedPaneRaw: WorkspacePaneID.secondary.rawValue,
+            leftTabKeys: [docA.logicalKey, "02_数学/已删除讲义"],
+            leftSelectedKey: docA.logicalKey,
+            leftPageByKey: [docA.logicalKey: 5, "02_数学/已删除讲义": 2],
+            rightTabKeys: ["02_数学/已删除讲义"],
+            rightSelectedKey: "02_数学/已删除讲义",
+            rightPageByKey: ["02_数学/已删除讲义": 3],
+            focusedPaneRaw: WorkspacePaneID.right.rawValue,
             isSplitActive: true,
-            isSplitSwapped: false,
             splitRatio: 0.62,
-            auxiliaryModeRaw: WorkspaceInspectorMode.none.rawValue
+            auxiliaryModeRaw: WorkspaceInspectorMode.none.rawValue,
+            auxiliaryHostPaneRaw: WorkspacePaneID.left.rawValue
         )
         let jsonStr = snapshot.encodeToJSON()
         XCTAssertEqual(WorkbenchSceneSnapshot.decode(from: jsonStr), snapshot)
@@ -2192,75 +2073,159 @@ final class StudyOSFunctionalTests: XCTestCase {
             workspaceStore: store
         )
         XCTAssertTrue(didRestore)
-        XCTAssertEqual(workbench.primaryPane.tabs.map(\.logicalKey), [docA.logicalKey])
-        XCTAssertEqual(workbench.primaryPane.currentPageIndex, 5)
-        XCTAssertTrue(workbench.secondaryPane.tabs.isEmpty)
-        XCTAssertFalse(workbench.isSplitActive, "Empty secondary tabs with auxiliaryMode == .none must collapse split")
-        XCTAssertEqual(workbench.focusedPaneID, .primary)
+        XCTAssertEqual(workbench.leftPane.tabs.map(\.logicalKey), [docA.logicalKey])
+        XCTAssertEqual(workbench.leftPane.currentPageIndex, 5)
+        XCTAssertTrue(workbench.rightPane.tabs.isEmpty)
+        XCTAssertFalse(workbench.isSplitActive, "Empty right tabs with auxiliaryMode == .none must collapse split")
+        XCTAssertEqual(workbench.focusedPaneID, .left)
 
-        // 2. StudyUI unknownFields lossless round-trip on node & action
-        let futureJSON = """
+        // 2. Legacy v2.3 JSON seamless migration (swapped primary/secondary + deprecated auxiliary mode)
+        let legacyJSON = """
         {
-          "schemaVersion": 2,
-          "id": "future-root",
-          "type": "vstack",
-          "futureHint": "keep-me",
-          "futureMeta": { "tier": 3, "enabled": true },
-          "children": [
-            {
-              "id": "btn-1",
-              "type": "button",
-              "label": "未来按钮",
-              "actions": [
-                {
-                  "type": "jumpToPage",
-                  "pageIndex": 1,
-                  "telemetryTag": "v9"
-                }
-              ]
-            }
-          ]
+          "primaryTabKeys": ["\(docA.logicalKey)"],
+          "primarySelectedKey": "\(docA.logicalKey)",
+          "primaryPageByKey": { "\(docA.logicalKey)": 4 },
+          "secondaryTabKeys": ["\(docB.logicalKey)"],
+          "secondarySelectedKey": "\(docB.logicalKey)",
+          "secondaryPageByKey": { "\(docB.logicalKey)": 7 },
+          "focusedPaneRaw": "secondary",
+          "isSplitActive": true,
+          "isSplitSwapped": true,
+          "splitRatio": 0.62,
+          "auxiliaryModeRaw": "companion"
         }
         """
-        guard let futureData = futureJSON.data(using: .utf8),
-              let parsedNode = StudyUIParser.validate(data: futureData) else {
-            XCTFail("Future StudyUI JSON with unknown fields must decode cleanly")
+        guard let migrated = WorkbenchSceneSnapshot.decode(from: legacyJSON) else {
+            XCTFail("Legacy v2.3 snapshot must decode cleanly")
             return
         }
-        XCTAssertEqual(parsedNode.unknownFields?["futureHint"], .string("keep-me"))
-        XCTAssertEqual(
-            parsedNode.unknownFields?["futureMeta"],
-            .object(["tier": .number(3), "enabled": .bool(true)])
-        )
-        XCTAssertEqual(parsedNode.children?.first?.actions?.first?.unknownFields?["telemetryTag"], .string("v9"))
+        XCTAssertEqual(migrated.leftTabKeys, [docB.logicalKey], "Swapped legacy secondary migrates to left")
+        XCTAssertEqual(migrated.leftSelectedKey, docB.logicalKey)
+        XCTAssertEqual(migrated.leftPageByKey[docB.logicalKey], 7)
+        XCTAssertEqual(migrated.rightTabKeys, [docA.logicalKey], "Swapped legacy primary migrates to right")
+        XCTAssertEqual(migrated.rightSelectedKey, docA.logicalKey)
+        XCTAssertEqual(migrated.rightPageByKey[docA.logicalKey], 4)
+        XCTAssertEqual(migrated.splitRatio, 0.38, accuracy: 0.0001)
+        XCTAssertEqual(migrated.focusedPaneRaw, WorkspacePaneID.left.rawValue)
+        XCTAssertEqual(migrated.auxiliaryModeRaw, WorkspaceInspectorMode.none.rawValue)
+        XCTAssertEqual(migrated.auxiliaryHostPaneRaw, WorkspacePaneID.right.rawValue)
 
-        guard let reencoded = try? JSONEncoder().encode(parsedNode),
-              let reparsed = StudyUIParser.validate(data: reencoded) else {
-            XCTFail("Re-encoding StudyUINode must preserve unknown fields")
+        let migratedWorkbench = MultiDocWorkbenchController()
+        let didRestoreMigrated = migratedWorkbench.restore(
+            from: migrated,
+            availableDocumentsByKey: [docA.logicalKey: docA, docB.logicalKey: docB],
+            workspaceStore: store
+        )
+        XCTAssertTrue(didRestoreMigrated)
+        XCTAssertTrue(migratedWorkbench.isSplitActive)
+        XCTAssertEqual(migratedWorkbench.leftPane.selectedDocument?.logicalKey, docB.logicalKey)
+        XCTAssertEqual(migratedWorkbench.leftPane.currentPageIndex, 7)
+        XCTAssertEqual(migratedWorkbench.rightPane.selectedDocument?.logicalKey, docA.logicalKey)
+        XCTAssertEqual(migratedWorkbench.rightPane.currentPageIndex, 4)
+        XCTAssertEqual(migratedWorkbench.focusedPaneID, .left)
+        XCTAssertEqual(migratedWorkbench.auxiliaryMode, .none)
+
+        // 3. Deprecated "copilot" / "companion" raw values must safely degrade to .none
+        XCTAssertNil(WorkspaceInspectorMode(rawValue: "copilot"))
+        XCTAssertNil(WorkspaceInspectorMode(rawValue: "companion"))
+        let legacyCopilotJSON = """
+        {
+          "leftTabKeys": ["\(docA.logicalKey)"],
+          "leftSelectedKey": "\(docA.logicalKey)",
+          "leftPageByKey": { "\(docA.logicalKey)": 1 },
+          "rightTabKeys": [],
+          "rightSelectedKey": null,
+          "rightPageByKey": {},
+          "focusedPaneRaw": "left",
+          "isSplitActive": true,
+          "splitRatio": 0.50,
+          "auxiliaryModeRaw": "copilot",
+          "auxiliaryHostPaneRaw": "left"
+        }
+        """
+        guard let migratedCopilot = WorkbenchSceneSnapshot.decode(from: legacyCopilotJSON) else {
+            XCTFail("Legacy snapshot with auxiliaryModeRaw == 'copilot' must decode cleanly")
             return
         }
-        XCTAssertEqual(reparsed.unknownFields?["futureHint"], .string("keep-me"))
-        XCTAssertEqual(reparsed.children?.first?.actions?.first?.unknownFields?["telemetryTag"], .string("v9"))
+        XCTAssertEqual(migratedCopilot.auxiliaryModeRaw, WorkspaceInspectorMode.none.rawValue)
+    }
 
-        // 3. Offline pure CoreText/CoreGraphics vector LaTeX typesetter
-        let mathPic = StudyMathTypesetter.render(
-            latex: #"f'(x) = \frac{1}{x} - a + \sqrt{x^2 + 1}"#,
-            fontSize: 18,
-            isDark: false
+    // MARK: - v2.3.1 Zero-Fade Tiled Layer & Incremental Staging (Zero Flicker)
+
+    func testZeroFadeTiledLayerAndIncrementalStagingNoFlicker() {
+        XCTAssertEqual(StudyOSZeroFadeTiledLayer.fadeDuration(), 0.0, accuracy: 0.0001)
+        XCTAssertTrue(StudyOSInkTiledView.layerClass === StudyOSZeroFadeTiledLayer.self)
+
+        let overlay = StudyOSPageOverlayView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+
+        guard let markerIdx = overlay.subviews.firstIndex(of: overlay.markerUnderlayView),
+              let tiledIdx = overlay.subviews.firstIndex(of: overlay.tiledView),
+              let liveIdx = overlay.subviews.firstIndex(of: overlay.liveCanvas) else {
+            XCTFail("Overlay must contain markerUnderlayView, tiledView, and liveCanvas")
+            return
+        }
+        XCTAssertLessThan(markerIdx, tiledIdx, "Marker staging layer must sit strictly below baked tiledView")
+        XCTAssertLessThan(markerIdx, liveIdx, "Marker staging layer must sit strictly below liveCanvas")
+
+        overlay.tiledView.allowsOffscreenIncrementalStaging = true
+        let baseline = makeStroke(
+            points: [CGPoint(x: 20, y: 30), CGPoint(x: 160, y: 30)],
+            color: .black,
+            brush: .ballpoint,
+            width: 2.4
         )
-        XCTAssertFalse(mathPic.pdfData.isEmpty)
-        XCTAssertFalse(mathPic.usedFallback)
-        XCTAssertGreaterThan(mathPic.size.width, 10)
-        XCTAssertGreaterThan(mathPic.size.height, 10)
-        XCTAssertEqual(PDFDocument(data: mathPic.pdfData)?.pageCount, 1)
+        overlay.loadDocument(StudyInkDocument(strokes: [baseline]))
+        let bakeGen0 = overlay.tiledView.bakeGeneration
 
-        let darkPic = StudyMathTypesetter.render(latex: #"\int_0^1 x^2 \, dx"#, fontSize: 18, isDark: true)
-        XCTAssertFalse(darkPic.pdfData.isEmpty)
-        XCTAssertEqual(PDFDocument(data: darkPic.pdfData)?.pageCount, 1)
+        overlay.liveCanvas.drawAndHoldEnabled = false
+        for strokeIdx in 0..<3 {
+            let y = Float(60 + strokeIdx * 28)
+            let pts: [StudyStrokePoint] = (0...6).map { i in
+                StudyStrokePoint(x: Float(24 + i * 24), y: y, timestamp: Double(i) * 0.012, force: 0.7, width: 2.4)
+            }
+            overlay.liveCanvas.commitPointsForTesting(pts, brush: .ballpoint, color: .black, baseWidth: 2.4)
+        }
+        let markerPts: [StudyStrokePoint] = (0...6).map { i in
+            StudyStrokePoint(x: Float(24 + i * 26), y: 150, timestamp: Double(i) * 0.012, force: 0.8, width: 16.0)
+        }
+        overlay.liveCanvas.commitPointsForTesting(markerPts, brush: .marker, color: .yellowMarker, baseWidth: 16.0)
 
-        let fallbackPic = StudyMathTypesetter.render(latex: #"\frac{broken"#, fontSize: 16, isDark: false)
-        XCTAssertFalse(fallbackPic.pdfData.isEmpty)
-        XCTAssertTrue(fallbackPic.usedFallback)
+        XCTAssertEqual(overlay.tiledView.bakeGeneration, bakeGen0, "Incremental staging commits must trigger zero tile invalidation")
+        XCTAssertFalse((overlay.markerUnderlayView.layer.sublayers ?? []).isEmpty, "Marker stroke must stage into markerUnderlayView")
+
+        XCTAssertTrue(overlay.performUndo())
+        XCTAssertEqual(overlay.tiledView.bakeGeneration, bakeGen0, "Undoing a staged marker stroke must trigger zero tile invalidation")
+        XCTAssertTrue((overlay.markerUnderlayView.layer.sublayers ?? []).isEmpty, "Undoing the marker stroke must clear its staged sublayer")
+
+        overlay.clearAll()
+        XCTAssertGreaterThan(overlay.tiledView.bakeGeneration, bakeGen0, "clearAll must trigger a tile rebake")
+        XCTAssertTrue(overlay.currentDocument.isEmpty)
+
+        // Exceed maxStagedStrokeCount (64) to verify full bake flushes staged strokes and covers every staged rect.
+        let bakeGenAfterClear = overlay.tiledView.bakeGeneration
+        for strokeIdx in 0..<65 {
+            let y = Float(16 + (strokeIdx % 10) * 20)
+            let xOffset = Float((strokeIdx / 10) * 28)
+            let pts: [StudyStrokePoint] = [
+                StudyStrokePoint(x: 12 + xOffset, y: y, timestamp: 0.0, force: 0.7, width: 2.0),
+                StudyStrokePoint(x: 24 + xOffset, y: y, timestamp: 0.012, force: 0.7, width: 2.0)
+            ]
+            overlay.liveCanvas.commitPointsForTesting(pts, brush: .ballpoint, color: .black, baseWidth: 2.0)
+        }
+        XCTAssertEqual(overlay.currentDocument.strokes.count, 65)
+        XCTAssertGreaterThan(overlay.tiledView.bakeGeneration, bakeGenAfterClear, "65th stroke must trigger full bake flush")
+        if let invalidatedRect = overlay.tiledView.lastFullBakeInvalidatedRect {
+            let firstStrokeBox = overlay.currentDocument.strokes[0].boundingBox
+            let lastStrokeBox = overlay.currentDocument.strokes[64].boundingBox
+            XCTAssertTrue(
+                invalidatedRect.contains(firstStrokeBox),
+                "Full bake invalidated rect \(invalidatedRect) must cover first staged stroke \(firstStrokeBox)"
+            )
+            XCTAssertTrue(
+                invalidatedRect.contains(lastStrokeBox),
+                "Full bake invalidated rect \(invalidatedRect) must cover 65th stroke \(lastStrokeBox)"
+            )
+        }
     }
 
     // MARK: - v2.3 23. Soft-Delete Page Trash Restore & Idempotent Mount

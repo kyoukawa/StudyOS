@@ -89,30 +89,21 @@ enum DocumentKind: String, Codable, Hashable {
 
 enum WorkspaceInspectorMode: String, CaseIterable, Identifiable {
     case none
-    case companion   // "学案"
-    case comparePDF  // "对照"
     case scratchpad  // "演算"
-    case copilot     // "助教"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .none: return "收起"
-        case .companion: return "学案"
-        case .comparePDF: return "对照"
         case .scratchpad: return "演算"
-        case .copilot: return "助教"
         }
     }
 
     var systemImage: String {
         switch self {
         case .none: return "sidebar.right"
-        case .companion: return "book.pages"
-        case .comparePDF: return "doc.on.doc"
         case .scratchpad: return "square.and.pencil"
-        case .copilot: return "sparkles"
         }
     }
 }
@@ -258,34 +249,6 @@ struct DocumentContextSnapshot: Equatable {
         let trimmedSelection = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSelection.isEmpty { return trimmedSelection }
         return pageTextSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
-struct ChatMessage: Identifiable, Codable, Hashable {
-    enum Role: String, Codable, Hashable {
-        case system
-        case user
-        case assistant
-    }
-
-    let id: UUID
-    let role: Role
-    var content: String
-    let timestamp: Date
-    var anchorLabel: String?
-
-    init(
-        id: UUID = UUID(),
-        role: Role,
-        content: String,
-        timestamp: Date = Date(),
-        anchorLabel: String? = nil
-    ) {
-        self.id = id
-        self.role = role
-        self.content = content
-        self.timestamp = timestamp
-        self.anchorLabel = anchorLabel
     }
 }
 

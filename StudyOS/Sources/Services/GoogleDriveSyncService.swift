@@ -51,9 +51,7 @@ private struct PendingDownloadItem: Sendable {
     let item: RemoteSyncItem
     let relPath: String
     let destURL: URL
-    let mirrorURL: URL?
     let isUpdate: Bool
-    let isCard: Bool
 }
 
 private struct UploadArtifactPlan: Sendable {
@@ -168,7 +166,6 @@ final class GoogleDriveSyncService: ObservableObject {
     private static let lastSyncDefaultsKey = "studyos.gdriveLastSyncAt"
     private static let rootFolderIDDefaultsKey = "studyos.gdriveRootFolderID"
     private static let rootFolderNameDefaultsKey = "studyos.gdriveRootFolderName"
-    private static let studyUICardModifiedDefaultsKey = "studyos.studyuiCardModifiedTimes"
     private static let maxRecursionDepth = 6
     private static let maxConcurrentDownloads = 6
     private static let maxConcurrentUploads = 4
@@ -271,7 +268,6 @@ final class GoogleDriveSyncService: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.rootFolderNameDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.syncCacheDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.folderStateDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.studyUICardModifiedDefaultsKey)
         if !oldID.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.changesPageTokenKey(for: oldID))
         }
@@ -400,15 +396,11 @@ final class GoogleDriveSyncService: ObservableObject {
             var folderState = loadFolderState()
             var pathByFileID = Dictionary(uniqueKeysWithValues: cache.map { ($0.value.fileID, $0.key) })
             var docFolderByID = Dictionary(uniqueKeysWithValues: folderState.docFolderIDs.map { ($0.value, $0.key) })
-            var studyUIModTimes = (UserDefaults.standard.dictionary(forKey: Self.studyUICardModifiedDefaultsKey) as? [String: String]) ?? [:]
             let tokenKey = Self.changesPageTokenKey(for: rootFolderID)
-            let cardCacheDir = StudyUICardStore.cacheDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
-            let cardCacheComponents = SyncPathSanitizer.normalizedPathComponents(for: cardCacheDir)
             let canonicalRoot = syncRoot.resolvingSymlinksInPath().standardizedFileURL
             let rootComponents = SyncPathSanitizer.normalizedPathComponents(for: canonicalRoot)
 
             var added = 0, updated = 0, moved = 0, skipped = 0, removed = 0, failedDownloads = 0
-            var didUpdateStudyUICards = false
             var didRunDeltaFastPath = false
             var needsFullScan = false
 
@@ -438,33 +430,15 @@ final class GoogleDriveSyncService: ObservableObject {
                                 if let stalePath = pathByFileID.removeValue(forKey: fileID) {
                                     if let staleSegs = SyncPathSanitizer.validateRelativePath(stalePath) {
                                         let fileName = (staleSegs.last ?? "").precomposedStringWithCanonicalMapping
-                                        if Self.isStudyUICardFile(fileName) {
-                                            let staleCardURL = cardCacheDir.appendingPathComponent(fileName)
-                                            if SyncPathSanitizer.isStrictlyInsideRoot(staleCardURL, rootComponents: cardCacheComponents),
-                                               fm.fileExists(atPath: staleCardURL.path) {
-                                                try? fm.removeItem(at: staleCardURL)
-                                                removed += 1
-                                            }
-                                            let mirrorURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                                            if SyncPathSanitizer.isStrictlyInsideRoot(mirrorURL, rootComponents: rootComponents),
-                                               fm.fileExists(atPath: mirrorURL.path) {
-                                                try? fm.removeItem(at: mirrorURL)
-                                            }
-                                            studyUIModTimes.removeValue(forKey: fileID)
-                                            didUpdateStudyUICards = true
-                                        } else {
-                                            let staleURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                                            if SyncPathSanitizer.isStrictlyInsideRoot(staleURL, rootComponents: rootComponents),
-                                               Self.isSupportedDocumentFile(fileName),
-                                               fm.fileExists(atPath: staleURL.path) {
-                                                try? fm.removeItem(at: staleURL)
-                                                removed += 1
-                                            }
+                                        let staleURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
+                                        if SyncPathSanitizer.isStrictlyInsideRoot(staleURL, rootComponents: rootComponents),
+                                           Self.isSupportedDocumentFile(fileName),
+                                           fm.fileExists(atPath: staleURL.path) {
+                                            try? fm.removeItem(at: staleURL)
+                                            removed += 1
                                         }
                                     }
                                     cache.removeValue(forKey: stalePath)
-                                } else if studyUIModTimes.removeValue(forKey: fileID) != nil {
-                                    didUpdateStudyUICards = true
                                 }
                                 continue
                             }
@@ -506,34 +480,7 @@ final class GoogleDriveSyncService: ObservableObject {
                                 continue
                             }
 
-                            if Self.isStudyUICardFile(normName) {
-                                guard let trackedPath = pathByFileID[file.id],
-                                      (trackedPath as NSString).lastPathComponent.precomposedStringWithCanonicalMapping == normName,
-                                      let segs = SyncPathSanitizer.validateRelativePath(trackedPath) else {
-                                    needsFullScan = true
-                                    break
-                                }
-                                let cardURL = cardCacheDir.appendingPathComponent(normName)
-                                guard SyncPathSanitizer.isStrictlyInsideRoot(cardURL, rootComponents: cardCacheComponents) else {
-                                    continue
-                                }
-                                if isUnchanged(item: file, at: cardURL, cached: cache[trackedPath], fileManager: fm) {
-                                    skipped += 1
-                                    continue
-                                }
-                                let candidateMirror = segs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                                let mirrorURL = SyncPathSanitizer.isStrictlyInsideRoot(candidateMirror, rootComponents: rootComponents)
-                                    ? candidateMirror : nil
-                                let remoteItem = RemoteSyncItem(relativePath: trackedPath, segments: segs, metadata: file)
-                                deltaDownloads.append(PendingDownloadItem(
-                                    item: remoteItem,
-                                    relPath: trackedPath,
-                                    destURL: cardURL,
-                                    mirrorURL: mirrorURL,
-                                    isUpdate: true,
-                                    isCard: true
-                                ))
-                            } else if Self.isSupportedDocumentFile(normName) {
+                            if Self.isSupportedDocumentFile(normName) {
                                 guard let trackedPath = pathByFileID[file.id],
                                       (trackedPath as NSString).lastPathComponent.precomposedStringWithCanonicalMapping == normName,
                                       let segs = SyncPathSanitizer.validateRelativePath(trackedPath) else {
@@ -554,9 +501,7 @@ final class GoogleDriveSyncService: ObservableObject {
                                     item: remoteItem,
                                     relPath: trackedPath,
                                     destURL: destURL,
-                                    mirrorURL: nil,
-                                    isUpdate: true,
-                                    isCard: false
+                                    isUpdate: true
                                 ))
                             }
                         }
@@ -568,9 +513,7 @@ final class GoogleDriveSyncService: ObservableObject {
                                 authService: authService,
                                 silent: silent,
                                 cache: &cache,
-                                pathByFileID: &pathByFileID,
-                                studyUIModTimes: &studyUIModTimes,
-                                didUpdateStudyUICards: &didUpdateStudyUICards
+                                pathByFileID: &pathByFileID
                             )
                             added += stats.added
                             updated += stats.updated
@@ -619,29 +562,10 @@ final class GoogleDriveSyncService: ObservableObject {
                         failedDownloads += 1
                         continue
                     }
-                    let fileName = (segments.last ?? "").precomposedStringWithCanonicalMapping
-                    let isCard = Self.isStudyUICardFile(fileName)
-                    let destURL: URL
-                    let mirrorURL: URL?
-
-                    if isCard {
-                        let candidate = cardCacheDir.appendingPathComponent(fileName)
-                        guard SyncPathSanitizer.isStrictlyInsideRoot(candidate, rootComponents: cardCacheComponents) else {
-                            failedDownloads += 1
-                            continue
-                        }
-                        destURL = candidate
-                        let candidateMirror = segments.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                        mirrorURL = SyncPathSanitizer.isStrictlyInsideRoot(candidateMirror, rootComponents: rootComponents)
-                            ? candidateMirror : nil
-                    } else {
-                        let candidate = segments.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                        guard SyncPathSanitizer.isStrictlyInsideRoot(candidate, rootComponents: rootComponents) else {
-                            failedDownloads += 1
-                            continue
-                        }
-                        destURL = candidate
-                        mirrorURL = nil
+                    let destURL = segments.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
+                    guard SyncPathSanitizer.isStrictlyInsideRoot(destURL, rootComponents: rootComponents) else {
+                        failedDownloads += 1
+                        continue
                     }
 
                     seenRemoteIDs.insert(item.metadata.id)
@@ -652,9 +576,8 @@ final class GoogleDriveSyncService: ObservableObject {
                         continue
                     }
 
-                    // Zero-download rename/move detection via Drive fileID (non-card documents)
-                    if !isCard,
-                       let oldPath = pathByFileID[item.metadata.id],
+                    // Zero-download rename/move detection via Drive fileID
+                    if let oldPath = pathByFileID[item.metadata.id],
                        oldPath != normPath,
                        let oldCached = cache[oldPath],
                        let oldSegments = SyncPathSanitizer.validateRelativePath(oldPath) {
@@ -683,9 +606,7 @@ final class GoogleDriveSyncService: ObservableObject {
                         item: item,
                         relPath: normPath,
                         destURL: destURL,
-                        mirrorURL: mirrorURL,
-                        isUpdate: isUpdate,
-                        isCard: isCard
+                        isUpdate: isUpdate
                     ))
                 }
 
@@ -695,42 +616,24 @@ final class GoogleDriveSyncService: ObservableObject {
                     authService: authService,
                     silent: silent,
                     cache: &cache,
-                    pathByFileID: &pathByFileID,
-                    studyUIModTimes: &studyUIModTimes,
-                    didUpdateStudyUICards: &didUpdateStudyUICards
+                    pathByFileID: &pathByFileID
                 )
                 added += stats.added
                 updated += stats.updated
                 failedDownloads += stats.failed
 
-                // Clean up deleted remote files strictly inside their respective roots
+                // Clean up deleted remote files strictly inside the workspace root
                 for stalePath in cache.keys.filter({ !seenPaths.contains($0) }) {
                     guard let staleEntry = cache[stalePath] else { continue }
                     if !seenRemoteIDs.contains(staleEntry.fileID),
                        let staleSegs = SyncPathSanitizer.validateRelativePath(stalePath) {
                         let staleFileName = (staleSegs.last ?? "").precomposedStringWithCanonicalMapping
-                        if Self.isStudyUICardFile(staleFileName) {
-                            let staleCardURL = cardCacheDir.appendingPathComponent(staleFileName)
-                            if SyncPathSanitizer.isStrictlyInsideRoot(staleCardURL, rootComponents: cardCacheComponents),
-                               fm.fileExists(atPath: staleCardURL.path) {
-                                try? fm.removeItem(at: staleCardURL)
-                                removed += 1
-                            }
-                            let staleMirrorURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                            if SyncPathSanitizer.isStrictlyInsideRoot(staleMirrorURL, rootComponents: rootComponents),
-                               fm.fileExists(atPath: staleMirrorURL.path) {
-                                try? fm.removeItem(at: staleMirrorURL)
-                            }
-                            studyUIModTimes.removeValue(forKey: staleEntry.fileID)
-                            didUpdateStudyUICards = true
-                        } else {
-                            let staleURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
-                            if SyncPathSanitizer.isStrictlyInsideRoot(staleURL, rootComponents: rootComponents),
-                               Self.isSupportedDocumentFile(staleFileName),
-                               fm.fileExists(atPath: staleURL.path) {
-                                try? fm.removeItem(at: staleURL)
-                                removed += 1
-                            }
+                        let staleURL = staleSegs.reduce(canonicalRoot) { $0.appendingPathComponent($1) }
+                        if SyncPathSanitizer.isStrictlyInsideRoot(staleURL, rootComponents: rootComponents),
+                           Self.isSupportedDocumentFile(staleFileName),
+                           fm.fileExists(atPath: staleURL.path) {
+                            try? fm.removeItem(at: staleURL)
+                            removed += 1
                         }
                     }
                     cache.removeValue(forKey: stalePath)
@@ -743,11 +646,6 @@ final class GoogleDriveSyncService: ObservableObject {
 
             saveSyncCache(cache)
             saveFolderState(folderState)
-            if didUpdateStudyUICards {
-                UserDefaults.standard.set(studyUIModTimes, forKey: Self.studyUICardModifiedDefaultsKey)
-                await StudyUICardStore.shared.reloadLocalCatalogAsync(mountedRootURL: workspaceStore.mountedFolderURL)
-                NotificationCenter.default.post(name: .studyUICardsDidUpdate, object: nil)
-            }
 
             // Upload changed layered ink packages; preview PDF is only flattened on manual full sync when opted in
             let includePreviewPDF = isManual && UserDefaults.standard.bool(forKey: Self.previewPDFOnManualSyncKey)
@@ -879,9 +777,7 @@ final class GoogleDriveSyncService: ObservableObject {
         authService: GoogleDriveAuthService,
         silent: Bool,
         cache: inout [String: CachedDriveFile],
-        pathByFileID: inout [String: String],
-        studyUIModTimes: inout [String: String],
-        didUpdateStudyUICards: inout Bool
+        pathByFileID: inout [String: String]
     ) async throws -> (added: Int, updated: Int, failed: Int) {
         guard !pendingDownloads.isEmpty else { return (0, 0, 0) }
         var added = 0, updated = 0, failed = 0
@@ -898,7 +794,7 @@ final class GoogleDriveSyncService: ObservableObject {
 
             let tokenSnap = accessToken
             let apiClient = api
-            let batchResults = await withTaskGroup(of: (String, CachedDriveFile?, Bool, Bool, Error?).self) { group in
+            let batchResults = await withTaskGroup(of: (String, CachedDriveFile?, Bool, Error?).self) { group in
                 for task in batch {
                     group.addTask {
                         do {
@@ -908,33 +804,25 @@ final class GoogleDriveSyncService: ObservableObject {
                                 context: task.relPath,
                                 accessToken: tokenSnap
                             )
-                            if task.isCard {
-                                guard StudyUIParser.validate(data: data) != nil else {
-                                    return (task.relPath, nil, task.isUpdate, false, nil)
-                                }
-                            }
                             try SyncPathSanitizer.atomicWriteViaPartFile(data: data, to: task.destURL)
-                            if task.isCard, let mirrorURL = task.mirrorURL, mirrorURL != task.destURL {
-                                try? SyncPathSanitizer.atomicWriteViaPartFile(data: data, to: mirrorURL)
-                            }
                             let entry = CachedDriveFile(
                                 fileID: task.item.metadata.id,
                                 md5Checksum: task.item.metadata.md5Checksum,
                                 modifiedTime: task.item.metadata.modifiedTime,
                                 size: task.item.metadata.size
                             )
-                            return (task.relPath, entry, task.isUpdate, task.isCard, nil)
+                            return (task.relPath, entry, task.isUpdate, nil)
                         } catch {
-                            return (task.relPath, nil, task.isUpdate, task.isCard, error)
+                            return (task.relPath, nil, task.isUpdate, error)
                         }
                     }
                 }
-                var collected: [(String, CachedDriveFile?, Bool, Bool, Error?)] = []
+                var collected: [(String, CachedDriveFile?, Bool, Error?)] = []
                 for await res in group { collected.append(res) }
                 return collected
             }
 
-            for (relPath, entry, isUpdate, isCard, err) in batchResults {
+            for (relPath, entry, isUpdate, err) in batchResults {
                 completed += 1
                 if let err {
                     if case GoogleDriveSyncError.unauthorized = err,
@@ -947,13 +835,7 @@ final class GoogleDriveSyncService: ObservableObject {
                                 context: relPath,
                                 accessToken: accessToken
                             )
-                            if retryTask.isCard {
-                                guard StudyUIParser.validate(data: data) != nil else { continue }
-                            }
                             try SyncPathSanitizer.atomicWriteViaPartFile(data: data, to: retryTask.destURL)
-                            if retryTask.isCard, let mirrorURL = retryTask.mirrorURL, mirrorURL != retryTask.destURL {
-                                try? SyncPathSanitizer.atomicWriteViaPartFile(data: data, to: mirrorURL)
-                            }
                             let refreshedEntry = CachedDriveFile(
                                 fileID: retryTask.item.metadata.id,
                                 md5Checksum: retryTask.item.metadata.md5Checksum,
@@ -962,12 +844,6 @@ final class GoogleDriveSyncService: ObservableObject {
                             )
                             cache[relPath] = refreshedEntry
                             pathByFileID[refreshedEntry.fileID] = relPath
-                            if retryTask.isCard {
-                                if let mod = retryTask.item.metadata.modifiedTime, !mod.isEmpty {
-                                    studyUIModTimes[refreshedEntry.fileID] = mod
-                                }
-                                didUpdateStudyUICards = true
-                            }
                             if retryTask.isUpdate { updated += 1 } else { added += 1 }
                             continue
                         } catch GoogleDriveSyncError.unauthorized {
@@ -983,12 +859,6 @@ final class GoogleDriveSyncService: ObservableObject {
                 } else if let entry {
                     cache[relPath] = entry
                     pathByFileID[entry.fileID] = relPath
-                    if isCard {
-                        if let mod = entry.modifiedTime, !mod.isEmpty {
-                            studyUIModTimes[entry.fileID] = mod
-                        }
-                        didUpdateStudyUICards = true
-                    }
                     if isUpdate { updated += 1 } else { added += 1 }
                 }
             }
@@ -1166,55 +1036,7 @@ final class GoogleDriveSyncService: ObservableObject {
         }
     }
 
-    // MARK: - StudyUI Hot-Update & Offline Queue Drain
-
-    func refreshStudyUICards(authService: GoogleDriveAuthService) async throws -> Int {
-        guard authService.isSignedIn else { return 0 }
-        let token = try await authService.validAccessToken()
-        let refresh = makeRefreshClosure(authService: authService)
-        let files = try await api.listFiles(
-            query: "name contains '.studyui.json' and trashed = false",
-            pageSize: 100,
-            accessToken: token,
-            refreshToken: refresh
-        )
-
-        let cacheDir = StudyUICardStore.cacheDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
-        let cacheComponents = SyncPathSanitizer.normalizedPathComponents(for: cacheDir)
-        var knownModified = (UserDefaults.standard.dictionary(forKey: Self.studyUICardModifiedDefaultsKey) as? [String: String]) ?? [:]
-        var updatedCount = 0
-
-        for file in files where file.trashed != true {
-            let safeName = file.name.precomposedStringWithCanonicalMapping
-            guard Self.isStudyUICardFile(safeName) else { continue }
-            let targetURL = cacheDir.appendingPathComponent(safeName)
-            guard SyncPathSanitizer.isStrictlyInsideRoot(targetURL, rootComponents: cacheComponents) else { continue }
-            let remoteModified = file.modifiedTime ?? ""
-
-            if !remoteModified.isEmpty,
-               knownModified[file.id] == remoteModified,
-               FileManager.default.fileExists(atPath: targetURL.path) {
-                continue
-            }
-
-            let data = try await api.downloadFileDataWithRetry(
-                fileID: file.id,
-                context: safeName,
-                accessToken: token,
-                refreshToken: refresh
-            )
-            guard StudyUIParser.validate(data: data) != nil else { continue }
-            try SyncPathSanitizer.atomicWriteViaPartFile(data: data, to: targetURL)
-            if !remoteModified.isEmpty { knownModified[file.id] = remoteModified }
-            updatedCount += 1
-        }
-
-        UserDefaults.standard.set(knownModified, forKey: Self.studyUICardModifiedDefaultsKey)
-        if updatedCount > 0 {
-            NotificationCenter.default.post(name: .studyUICardsDidUpdate, object: nil)
-        }
-        return updatedCount
-    }
+    // MARK: - Offline Queue Drain
 
     func drainOfflineQueue(authService: GoogleDriveAuthService, workspaceStore: WorkspaceStore) async {
         await drainOfflineQueue(authService: authService, workspaceStore: workspaceStore, silent: true)
@@ -1716,7 +1538,7 @@ final class GoogleDriveSyncService: ObservableObject {
         refreshToken: @escaping @Sendable () async throws -> String
     ) async throws -> [RemoteSyncItem] {
         let fMime = GoogleDriveAPIClient.folderMimeType
-        let query = "trashed = false and (mimeType = '\(fMime)' or mimeType = 'application/pdf' or name contains '.html' or name contains '.htm' or name contains '.md' or name contains '.tex' or name contains '.studyui.json')"
+        let query = "trashed = false and (mimeType = '\(fMime)' or mimeType = 'application/pdf' or name contains '.html' or name contains '.htm' or name contains '.md' or name contains '.tex')"
         let allEntries = try await api.listFiles(
             query: query,
             pageSize: 1000,
@@ -1743,7 +1565,7 @@ final class GoogleDriveSyncService: ObservableObject {
                     walk(folderID: entry.id, parentSegments: parentSegments + [normName], depth: depth + 1)
                 } else {
                     if let mime = entry.mimeType, mime.hasPrefix("application/vnd.google-apps.") { continue }
-                    guard Self.isSupportedDocumentFile(normName) || Self.isStudyUICardFile(normName) else { continue }
+                    guard Self.isSupportedDocumentFile(normName) else { continue }
                     let segments = parentSegments + [normName]
                     results.append(RemoteSyncItem(
                         relativePath: segments.joined(separator: "/").precomposedStringWithCanonicalMapping,
@@ -1837,12 +1659,6 @@ final class GoogleDriveSyncService: ObservableObject {
 
     private nonisolated static func artifactKey(docFolder: String, fileName: String) -> String {
         "\(docFolder.precomposedStringWithCanonicalMapping)|\(fileName.precomposedStringWithCanonicalMapping)"
-    }
-
-    nonisolated static func isStudyUICardFile(_ fileName: String) -> Bool {
-        let norm = fileName.precomposedStringWithCanonicalMapping
-        let lower = norm.lowercased()
-        return lower.hasSuffix(".studyui.json") && lower.count > ".studyui.json".count && !norm.hasPrefix(".")
     }
 
     private nonisolated static func isSupportedDocumentFile(_ fileName: String) -> Bool {
