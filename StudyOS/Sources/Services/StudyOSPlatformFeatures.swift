@@ -214,8 +214,8 @@ enum StudySpotlightIndexer {
             let pageIdx = savedPagesByKey[doc.logicalKey] ?? 0
             let attrs = CSSearchableItemAttributeSet(contentType: doc.kind == .pdf ? .pdf : .plainText)
             attrs.title = doc.name
-            attrs.contentDescription = "\(doc.subject.displayName) · \(doc.relativePath)（上次读到第 \(pageIdx + 1) 页）"
-            attrs.keywords = [doc.subject.shortName, doc.subject.displayName, "StudyOS", "讲义"]
+            attrs.contentDescription = "\(doc.subject.shortName) · \(doc.relativePath)（上次读到第 \(pageIdx + 1) 页）"
+            attrs.keywords = [doc.subject.shortName, doc.subject.rawValue, "StudyOS", "讲义"]
             let item = CSSearchableItem(
                 uniqueIdentifier: spotlightIdentifier(logicalKey: doc.logicalKey, pageIndex: pageIdx),
                 domainIdentifier: libraryDomain,
