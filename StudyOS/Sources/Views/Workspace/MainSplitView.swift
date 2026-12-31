@@ -69,11 +69,56 @@ struct MainSplitView: View {
     }
 
     var body: some View {
-        lifecycleLayer
+        workbenchObserversLayer
     }
 
-    private var lifecycleLayer: some View {
-        presentationsLayer
+    private var workbenchObserversLayer: some View {
+        syncObserversLayer
+            .onChange(of: sceneSplitRatio) { _, newRatio in
+                inspectorSplitRatio = SplitRatioAllocator.clamp(newRatio)
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.isSplitActive) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.auxiliaryHostPaneID) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.auxiliaryMode) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .studyOSHandleDeepLink)) { note in
+                if let url = note.object as? URL {
+                    handleDeepLinkURL(url)
+                }
+            }
+    }
+
+    private var syncObserversLayer: some View {
+        sceneLifecycleLayer
+            .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
+                workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+            }
+            .onChange(of: workbench.focusedPaneID) { _, _ in
+                workbench.syncActiveContext(to: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            }
+            .onChange(of: workspaceStore.bookmarks) { _, _ in
+                syncPlatformSnapshots(includeSpotlight: true)
+            }
+            .onChange(of: workspaceStore.rootNodes) { _, _ in
+                restoreSceneSnapshotIfNeeded()
+                refreshOpenTabsFromLibrary()
+                syncPlatformSnapshots(includeSpotlight: true)
+            }
+    }
+
+    private var sceneLifecycleLayer: some View {
+        popoverPresentationsLayer
             .onAppear(perform: handleOnAppear)
             .onChange(of: colorScheme) { _, newScheme in
                 eInkStore.updateDarkMode(newScheme == .dark)
@@ -98,47 +143,27 @@ struct MainSplitView: View {
                     }
                 }
             }
-            .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
-                workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
-                loadPairedTeXIfNeeded()
-                syncPlatformSnapshots()
+    }
+
+    private var popoverPresentationsLayer: some View {
+        sheetPresentationsLayer
+            .popover(isPresented: $showEInkPopover) {
+                EInkReadingPopover(store: eInkStore)
+                    .presentationCompactAdaptation(.popover)
+                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
             }
-            .onChange(of: workbench.focusedPaneID) { _, _ in
-                workbench.syncActiveContext(to: workspaceStore)
-                loadPairedTeXIfNeeded()
-                syncPlatformSnapshots()
-                persistSceneSnapshot()
+            .popover(isPresented: $showShiftPopover) {
+                ShiftPagesPopover(onShift: shiftAnnotations)
+                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
             }
-            .onChange(of: sceneSplitRatio) { _, newRatio in
-                inspectorSplitRatio = SplitRatioAllocator.clamp(newRatio)
-                persistSceneSnapshot()
-            }
-            .onChange(of: workbench.isSplitActive) { _, _ in
-                persistSceneSnapshot()
-            }
-            .onChange(of: workbench.auxiliaryHostPaneID) { _, _ in
-                persistSceneSnapshot()
-            }
-            .onChange(of: workbench.auxiliaryMode) { _, _ in
-                persistSceneSnapshot()
-            }
-            .onChange(of: workspaceStore.bookmarks) { _, _ in
-                syncPlatformSnapshots(includeSpotlight: true)
-            }
-            .onChange(of: workspaceStore.rootNodes) { _, _ in
-                restoreSceneSnapshotIfNeeded()
-                refreshOpenTabsFromLibrary()
-                syncPlatformSnapshots(includeSpotlight: true)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .studyOSHandleDeepLink)) { note in
-                if let url = note.object as? URL {
-                    handleDeepLinkURL(url)
-                }
+            .confirmationDialog("清空当前窗口本页手写批注？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+                Button("清空本页", role: .destructive) { focusedPane.pdfController.clearPage() }
+                Button("取消", role: .cancel) {}
             }
     }
 
-    private var presentationsLayer: some View {
-        rootContent
+    private var sheetPresentationsLayer: some View {
+        importerPresentationsLayer
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(isPresented: $showInteractiveCardSheet) {
                 InteractiveCardSheet(
@@ -164,15 +189,6 @@ struct MainSplitView: View {
                     onDismiss: { showNavigatorSheet = false }
                 )
             }
-            .popover(isPresented: $showEInkPopover) {
-                EInkReadingPopover(store: eInkStore)
-                    .presentationCompactAdaptation(.popover)
-                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
-            }
-            .popover(isPresented: $showShiftPopover) {
-                ShiftPagesPopover(onShift: shiftAnnotations)
-                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
-            }
             .sheet(item: $editingBookmark) { item in
                 BookmarkNoteSheet(
                     item: item,
@@ -185,10 +201,10 @@ struct MainSplitView: View {
                     onCancel: { editingBookmark = nil }
                 )
             }
-            .confirmationDialog("清空当前窗口本页手写批注？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-                Button("清空本页", role: .destructive) { focusedPane.pdfController.clearPage() }
-                Button("取消", role: .cancel) {}
-            }
+    }
+
+    private var importerPresentationsLayer: some View {
+        rootContent
             .sheet(isPresented: $showFolderImporter) {
                 FolderDocumentPicker(
                     onPick: { url in
