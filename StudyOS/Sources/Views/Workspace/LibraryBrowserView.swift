@@ -1073,7 +1073,7 @@ struct StudyLibraryBrowserView: View {
                 },
                 onToggleFavorite: {
                     withAnimation(.snappy(duration: 0.18)) {
-                        workspaceStore.toggleFavorite(node)
+                        _ = workspaceStore.toggleFavorite(node)
                     }
                 },
                 onChangeColor: { preset in
@@ -1100,7 +1100,7 @@ struct StudyLibraryBrowserView: View {
                 onOpenInSplit: { onOpenInSplit(node, nil) },
                 onToggleFavorite: {
                     withAnimation(.snappy(duration: 0.18)) {
-                        workspaceStore.toggleFavorite(node)
+                        _ = workspaceStore.toggleFavorite(node)
                     }
                 }
             )
@@ -1132,7 +1132,7 @@ struct StudyLibraryBrowserView: View {
             onOpenInSplit: node.isDirectory ? nil : { onOpenInSplit(node, nil) },
             onToggleFavorite: {
                 withAnimation(.snappy(duration: 0.18)) {
-                    workspaceStore.toggleFavorite(node)
+                    _ = workspaceStore.toggleFavorite(node)
                 }
             }
         )

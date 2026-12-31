@@ -519,7 +519,7 @@ struct FloatingSidebarView: View {
                 },
                 onToggleFavorite: {
                     withAnimation(.snappy(duration: 0.18)) {
-                        workspaceStore.toggleFavorite(node)
+                        _ = workspaceStore.toggleFavorite(node)
                     }
                 },
                 onChangeColor: { preset in
@@ -548,7 +548,7 @@ struct FloatingSidebarView: View {
                 onOpenInSplit: onOpenInSplitPane.map { cb in { cb(node, nil) } },
                 onToggleFavorite: {
                     withAnimation(.snappy(duration: 0.18)) {
-                        workspaceStore.toggleFavorite(node)
+                        _ = workspaceStore.toggleFavorite(node)
                     }
                 }
             )
@@ -583,7 +583,7 @@ struct FloatingSidebarView: View {
             onOpenInSplit: (!node.isDirectory ? onOpenInSplitPane.map { cb in { cb(node, nil) } } : nil),
             onToggleFavorite: {
                 withAnimation(.snappy(duration: 0.18)) {
-                    workspaceStore.toggleFavorite(node)
+                    _ = workspaceStore.toggleFavorite(node)
                 }
             }
         )
