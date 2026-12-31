@@ -90,10 +90,12 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private var lastMutationTimestamp: TimeInterval = 0
     private static let maxUndoDepth = 50
 
+    var fountainPenTuning: StudyFountainPenTuning = .default
+
     // MARK: - Gesture & Layer State
 
     private let inkRecognizer = StudyInkStrokeGestureRecognizer()
-    private var pointFilter = OneEuroFilter2D(minCutoff: 1.8, beta: 0.03, dCutoff: 1.0)
+    private var pointFilter: OneEuroFilter2D? = OneEuroFilter2D(minCutoff: 1.8, beta: 0.03, dCutoff: 1.0)
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .light)
     private var isTrackingPencilTouch = false
 
@@ -1124,6 +1126,56 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Pen Capture & Draw-and-Hold
 
+    static func makePointFilter(for brush: StudyBrushKind, tuning: StudyFountainPenTuning) -> OneEuroFilter2D? {
+        if brush == .fountain {
+            return OneEuroFilter2D.forStabilization(tuning.stabilization)
+        }
+        return OneEuroFilter2D(minCutoff: 1.8, beta: 0.03, dCutoff: 1.0)
+    }
+
+    static func filterInputPoint(
+        _ rawLocation: CGPoint,
+        timestamp: TimeInterval,
+        filter: inout OneEuroFilter2D?
+    ) -> CGPoint {
+        guard var activeFilter = filter else {
+            return rawLocation
+        }
+        let filtered = activeFilter.filter(point: rawLocation, timestamp: timestamp)
+        filter = activeFilter
+        return filtered
+    }
+
+    static func computeFountainWidth(
+        baseWidth: Float,
+        force: Float,
+        azimuth: Float,
+        speed: Float,
+        tuning: StudyFountainPenTuning
+    ) -> Float {
+        let clampedForce = max(0.08, min(1.0, force))
+        let pressureWeight = Float(tuning.pressureSensitivity)
+        let tipWeight = Float(tuning.tipSharpness)
+
+        // At 50% tipSharpness, speed modulation closely matches classic fountain pen taper;
+        // 0% yields minimal speed thinning, 100% yields sharper fast-stroke taper.
+        let maxDrop = 0.08 + 0.56 * tipWeight
+        let peakGain = 1.02 + 0.20 * tipWeight
+        let velocityFactor = max(peakGain - maxDrop, min(peakGain, peakGain - (speed / 2800.0) * maxDrop))
+
+        // At 0% pressureSensitivity width is uniform; at 50% balanced; at 100% highly expressive.
+        let pressureCurve = pow(clampedForce, 0.82)
+        let pressureMin: Float = 1.0 - 0.60 * pressureWeight
+        let pressureSpan: Float = 1.50 * pressureWeight
+        let pressureFactor = pressureMin + pressureSpan * pressureCurve
+
+        // Subtle calligraphic width variation for slight/flat nib profiles.
+        let flatnessMod = tuning.nibFlatness.aspectModulation
+        let nibFactor: Float = flatnessMod > 0 ? (1.0 - flatnessMod * abs(sin(azimuth - Float.pi * 0.25))) : 1.0
+
+        return max(0.45, baseWidth * pressureFactor * velocityFactor * nibFactor)
+    }
+
     private func beginPenStroke(
         touch: UITouch,
         event: UIEvent,
@@ -1132,7 +1184,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         width: CGFloat
     ) {
         cancelHoldTimer()
-        pointFilter.reset()
+        pointFilter = Self.makePointFilter(for: brush, tuning: fountainPenTuning)
 
         isDrawingStroke = true
         didSnapCurrentStroke = false
@@ -1309,7 +1361,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         guard rawLoc.x.isFinite, rawLoc.y.isFinite else { return nil }
 
         let ts = touch.timestamp
-        let filtered = pointFilter.filter(point: rawLoc, timestamp: ts)
+        let filtered = Self.filterInputPoint(rawLoc, timestamp: ts, filter: &pointFilter)
         let normForce = normalizedForce(for: touch)
         let altitude = Float(touch.altitudeAngle)
         let azimuth = Float(touch.azimuthAngle(in: self))
@@ -1319,6 +1371,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             baseWidth: activeBaseWidth,
             force: normForce,
             altitude: altitude,
+            azimuth: azimuth,
             location: filtered,
             timestamp: ts,
             previous: prev
@@ -1377,6 +1430,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         baseWidth: Float,
         force: Float,
         altitude: Float,
+        azimuth: Float,
         location: CGPoint,
         timestamp: TimeInterval,
         previous: StudyStrokePoint?
@@ -1386,14 +1440,18 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             return max(0.5, baseWidth * (0.86 + 0.28 * force))
 
         case .fountain:
-            var velocityFactor: Float = 1.0
+            var speed: Float = 0.0
             if let prev = previous {
                 let dt = max(0.002, timestamp - prev.timestamp)
-                let speed = Float(hypot(location.x - CGFloat(prev.x), location.y - CGFloat(prev.y)) / dt)
-                velocityFactor = max(0.76, min(1.12, 1.12 - speed / 2800.0))
+                speed = Float(hypot(location.x - CGFloat(prev.x), location.y - CGFloat(prev.y)) / dt)
             }
-            let pressureCurve = pow(max(0.08, force), 0.82)
-            return max(0.45, baseWidth * (0.48 + 1.10 * pressureCurve) * velocityFactor)
+            return Self.computeFountainWidth(
+                baseWidth: baseWidth,
+                force: force,
+                azimuth: azimuth,
+                speed: speed,
+                tuning: fountainPenTuning
+            )
 
         case .marker:
             let tilt = max(0.0, 1.0 - altitude / (Float.pi * 0.5))

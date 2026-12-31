@@ -192,9 +192,40 @@ struct DocumentNode: Identifiable, Hashable {
     let subject: SubjectTag
     let fileSize: Int64
     let modifiedAt: Date?
+    let createdAt: Date?
     var pairedTeXURL: URL?
     var isRecentlyUpdated: Bool = false
     var children: [DocumentNode]?
+
+    init(
+        id: String,
+        name: String,
+        url: URL,
+        relativePath: String,
+        logicalKey: String,
+        kind: DocumentKind,
+        subject: SubjectTag,
+        fileSize: Int64,
+        modifiedAt: Date?,
+        pairedTeXURL: URL? = nil,
+        isRecentlyUpdated: Bool = false,
+        children: [DocumentNode]? = nil,
+        createdAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.relativePath = relativePath
+        self.logicalKey = logicalKey
+        self.kind = kind
+        self.subject = subject
+        self.fileSize = fileSize
+        self.modifiedAt = modifiedAt
+        self.createdAt = createdAt ?? modifiedAt
+        self.pairedTeXURL = pairedTeXURL
+        self.isRecentlyUpdated = isRecentlyUpdated
+        self.children = children
+    }
 
     var isDirectory: Bool { kind == .folder }
     var hasPairedTeX: Bool { pairedTeXURL != nil }
@@ -215,6 +246,237 @@ struct DocumentNode: Identifiable, Hashable {
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+    }
+}
+
+// MARK: - Icon-Grid Library Browser Models & Logic
+
+enum LibraryLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case grid = "grid"
+    case list = "list"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .grid: return "网格"
+        case .list: return "列表"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .grid: return "square.grid.2x2"
+        case .list: return "list.bullet"
+        }
+    }
+}
+
+enum LibrarySortField: String, Codable, CaseIterable, Identifiable, Sendable {
+    case createdAt = "createdAt"
+    case modifiedAt = "modifiedAt"
+    case name = "name"
+    case kind = "kind"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .createdAt: return "创建日期"
+        case .modifiedAt: return "最后修改日期"
+        case .name: return "名称"
+        case .kind: return "类型"
+        }
+    }
+
+    var defaultOrder: LibrarySortOrder {
+        switch self {
+        case .createdAt, .modifiedAt: return .descending
+        case .name, .kind: return .ascending
+        }
+    }
+}
+
+enum LibrarySortOrder: String, Codable, CaseIterable, Sendable {
+    case ascending = "asc"
+    case descending = "desc"
+
+    var toggled: LibrarySortOrder {
+        self == .ascending ? .descending : .ascending
+    }
+
+    var chevronSymbol: String {
+        self == .ascending ? "arrow.up" : "arrow.down"
+    }
+}
+
+/// Low-saturation 60-30-10 academic folder colors aligned with StudyOS v2.5 palette.
+enum LibraryFolderColorPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case oxfordBlue = "oxfordBlue"
+    case terracotta = "terracotta"
+    case mutedIndigo = "mutedIndigo"
+    case warmOchre = "warmOchre"
+    case mutedTeal = "mutedTeal"
+    case sageGreen = "sageGreen"
+    case mutedPlum = "mutedPlum"
+    case warmUmber = "warmUmber"
+    case coolSlate = "coolSlate"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .oxfordBlue: return "岩蓝"
+        case .terracotta: return "陶红"
+        case .mutedIndigo: return "靛灰"
+        case .warmOchre: return "琥珀"
+        case .mutedTeal: return "松青"
+        case .sageGreen: return "苔绿"
+        case .mutedPlum: return "黛紫"
+        case .warmUmber: return "胡桃"
+        case .coolSlate: return "石板"
+        }
+    }
+
+    func bodyColor(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .oxfordBlue:
+            return scheme == .dark
+                ? Color(red: 0.34, green: 0.56, blue: 0.78)
+                : Color(red: 0.25, green: 0.45, blue: 0.64)
+        case .terracotta:
+            return scheme == .dark
+                ? Color(red: 0.76, green: 0.44, blue: 0.41)
+                : Color(red: 0.68, green: 0.39, blue: 0.37)
+        case .mutedIndigo:
+            return scheme == .dark
+                ? Color(red: 0.46, green: 0.52, blue: 0.74)
+                : Color(red: 0.35, green: 0.41, blue: 0.60)
+        case .warmOchre:
+            return scheme == .dark
+                ? Color(red: 0.78, green: 0.58, blue: 0.32)
+                : Color(red: 0.71, green: 0.51, blue: 0.26)
+        case .mutedTeal:
+            return scheme == .dark
+                ? Color(red: 0.34, green: 0.63, blue: 0.63)
+                : Color(red: 0.26, green: 0.51, blue: 0.51)
+        case .sageGreen:
+            return scheme == .dark
+                ? Color(red: 0.41, green: 0.63, blue: 0.49)
+                : Color(red: 0.32, green: 0.51, blue: 0.39)
+        case .mutedPlum:
+            return scheme == .dark
+                ? Color(red: 0.58, green: 0.47, blue: 0.69)
+                : Color(red: 0.46, green: 0.37, blue: 0.56)
+        case .warmUmber:
+            return scheme == .dark
+                ? Color(red: 0.62, green: 0.50, blue: 0.40)
+                : Color(red: 0.53, green: 0.42, blue: 0.33)
+        case .coolSlate:
+            return scheme == .dark
+                ? Color(red: 0.48, green: 0.53, blue: 0.60)
+                : Color(red: 0.43, green: 0.48, blue: 0.55)
+        }
+    }
+
+    static func defaultPreset(for subject: SubjectTag) -> LibraryFolderColorPreset {
+        switch subject {
+        case .chinese: return .terracotta
+        case .math: return .oxfordBlue
+        case .english: return .mutedIndigo
+        case .physics: return .warmOchre
+        case .chemistry: return .mutedTeal
+        case .geography: return .sageGreen
+        case .examArchive: return .mutedPlum
+        case .reading: return .warmUmber
+        case .other: return .coolSlate
+        }
+    }
+
+    static func categoryGlyph(for subject: SubjectTag, folderName: String) -> String {
+        switch subject {
+        case .chinese: return "book.closed.fill"
+        case .math: return "function"
+        case .english: return "textformat.abc"
+        case .physics: return "atom"
+        case .chemistry: return "flask.fill"
+        case .geography: return "globe.asia.australia.fill"
+        case .examArchive: return "graduationcap.fill"
+        case .reading: return "books.vertical.fill"
+        case .other:
+            let lower = folderName.lowercased()
+            if lower.contains("import") || lower.contains("导入") { return "tray.and.arrow.down.fill" }
+            if lower.contains("note") || lower.contains("笔记") { return "note.text" }
+            if lower.contains("exam") || lower.contains("试") { return "graduationcap.fill" }
+            return "folder.fill"
+        }
+    }
+}
+
+enum LibraryBrowserLogic {
+    static func sortedNodes(
+        _ nodes: [DocumentNode],
+        by field: LibrarySortField,
+        order: LibrarySortOrder
+    ) -> [DocumentNode] {
+        nodes.sorted { lhs, rhs in
+            if field != .kind && lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory && !rhs.isDirectory
+            }
+            let cmp: ComparisonResult
+            switch field {
+            case .name:
+                cmp = lhs.name.localizedStandardCompare(rhs.name)
+            case .createdAt:
+                let ld = lhs.createdAt ?? lhs.modifiedAt ?? .distantPast
+                let rd = rhs.createdAt ?? rhs.modifiedAt ?? .distantPast
+                cmp = ld == rd ? lhs.name.localizedStandardCompare(rhs.name) : (ld < rd ? .orderedAscending : .orderedDescending)
+            case .modifiedAt:
+                let ld = lhs.modifiedAt ?? .distantPast
+                let rd = rhs.modifiedAt ?? .distantPast
+                cmp = ld == rd ? lhs.name.localizedStandardCompare(rhs.name) : (ld < rd ? .orderedAscending : .orderedDescending)
+            case .kind:
+                let lk = kindSortRank(lhs.kind)
+                let rk = kindSortRank(rhs.kind)
+                cmp = lk == rk ? lhs.name.localizedStandardCompare(rhs.name) : (lk < rk ? .orderedAscending : .orderedDescending)
+            }
+            if cmp == .orderedSame {
+                return lhs.relativePath < rhs.relativePath
+            }
+            return order == .ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+    }
+
+    static func favoriteNodes(
+        in nodes: [DocumentNode],
+        favoriteKeys: Set<String>
+    ) -> [DocumentNode] {
+        guard !favoriteKeys.isEmpty else { return [] }
+        var collected: [DocumentNode] = []
+        var seen = Set<String>()
+        func walk(_ list: [DocumentNode]) {
+            for node in list {
+                if favoriteKeys.contains(node.logicalKey), seen.insert(node.id).inserted {
+                    collected.append(node)
+                }
+                if let children = node.children, !children.isEmpty {
+                    walk(children)
+                }
+            }
+        }
+        walk(nodes)
+        return collected
+    }
+
+    private static func kindSortRank(_ kind: DocumentKind) -> Int {
+        switch kind {
+        case .folder: return 0
+        case .pdf: return 1
+        case .markdown: return 2
+        case .html: return 3
+        case .latex: return 4
+        case .other: return 5
+        }
     }
 }
 

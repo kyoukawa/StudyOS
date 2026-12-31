@@ -264,6 +264,7 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         let canvas = hostView.liveCanvas
         canvas.applyDrawingPolicy(pencilOnly: pencilOnly)
         canvas.activeTool = toolStore.activeTool
+        canvas.fountainPenTuning = toolStore.fountainPenTuning
         Self.applyCrispRendering(to: hostView)
 
         let twoFingerUndo = UITapGestureRecognizer(
@@ -396,10 +397,12 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
             boundToolStore = store
             MainActor.assumeIsolated {
                 self.hostView?.liveCanvas.activeTool = store.activeTool
-                self.toolStoreCancellable = store.$activeTool
+                self.hostView?.liveCanvas.fountainPenTuning = store.fountainPenTuning
+                self.toolStoreCancellable = Publishers.CombineLatest(store.$activeTool, store.$fountainPenTuning)
                     .receive(on: DispatchQueue.main)
-                    .sink { [weak self] tool in
+                    .sink { [weak self] tool, tuning in
                         self?.hostView?.liveCanvas.activeTool = tool
+                        self?.hostView?.liveCanvas.fountainPenTuning = tuning
                     }
             }
         }

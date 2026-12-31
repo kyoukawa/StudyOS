@@ -11,6 +11,7 @@ struct MainSplitView: View {
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var toolStore = StudyInkToolStore.shared
     @ObservedObject private var liveActivity = StudyLiveActivityController.shared
+    @ObservedObject private var eInkStore = StudyEInkReadingStore.shared
 
     @AppStorage("studyos.syncBackend") private var syncBackendRaw: String = StudySyncBackend.googleDrive.rawValue
     @AppStorage("studyos.backgroundAutoSync") private var backgroundAutoSync: Bool = true
@@ -32,6 +33,7 @@ struct MainSplitView: View {
     @State private var showNavigatorSheet: Bool = false
     @State private var navigatorInitialTab: PDFNavigationTab = .outline
     @State private var navigatorPaneID: WorkspacePaneID = .left
+    @State private var showEInkPopover: Bool = false
     @State private var showShiftPopover: Bool = false
     @State private var showFolderImporter: Bool = false
     @State private var showFileImporter: Bool = false
@@ -41,7 +43,7 @@ struct MainSplitView: View {
     @State private var pairedTeXContent: String = ""
     @State private var pairedTeXOutline: [TeXOutlineItem] = []
 
-    @State private var sidebarTab: SidebarTab = .library
+    @State private var sidebarTab: SidebarTab = .documents
     @State private var editingBookmark: BookmarkItem?
     @State private var bookmarkNoteDraft: String = ""
     @State private var toastMessage: String?
@@ -127,6 +129,7 @@ struct MainSplitView: View {
                                 pencilOnly.toggle()
                                 showToast(pencilOnly ? "已切换仅 Pencil 书写" : "已切换手指 + Pencil 书写")
                             },
+                            onShowEInkPopover: { showEInkPopover = true },
                             onShowShiftPopover: { showShiftPopover = true },
                             onClearPage: { showClearConfirm = true },
                             onHideChrome: {
@@ -266,6 +269,11 @@ struct MainSplitView: View {
                 onDismiss: { showNavigatorSheet = false }
             )
         }
+        .popover(isPresented: $showEInkPopover) {
+            EInkReadingPopover(store: eInkStore)
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
+        }
         .popover(isPresented: $showShiftPopover) {
             ShiftPagesPopover(onShift: shiftAnnotations)
                 .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
@@ -320,6 +328,9 @@ struct MainSplitView: View {
             )
         }
         .onAppear(perform: handleOnAppear)
+        .onChange(of: colorScheme) { _, newScheme in
+            eInkStore.updateDarkMode(newScheme == .dark)
+        }
         .onChange(of: scenePhase) { _, newPhase in handleScenePhase(newPhase) }
         .onChange(of: backgroundAutoSync) { _, enabled in
             if enabled {
@@ -614,161 +625,28 @@ struct MainSplitView: View {
     }
 
     private var emptyLaunchWorkspace: some View {
-        ZStack {
-            StudyDesign.paperSurface(colorScheme)
-                .ignoresSafeArea()
-            GeometryReader { geo in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: StudyDesign.spacingXL)
-
-                        VStack(spacing: StudyDesign.spacingXL) {
-                            VStack(spacing: StudyDesign.spacingM) {
-                                Image(systemName: "books.vertical.fill")
-                                    .font(.system(size: 38, weight: .medium))
-                                    .foregroundStyle(StudyDesign.accent(colorScheme))
-                                    .frame(width: 72, height: 72)
-                                    .background(
-                                        StudyDesign.accent(colorScheme).opacity(0.10),
-                                        in: RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
-                                    )
-                                Text("StudyOS")
-                                    .font(.title2.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text("挂载资料库或导入讲义，开始手写批注。")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 400)
-                            }
-
-                            ViewThatFits(in: .horizontal) {
-                                launchActionButtonsHorizontal
-                                launchActionButtonsVertical
-                            }
-
-                            if !workspaceStore.recents.isEmpty {
-                                VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
-                                    Text("最近打开")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: StudyDesign.spacingS)], spacing: StudyDesign.spacingS) {
-                                        ForEach(workspaceStore.recents.prefix(4)) { entry in
-                                            Button { workspaceStore.openRecent(entry) } label: {
-                                                HStack(spacing: StudyDesign.spacingS) {
-                                                    Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
-                                                        .foregroundStyle(StudyDesign.accent(colorScheme))
-                                                    VStack(alignment: .leading, spacing: 2) {
-                                                        Text(entry.name)
-                                                            .font(.subheadline.weight(.medium))
-                                                            .foregroundStyle(.primary)
-                                                            .lineLimit(1)
-                                                        Text("第 \(entry.lastPageIndex + 1) 页")
-                                                            .font(.caption2.monospacedDigit())
-                                                            .foregroundStyle(.secondary)
-                                                    }
-                                                    Spacer()
-                                                }
-                                                .padding(StudyDesign.spacingM)
-                                                .frame(minHeight: StudyDesign.minTapTarget)
-                                                .background(StudyOSGlassListRowSurface())
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: 520)
-                            }
-                        }
-                        .padding(horizontalSizeClass == .compact ? 22 : 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
-                                .fill(StudyDesign.elevatedSurface(colorScheme))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous)
-                                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
-                        )
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.06), radius: 8, x: 0, y: 3)
-                        .padding(horizontalSizeClass == .compact ? StudyDesign.spacingM : StudyDesign.spacingXL)
-
-                        Spacer(minLength: StudyDesign.spacingXL)
-                        Spacer(minLength: 0)
-                            .frame(height: geo.size.height * 0.12)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
+        StudyLibraryBrowserView(
+            onOpenDocument: { node, page in
+                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
+            },
+            onOpenInSplit: { node, page in
+                var targetID: WorkspacePaneID = .right
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
                 }
-            }
-        }
-    }
-
-    private var launchActionButtonsHorizontal: some View {
-        HStack(spacing: StudyDesign.spacingM) {
-            Button { showFolderImporter = true } label: {
-                Label("挂载资料库", systemImage: "folder.badge.plus")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, StudyDesign.spacingL)
-                    .frame(minHeight: StudyDesign.minTapTarget)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(StudyDesign.accent(colorScheme))
-
-            Button {
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+                showToast("已在\(targetID.label)并排打开：\(node.name)")
+            },
+            onShowFileImporter: {
                 fileImportTargetPaneID = focusedPane.paneID
                 showFileImporter = true
-            } label: {
-                Label("导入文件", systemImage: "plus")
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, StudyDesign.spacingL)
-                    .frame(minHeight: StudyDesign.minTapTarget)
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-
-            Button { showSettings = true } label: {
-                Label("设置", systemImage: "gearshape")
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, StudyDesign.spacingM)
-                    .frame(minHeight: StudyDesign.minTapTarget)
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-        }
-    }
-
-    private var launchActionButtonsVertical: some View {
-        VStack(spacing: StudyDesign.spacingS) {
-            Button { showFolderImporter = true } label: {
-                Label("挂载资料库", systemImage: "folder.badge.plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(StudyDesign.accent(colorScheme))
-
-            HStack(spacing: StudyDesign.spacingS) {
-                Button {
-                    fileImportTargetPaneID = focusedPane.paneID
-                    showFileImporter = true
-                } label: {
-                    Label("导入文件", systemImage: "plus")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-
-                Button { showSettings = true } label: {
-                    Label("设置", systemImage: "gearshape")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-            }
-        }
+            },
+            onShowFolderImporter: { showFolderImporter = true },
+            onShowSettings: { showSettings = true },
+            onTriggerSync: { Task { await triggerOneClickSync() } }
+        )
     }
 
     private func startLiveFocusSession(durationMinutes: Int?) {
@@ -973,6 +851,7 @@ struct MainSplitView: View {
     }
 
     private func handleOnAppear() {
+        eInkStore.updateDarkMode(colorScheme == .dark)
         let initialRatio = WorkbenchSceneSnapshot.decode(from: sceneSnapshotJSON)?.splitRatio ?? inspectorSplitRatio
         sceneSplitRatio = SplitRatioAllocator.clamp(initialRatio)
         inspectorSplitRatio = SplitRatioAllocator.clamp(inspectorSplitRatio)

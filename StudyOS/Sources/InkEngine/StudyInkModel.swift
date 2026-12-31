@@ -14,6 +14,65 @@ enum StudyEraserMode: String, Codable, CaseIterable, Sendable {
     case stroke
 }
 
+enum StudyNibFlatness: String, Codable, CaseIterable, Identifiable, Sendable {
+    case round = "round"
+    case slight = "slight"
+    case flat = "flat"
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .round: return "圆头"
+        case .slight: return "微扁"
+        case .flat: return "扁头"
+        }
+    }
+
+    var aspectModulation: Float {
+        switch self {
+        case .round: return 0.0
+        case .slight: return 0.16
+        case .flat: return 0.34
+        }
+    }
+}
+
+struct StudyFountainPenTuning: Codable, Equatable, Hashable, Sendable {
+    /// 0.0...1.0 (0% = uniform tip, 50% = balanced taper, 100% = crisp velocity taper)
+    var tipSharpness: Double
+    /// 0.0...1.0 (0% = constant width, 50% = balanced pressure response, 100% = high dynamic range)
+    var pressureSensitivity: Double
+    /// Nib profile (`圆头` / `微扁` / `扁头`)
+    var nibFlatness: StudyNibFlatness
+    /// 0.0...1.0 (0% = raw Pencil input with zero forced smoothing/lag, 100% = strong jitter dampening)
+    var stabilization: Double
+
+    static let `default` = StudyFountainPenTuning(
+        tipSharpness: 0.50,
+        pressureSensitivity: 0.50,
+        nibFlatness: .round,
+        stabilization: 0.0
+    )
+
+    init(
+        tipSharpness: Double = 0.50,
+        pressureSensitivity: Double = 0.50,
+        nibFlatness: StudyNibFlatness = .round,
+        stabilization: Double = 0.0
+    ) {
+        self.tipSharpness = Self.clamp01(tipSharpness)
+        self.pressureSensitivity = Self.clamp01(pressureSensitivity)
+        self.nibFlatness = nibFlatness
+        self.stabilization = Self.clamp01(stabilization)
+    }
+
+    static func clamp01(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.0 }
+        return min(1.0, max(0.0, value))
+    }
+}
+
 struct StudyColorRGBA: Codable, Equatable, Hashable, Sendable {
     var r: Float
     var g: Float

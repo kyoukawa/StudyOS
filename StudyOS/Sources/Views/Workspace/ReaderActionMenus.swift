@@ -66,6 +66,7 @@ struct MoreMenuButton: View {
     let pencilOnly: Bool
     let isZoomLocked: Bool
     let isContinuousScroll: Bool
+    var isEInkModeEnabled: Bool = false
 
     let onStartFocus25: () -> Void
     let onStopFocus: () -> Void
@@ -74,6 +75,7 @@ struct MoreMenuButton: View {
     let onToggleScrollMode: () -> Void
     let onTogglePencilOnly: () -> Void
     let onToggleZoomLock: () -> Void
+    var onShowEInkPopover: (() -> Void)? = nil
     let onShowShiftPopover: () -> Void
     let onClearPage: () -> Void
     let onManualSync: () -> Void
@@ -110,6 +112,15 @@ struct MoreMenuButton: View {
 
             if doc.kind == .pdf {
                 Divider()
+
+                if let onShowEInkPopover {
+                    Button(action: onShowEInkPopover) {
+                        Label(
+                            isEInkModeEnabled ? "纸感护眼模式 · 已开启" : "纸感护眼模式",
+                            systemImage: isEInkModeEnabled ? "eye.fill" : "eye"
+                        )
+                    }
+                }
 
                 Button(action: onToggleScrollMode) {
                     Label(

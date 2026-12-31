@@ -393,6 +393,11 @@ final class StudyOSPageOverlayView: UIView {
         set { liveCanvas.activeTool = newValue }
     }
 
+    var fountainPenTuning: StudyFountainPenTuning {
+        get { liveCanvas.fountainPenTuning }
+        set { liveCanvas.fountainPenTuning = newValue }
+    }
+
     var onDocumentChanged: ((StudyInkDocument, CGRect?) -> Void)?
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?

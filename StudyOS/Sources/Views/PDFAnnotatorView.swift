@@ -577,7 +577,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         private var currentURL: URL?
         private var observers: [NSObjectProtocol] = []
         private var toolStoreCancellable: AnyCancellable?
+        private var eInkCancellable: AnyCancellable?
         private weak var boundToolStore: StudyInkToolStore?
+        private let eInkDocumentDelegate = StudyEInkPDFDocumentDelegate()
 
         private var overlayByPageIndex: [Int: StudyOSPageOverlayView] = [:]
         private var cachedPageTextByIndex: [Int: String] = [:]
@@ -618,22 +620,73 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         func bindToolStore(_ store: StudyInkToolStore) {
             guard boundToolStore !== store else { return }
             toolStoreCancellable?.cancel()
+            eInkCancellable?.cancel()
             boundToolStore = store
             MainActor.assumeIsolated {
-                self.applyActiveTool(store.activeTool)
-                self.toolStoreCancellable = store.$activeTool
+                self.applyToolState(store.activeTool, tuning: store.fountainPenTuning)
+                self.toolStoreCancellable = Publishers.CombineLatest(store.$activeTool, store.$fountainPenTuning)
                     .receive(on: DispatchQueue.main)
-                    .sink { [weak self] tool in
+                    .sink { [weak self] tool, tuning in
                         MainActor.assumeIsolated {
-                            self?.applyActiveTool(tool)
+                            self?.applyToolState(tool, tuning: tuning)
+                        }
+                    }
+
+                self.eInkCancellable = StudyEInkReadingStore.shared.$config
+                    .dropFirst()
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.refreshEInkPDFDisplay()
                         }
                     }
             }
         }
 
-        private func applyActiveTool(_ tool: StudyActiveTool) {
+        private func applyToolState(_ tool: StudyActiveTool, tuning: StudyFountainPenTuning) {
             for overlay in overlayByPageIndex.values {
                 overlay.activeTool = tool
+                overlay.fountainPenTuning = tuning
+            }
+        }
+
+        private func refreshEInkPDFDisplay() {
+            guard let pdfView else { return }
+            Self.invalidatePDFContentLayers(in: pdfView)
+            // Public PDFKit re-layout nudge ensures cached page tiles repaint with updated e-ink state
+            // while preserving current page and zoom factor.
+            let savedPage = pdfView.currentPage
+            let savedScale = pdfView.scaleFactor
+            let savedAutoScales = pdfView.autoScales
+            pdfView.displayBox = .cropBox
+            if !savedAutoScales && savedScale > 0 {
+                pdfView.scaleFactor = savedScale
+            }
+            if let savedPage {
+                pdfView.go(to: savedPage)
+            }
+            Self.invalidatePDFContentLayers(in: pdfView)
+        }
+
+        private static func invalidatePDFContentLayers(in view: UIView) {
+            // Skip ink overlays so handwriting strokes stay completely untouched and zero-flicker.
+            if view is StudyOSPageOverlayView || view is StudyOSInkTiledView || view is StudyInkCanvasView {
+                return
+            }
+            view.setNeedsDisplay()
+            invalidateSublayers(view.layer)
+            for subview in view.subviews {
+                invalidatePDFContentLayers(in: subview)
+            }
+        }
+
+        private static func invalidateSublayers(_ layer: CALayer) {
+            if layer is StudyOSInkTiledLayer { return }
+            layer.setNeedsDisplay()
+            if let sublayers = layer.sublayers {
+                for child in sublayers {
+                    invalidateSublayers(child)
+                }
             }
         }
 
@@ -753,6 +806,8 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             searchHighlightLayer = nil
             toolStoreCancellable?.cancel()
             toolStoreCancellable = nil
+            eInkCancellable?.cancel()
+            eInkCancellable = nil
             boundToolStore = nil
             pendingScaleUpdateWorkItem?.cancel()
             pendingScaleUpdateWorkItem = nil
@@ -902,6 +957,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             let docURL = node.url
             let docKey = node.logicalKey
             let fingerprint = node.contentFingerprint
+            let eInkDelegate = self.eInkDocumentDelegate
 
             loadTask = Task { @MainActor [weak self] in
                 let loaded = await Task.detached(priority: .userInitiated) { () -> (PDFDocument?, [PDFOutlineNode]) in
@@ -912,6 +968,8 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                     } else {
                         doc = PDFDocument(url: docURL)
                     }
+                    // Assign E-Ink delegate BEFORE any pages are materialized so PDFKit creates StudyEInkPDFPage instances.
+                    doc?.delegate = eInkDelegate
                     let outline = doc.map { PDFOutlineNode.buildTree(from: $0) } ?? []
                     return (doc, outline)
                 }.value
@@ -1267,6 +1325,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             overlay.applyDrawingPolicy(pencilOnly: parent.pencilOnly)
             MainActor.assumeIsolated {
                 overlay.activeTool = self.parent.toolStore.activeTool
+                overlay.fountainPenTuning = self.parent.toolStore.fountainPenTuning
             }
             overlay.onInteractionBegan = { [weak self] in
                 self?.notifyUserInteraction()
@@ -1459,7 +1518,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
                     cg.translateBy(x: 0, y: targetSize.height)
                     cg.scaleBy(x: targetScale, y: -targetScale)
                     cg.translateBy(x: -cropBounds.origin.x, y: -cropBounds.origin.y)
-                    page.draw(with: .cropBox, to: cg)
+                    StudyEInkRenderState.withExportBypass {
+                        page.draw(with: .cropBox, to: cg)
+                    }
                     cg.restoreGState()
 
                     if !inkDoc.isEmpty, inkBounds.width > 0.5, inkBounds.height > 0.5 {

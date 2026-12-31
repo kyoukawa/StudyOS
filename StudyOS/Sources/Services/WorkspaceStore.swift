@@ -45,11 +45,22 @@ final class WorkspaceStore: ObservableObject {
     @Published var errorBanner: String?
     @Published var isScanning: Bool = false
     @Published var lastSyncTimestamp: Date?
+    @Published var favoriteItemKeys: Set<String> = []
+    @Published var customFolderColors: [String: String] = [:]
+    @Published var libraryLayoutMode: LibraryLayoutMode = .grid
+    @Published var librarySortField: LibrarySortField = .modifiedAt
+    @Published var librarySortOrder: LibrarySortOrder = .descending
 
     private let bookmarkKey = "studyos.mountedFolderBookmark"
     private let recentsKey = "studyos.recentEntries"
     private let savedBookmarksKey = "studyos.savedBookmarks"
     private let seenDatesKey = "studyos.lastSeenModifiedDates"
+    private let favoriteItemKeysStorageKey = "studyos.favoriteItemKeys.v1"
+    private let customFolderColorsStorageKey = "studyos.folderColors.v1"
+    private let libraryLayoutModeStorageKey = "studyos.libraryLayoutMode.v1"
+    private let librarySortFieldStorageKey = "studyos.librarySortField.v1"
+    private let librarySortOrderStorageKey = "studyos.librarySortOrder.v1"
+    private let userDefaults: UserDefaults
     private var hasSecurityScopeAccess = false
     private var libraryWatcher: LibraryWatcher?
     private var scanTask: Task<Void, Never>?
@@ -57,13 +68,17 @@ final class WorkspaceStore: ObservableObject {
     private var lastSeenDates: [String: TimeInterval] = [:]
     private let supportedExtensions: Set<String> = ["pdf", "html", "htm", "md", "markdown", "tex"]
 
-    init() {
+    init(userDefaults: UserDefaults = .standard, restoreWorkspace: Bool = true) {
+        self.userDefaults = userDefaults
+        loadLibraryPreferences()
         loadRecents()
         loadBookmarks()
         loadSeenDates()
-        restoreMountedFolderBookmark()
-        if mountedFolderURL == nil {
-            ensureLocalSandboxFallback()
+        if restoreWorkspace {
+            restoreMountedFolderBookmark()
+            if mountedFolderURL == nil {
+                ensureLocalSandboxFallback()
+            }
         }
     }
 
@@ -460,7 +475,7 @@ final class WorkspaceStore: ObservableObject {
     ) -> (nodes: [DocumentNode], firstError: String?) {
         guard depth <= maxDepth, !Task.isCancelled else { return ([], nil) }
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .isHiddenKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .isHiddenKey]
 
         var coordError: NSError?
         var readError: Error?
@@ -485,7 +500,7 @@ final class WorkspaceStore: ObservableObject {
         }
 
         var folders: [DocumentNode] = []
-        var rawFiles: [(url: URL, relPath: String, logicalKey: String, kind: DocumentKind, subject: SubjectTag, size: Int64, mtime: Date?)] = []
+        var rawFiles: [(url: URL, relPath: String, logicalKey: String, kind: DocumentKind, subject: SubjectTag, size: Int64, mtime: Date?, ctime: Date?)] = []
         var materializedNames = Set<String>()
 
         for url in contents {
@@ -513,7 +528,7 @@ final class WorkspaceStore: ObservableObject {
                     let logicalKey = StableKeyBuilder.logicalKey(for: relPath)
                     let subject = SubjectTag.infer(from: relPath)
                     let kind = DocumentKind.from(url: logicalURL, isDirectory: false)
-                    rawFiles.append((logicalURL, relPath, logicalKey, kind, subject, Int64(values?.fileSize ?? 0), values?.contentModificationDate))
+                    rawFiles.append((logicalURL, relPath, logicalKey, kind, subject, Int64(values?.fileSize ?? 0), values?.contentModificationDate, values?.creationDate))
                 }
                 continue
             }
@@ -551,14 +566,15 @@ final class WorkspaceStore: ObservableObject {
                             subject: subject,
                             fileSize: 0,
                             modifiedAt: values?.contentModificationDate,
-                            children: childResult.nodes
+                            children: childResult.nodes,
+                            createdAt: values?.creationDate
                         )
                     )
                 }
             } else {
                 let ext = url.pathExtension.lowercased()
                 guard supportedExtensions.contains(ext) else { continue }
-                rawFiles.append((url, relPath, logicalKey, kind, subject, Int64(values?.fileSize ?? 0), values?.contentModificationDate))
+                rawFiles.append((url, relPath, logicalKey, kind, subject, Int64(values?.fileSize ?? 0), values?.contentModificationDate, values?.creationDate))
             }
         }
 
@@ -594,7 +610,8 @@ final class WorkspaceStore: ObservableObject {
                     modifiedAt: f.mtime,
                     pairedTeXURL: pairedTeX,
                     isRecentlyUpdated: isUpdated,
-                    children: nil
+                    children: nil,
+                    createdAt: f.ctime
                 )
             )
         }
@@ -632,6 +649,117 @@ final class WorkspaceStore: ObservableObject {
                 || item.anchorLabel.lowercased().contains(query)
             return matchesSubject && matchesQuery
         }
+    }
+
+    // MARK: - Library Favorites, Folder Colors & View/Sort Preferences
+
+    var filteredFavoriteNodes: [DocumentNode] {
+        let rawFavs = LibraryBrowserLogic.favoriteNodes(in: rootNodes, favoriteKeys: favoriteItemKeys)
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = rawFavs.filter { node in
+            let matchesSubject = selectedSubjectFilter == nil || node.subject == selectedSubjectFilter
+            let matchesQuery = query.isEmpty
+                || node.name.lowercased().contains(query)
+                || node.relativePath.lowercased().contains(query)
+            return matchesSubject && matchesQuery
+        }
+        return LibraryBrowserLogic.sortedNodes(filtered, by: librarySortField, order: librarySortOrder)
+    }
+
+    func sortedLibraryNodes(_ nodes: [DocumentNode]) -> [DocumentNode] {
+        LibraryBrowserLogic.sortedNodes(nodes, by: librarySortField, order: librarySortOrder)
+    }
+
+    func isFavorite(_ node: DocumentNode) -> Bool {
+        favoriteItemKeys.contains(node.logicalKey)
+    }
+
+    @discardableResult
+    func toggleFavorite(_ node: DocumentNode) -> Bool {
+        let isNowFavorite: Bool
+        if favoriteItemKeys.contains(node.logicalKey) {
+            favoriteItemKeys.remove(node.logicalKey)
+            isNowFavorite = false
+        } else {
+            favoriteItemKeys.insert(node.logicalKey)
+            isNowFavorite = true
+        }
+        persistFavoriteItemKeys()
+        return isNowFavorite
+    }
+
+    func setFavorite(_ favorite: Bool, for logicalKeys: Set<String>) {
+        if favorite {
+            favoriteItemKeys.formUnion(logicalKeys)
+        } else {
+            favoriteItemKeys.subtract(logicalKeys)
+        }
+        persistFavoriteItemKeys()
+    }
+
+    func folderColorPreset(for node: DocumentNode) -> LibraryFolderColorPreset {
+        if let raw = customFolderColors[node.logicalKey],
+           let custom = LibraryFolderColorPreset(rawValue: raw) {
+            return custom
+        }
+        return LibraryFolderColorPreset.defaultPreset(for: node.subject)
+    }
+
+    func setFolderColor(_ preset: LibraryFolderColorPreset, for node: DocumentNode) {
+        customFolderColors[node.logicalKey] = preset.rawValue
+        persistCustomFolderColors()
+    }
+
+    func setLibraryLayoutMode(_ mode: LibraryLayoutMode) {
+        guard libraryLayoutMode != mode else { return }
+        libraryLayoutMode = mode
+        userDefaults.set(mode.rawValue, forKey: libraryLayoutModeStorageKey)
+    }
+
+    func selectLibrarySortField(_ field: LibrarySortField) {
+        if librarySortField == field {
+            librarySortOrder = librarySortOrder.toggled
+        } else {
+            librarySortField = field
+            librarySortOrder = field.defaultOrder
+        }
+        userDefaults.set(librarySortField.rawValue, forKey: librarySortFieldStorageKey)
+        userDefaults.set(librarySortOrder.rawValue, forKey: librarySortOrderStorageKey)
+    }
+
+    private func loadLibraryPreferences() {
+        if let savedFavs = userDefaults.array(forKey: favoriteItemKeysStorageKey) as? [String] {
+            favoriteItemKeys = Set(savedFavs)
+        }
+        if let savedColors = userDefaults.dictionary(forKey: customFolderColorsStorageKey) as? [String: String] {
+            customFolderColors = savedColors
+        }
+        if let rawMode = userDefaults.string(forKey: libraryLayoutModeStorageKey),
+           let mode = LibraryLayoutMode(rawValue: rawMode) {
+            libraryLayoutMode = mode
+        } else {
+            libraryLayoutMode = .grid
+        }
+        if let rawField = userDefaults.string(forKey: librarySortFieldStorageKey),
+           let field = LibrarySortField(rawValue: rawField) {
+            librarySortField = field
+        } else {
+            librarySortField = .modifiedAt
+        }
+        if let rawOrder = userDefaults.string(forKey: librarySortOrderStorageKey),
+           let order = LibrarySortOrder(rawValue: rawOrder) {
+            librarySortOrder = order
+        } else {
+            librarySortOrder = librarySortField.defaultOrder
+        }
+    }
+
+    private func persistFavoriteItemKeys() {
+        userDefaults.set(Array(favoriteItemKeys).sorted(), forKey: favoriteItemKeysStorageKey)
+    }
+
+    private func persistCustomFolderColors() {
+        userDefaults.set(customFolderColors, forKey: customFolderColorsStorageKey)
     }
 
     private func filterNodes(_ nodes: [DocumentNode], query: String, subject: SubjectTag?) -> [DocumentNode] {

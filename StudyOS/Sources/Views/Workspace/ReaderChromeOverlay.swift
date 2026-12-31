@@ -8,6 +8,7 @@ struct UnifiedReaderTopBar: View {
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
     @ObservedObject private var liveActivity = StudyLiveActivityController.shared
+    @ObservedObject private var eInkStore = StudyEInkReadingStore.shared
 
     @ObservedObject var workbench: MultiDocWorkbenchController
     @ObservedObject var pdfController: PDFReaderController
@@ -26,6 +27,7 @@ struct UnifiedReaderTopBar: View {
     let onShowNavigator: () -> Void
     let onToggleTeX: () -> Void
     let onTogglePencilOnly: () -> Void
+    var onShowEInkPopover: (() -> Void)? = nil
     let onShowShiftPopover: () -> Void
     let onClearPage: () -> Void
     let onHideChrome: () -> Void
@@ -409,6 +411,7 @@ struct UnifiedReaderTopBar: View {
                     pencilOnly: pencilOnly,
                     isZoomLocked: pdfController.isZoomLocked,
                     isContinuousScroll: pdfController.isContinuousScroll,
+                    isEInkModeEnabled: eInkStore.config.isEnabled,
                     onStartFocus25: { onStartFocusSession(25) },
                     onStopFocus: { onStopFocusSession() },
                     onHideChrome: onHideChrome,
@@ -422,6 +425,7 @@ struct UnifiedReaderTopBar: View {
                         pdfController.isZoomLocked.toggle()
                         onShowToast(pdfController.isZoomLocked ? "已锁定当前缩放" : "已解除缩放锁定")
                     },
+                    onShowEInkPopover: onShowEInkPopover,
                     onShowShiftPopover: onShowShiftPopover,
                     onClearPage: onClearPage,
                     onManualSync: onManualSync,

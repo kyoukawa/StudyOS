@@ -20,6 +20,17 @@ struct OneEuroFilter2D: Sendable {
         self.dCutoff = max(0.01, dCutoff)
     }
 
+    /// Maps a user-facing stabilization ratio (`0.0...1.0`) to an adaptive 1€ filter.
+    /// Returns `nil` at `0%` (`<= 0.001`) so raw Apple Pencil samples pass through with zero forced smoothing or lag.
+    static func forStabilization(_ level: Double) -> OneEuroFilter2D? {
+        guard level.isFinite else { return nil }
+        let s = min(1.0, max(0.0, level))
+        guard s > 0.001 else { return nil }
+        let minCutoff = 6.5 * pow(0.6 / 6.5, s)
+        let beta = 0.14 * pow(0.004 / 0.14, s)
+        return OneEuroFilter2D(minCutoff: minCutoff, beta: beta, dCutoff: 1.0)
+    }
+
     mutating func reset() {
         lastTimestamp = nil
         prevX = 0.0

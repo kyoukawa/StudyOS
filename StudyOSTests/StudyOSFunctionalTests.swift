@@ -2267,4 +2267,355 @@ final class StudyOSFunctionalTests: XCTestCase {
             [s1.id, s2.id]
         )
     }
+
+    // MARK: - v2.5 Issue #2: Fountain Pen Stabilization & Persistence
+
+    func testFountainPenStabilizationZeroPassthroughDampeningAndPersistence() {
+        // 1. At 0% stabilization, no OneEuroFilter is created and raw Pencil input passes through untouched.
+        XCTAssertNil(OneEuroFilter2D.forStabilization(0.0))
+        let zeroTuning = StudyFountainPenTuning(
+            tipSharpness: 0.5,
+            pressureSensitivity: 0.5,
+            nibFlatness: .round,
+            stabilization: 0.0
+        )
+        var zeroFilter = StudyInkCanvasView.makePointFilter(for: .fountain, tuning: zeroTuning)
+        XCTAssertNil(zeroFilter)
+
+        let rawJitter: [CGPoint] = (0..<12).map { i in
+            CGPoint(x: CGFloat(i) * 8.0, y: 50.0 + (i % 2 == 0 ? 8.0 : -8.0))
+        }
+        for (idx, pt) in rawJitter.enumerated() {
+            let out = StudyInkCanvasView.filterInputPoint(pt, timestamp: Double(idx) * (1.0 / 60.0), filter: &zeroFilter)
+            XCTAssertEqual(out.x, pt.x, accuracy: 0.0001, "0% stabilization must preserve raw X without lag")
+            XCTAssertEqual(out.y, pt.y, accuracy: 0.0001, "0% stabilization must preserve raw Y without forced smoothing")
+        }
+
+        // 2. High stabilization creates a OneEuroFilter and strictly dampens high-frequency hand jitter.
+        let highTuning = StudyFountainPenTuning(
+            tipSharpness: 0.75,
+            pressureSensitivity: 0.80,
+            nibFlatness: .flat,
+            stabilization: 0.85
+        )
+        var highFilter = StudyInkCanvasView.makePointFilter(for: .fountain, tuning: highTuning)
+        XCTAssertNotNil(highFilter)
+
+        var filteredYs: [CGFloat] = []
+        for (idx, pt) in rawJitter.enumerated() {
+            let out = StudyInkCanvasView.filterInputPoint(pt, timestamp: Double(idx) * (1.0 / 60.0), filter: &highFilter)
+            filteredYs.append(out.y)
+        }
+        let rawOscillation = zip(rawJitter.dropFirst(), rawJitter).map { abs($0.y - $1.y) }.reduce(0, +) / CGFloat(rawJitter.count - 1)
+        let filteredOscillation = zip(filteredYs.dropFirst(), filteredYs).map { abs($0 - $1) }.reduce(0, +) / CGFloat(filteredYs.count - 1)
+        XCTAssertLessThan(filteredOscillation, rawOscillation * 0.65, "85% stabilization must meaningfully dampen alternating jitter")
+
+        // 3. Tip sharpness, pressure sensitivity, and nib flatness modulate computed fountain stroke width.
+        let lowForceWidth = StudyInkCanvasView.computeFountainWidth(baseWidth: 2.5, force: 0.2, azimuth: 0.0, speed: 200, tuning: highTuning)
+        let highForceWidth = StudyInkCanvasView.computeFountainWidth(baseWidth: 2.5, force: 0.95, azimuth: 0.0, speed: 200, tuning: highTuning)
+        XCTAssertGreaterThan(highForceWidth, lowForceWidth, "Higher pressure must produce wider fountain strokes")
+
+        let flatAngleA = StudyInkCanvasView.computeFountainWidth(baseWidth: 2.5, force: 0.6, azimuth: Float.pi * 0.25, speed: 200, tuning: highTuning)
+        let flatAngleB = StudyInkCanvasView.computeFountainWidth(baseWidth: 2.5, force: 0.6, azimuth: Float.pi * 0.75, speed: 200, tuning: highTuning)
+        XCTAssertGreaterThan(flatAngleA, flatAngleB, "Flat nib must vary stroke width by azimuth angle")
+
+        // 4. Stabilization and fountain tuning persist across launches via UserDefaults.
+        let suiteName = "studyos.test.fountain.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let storeA = StudyInkToolStore(userDefaults: defaults)
+        XCTAssertEqual(storeA.fountainPenTuning.stabilization, 0.0, accuracy: 0.0001)
+        storeA.setFountainStabilization(0.65)
+        storeA.setFountainTipSharpness(0.80)
+        storeA.setFountainPressureSensitivity(0.35)
+        storeA.setFountainNibFlatness(.slight)
+
+        let storeB = StudyInkToolStore(userDefaults: defaults)
+        XCTAssertEqual(storeB.fountainPenTuning.stabilization, 0.65, accuracy: 0.0001)
+        XCTAssertEqual(storeB.fountainPenTuning.tipSharpness, 0.80, accuracy: 0.0001)
+        XCTAssertEqual(storeB.fountainPenTuning.pressureSensitivity, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(storeB.fountainPenTuning.nibFlatness, .slight)
+
+        // 5. Stroke serialization format (SINK v2) remains completely unaffected.
+        let stroke = makeStroke(points: rawJitter, color: .black, brush: .fountain, width: 2.4)
+        let doc = StudyInkDocument(strokes: [stroke])
+        let encoded = StudyInkCodec.encode(doc)
+        XCTAssertEqual(StudyInkCodec.decodeStrict(encoded), doc)
+    }
+
+    // MARK: - v2.5 Issue #1: E-Ink Paper Reading Mode & Vector Export Exclusion
+
+    func testEInkReadingModeDesaturationWarmTintAndVectorExportExclusion() {
+        let suiteName = "studyos.test.eink.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        let previousRenderSnapshot = StudyEInkRenderState.shared.snapshot()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            StudyEInkRenderState.shared.update(
+                config: previousRenderSnapshot.config,
+                isDarkMode: previousRenderSnapshot.isDarkMode
+            )
+        }
+
+        // 1. Persistence & automatic nighttime / dark-mode warm tier progression.
+        let storeA = StudyEInkReadingStore(userDefaults: defaults)
+        storeA.setEnabled(true)
+        storeA.setPDFSaturation(0.25)
+        storeA.setWarmTier(.paper)
+        storeA.setAutoNightSwitch(true)
+        storeA.setPaperGrainEnabled(true)
+        storeA.setPaperGrainOpacity(0.045)
+
+        let storeB = StudyEInkReadingStore(userDefaults: defaults)
+        XCTAssertTrue(storeB.config.isEnabled)
+        XCTAssertEqual(storeB.config.pdfSaturation, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(storeB.config.warmTier, .paper)
+        XCTAssertTrue(storeB.config.autoNightSwitch)
+        XCTAssertTrue(storeB.config.paperGrainEnabled)
+        XCTAssertEqual(storeB.config.paperGrainOpacity, 0.045, accuracy: 0.0001)
+        XCTAssertEqual(storeB.config.resolvedWarmTier(isDarkMode: false, hour: 13), .paper)
+        XCTAssertEqual(storeB.config.resolvedWarmTier(isDarkMode: false, hour: 22), .sunset)
+        XCTAssertEqual(storeB.config.resolvedWarmTier(isDarkMode: true, hour: 13), .sunset)
+        XCTAssertNotNil(StudyEInkPaperGrainTexture.sharedImage)
+
+        // 2. Build a synthetic PDF with pure white paper and a vivid red square.
+        let pageRect = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let pdfData = UIGraphicsPDFRenderer(bounds: pageRect).pdfData { ctx in
+            ctx.beginPage()
+            UIColor.white.setFill()
+            ctx.fill(pageRect)
+            UIColor(red: 0.95, green: 0.05, blue: 0.05, alpha: 1.0).setFill()
+            ctx.fill(CGRect(x: 20, y: 20, width: 60, height: 60))
+        }
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("studyos-eink-src-\(UUID().uuidString.prefix(8)).pdf")
+        let exportedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("studyos-eink-out-\(UUID().uuidString.prefix(8)).pdf")
+        try? pdfData.write(to: sourceURL, options: .atomic)
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: exportedURL)
+        }
+
+        func renderPDFPage(_ page: PDFPage) -> UIImage {
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            fmt.opaque = true
+            return UIGraphicsImageRenderer(size: pageRect.size, format: fmt).image { ctx in
+                let cg = ctx.cgContext
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(pageRect)
+                cg.translateBy(x: 0, y: pageRect.height)
+                cg.scaleBy(x: 1, y: -1)
+                page.draw(with: .mediaBox, to: cg)
+            }
+        }
+
+        func sampleRGB(_ image: UIImage, x: Int, y: Int) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+            guard let cgImage = image.cgImage,
+                  let cropped = cgImage.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else {
+                return (0, 0, 0)
+            }
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let space = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return (0, 0, 0)
+            }
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return (CGFloat(pixel[0]) / 255.0, CGFloat(pixel[1]) / 255.0, CGFloat(pixel[2]) / 255.0)
+        }
+
+        // 3. Render with StudyEInkPDFPage under E-Ink grayscale + Amber warm tint + paper grain.
+        let eInkDelegate = StudyEInkPDFDocumentDelegate()
+        guard let liveDoc = PDFDocument(url: sourceURL) else {
+            XCTFail("Failed to load synthetic PDF")
+            return
+        }
+        liveDoc.delegate = eInkDelegate
+        guard let eInkPage = liveDoc.page(at: 0) else {
+            XCTFail("Synthetic PDF must have page 0")
+            return
+        }
+        XCTAssertTrue(eInkPage is StudyEInkPDFPage, "StudyEInkPDFDocumentDelegate must vend StudyEInkPDFPage")
+
+        StudyEInkRenderState.shared.update(
+            config: StudyEInkConfig(
+                isEnabled: true,
+                pdfSaturation: 0.0,
+                warmTier: .amber,
+                autoNightSwitch: false,
+                paperGrainEnabled: true,
+                paperGrainOpacity: 0.04
+            ),
+            isDarkMode: false
+        )
+
+        let eInkImage = renderPDFPage(eInkPage)
+        let eInkPaper = sampleRGB(eInkImage, x: 150, y: 150)
+        let eInkRedBox = sampleRGB(eInkImage, x: 50, y: 50)
+        XCTAssertGreaterThan(eInkPaper.r - eInkPaper.b, 0.15, "Amber eye-care overlay must warm white paper")
+        XCTAssertLessThan(eInkRedBox.r - eInkRedBox.b, 0.35, "0% saturation must desaturate the vivid red PDF square")
+
+        // 4. Vector PDF export while E-Ink is active must bypass desaturation, warm tint, and paper grain
+        //    while preserving vivid original-color InkEngine strokes.
+        let blueStroke = makeStroke(
+            points: [CGPoint(x: 110, y: 40), CGPoint(x: 170, y: 40)],
+            color: StudyColorRGBA(r: 0.05, g: 0.20, b: 0.95, a: 1.0),
+            brush: .ballpoint,
+            width: 10.0
+        )
+        let inkDoc = StudyInkDocument(strokes: [blueStroke])
+        guard let actualOut = StudyVectorPDFExporter.exportAnnotatedPDF(
+            sourcePDFURL: sourceURL,
+            outputURL: exportedURL,
+            pageIndices: [0],
+            inkProvider: { _ in inkDoc }
+        ),
+        let exportedDoc = PDFDocument(url: actualOut),
+        let exportedPage = exportedDoc.page(at: 0) else {
+            XCTFail("Vector PDF export must succeed while E-Ink mode is active")
+            return
+        }
+
+        let exportedImage = renderPDFPage(exportedPage)
+        let exportedPaper = sampleRGB(exportedImage, x: 150, y: 150)
+        let exportedRedBox = sampleRGB(exportedImage, x: 50, y: 50)
+        let exportedBlueInk = sampleRGB(exportedImage, x: 140, y: 40)
+
+        XCTAssertGreaterThan(exportedPaper.r, 0.97, "Exported paper must stay pure white (no warm tint/grain)")
+        XCTAssertGreaterThan(exportedPaper.g, 0.97)
+        XCTAssertGreaterThan(exportedPaper.b, 0.97)
+        XCTAssertGreaterThan(exportedRedBox.r - exportedRedBox.b, 0.70, "Exported PDF content must retain original color")
+        XCTAssertGreaterThan(exportedBlueInk.b - exportedBlueInk.r, 0.45, "Exported InkEngine stroke must retain original vivid blue")
+    }
+
+    // MARK: - v2.5 Issue #3: Icon-Grid Library Browser, Sorting, Favorites & Async PDF Thumbnails
+
+    func testLibraryBrowserSortingFavoritesPersistenceAndAsyncPDFThumbnail() async {
+        let suiteName = "studyos.test.library.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let pdfURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("studyos-thumb-\(UUID().uuidString.prefix(8)).pdf")
+        let pdfData = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 400)).pdfData { ctx in
+            ctx.beginPage()
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 30, y: 40, width: 240, height: 80))
+        }
+        try? pdfData.write(to: pdfURL, options: .atomic)
+        defer {
+            try? FileManager.default.removeItem(at: pdfURL)
+            DocumentThumbnailService.shared.clearCache()
+        }
+
+        let pdfNode = DocumentNode(
+            id: "01_Math/Lecture_B.pdf",
+            name: "Lecture_B.pdf",
+            url: pdfURL,
+            relativePath: "01_Math/Lecture_B.pdf",
+            logicalKey: "01_Math/Lecture_B",
+            kind: .pdf,
+            subject: .math,
+            fileSize: Int64(pdfData.count),
+            modifiedAt: baseDate.addingTimeInterval(300),
+            createdAt: baseDate.addingTimeInterval(100)
+        )
+        let mdNode = DocumentNode(
+            id: "01_Math/Alpha_Notes.md",
+            name: "Alpha_Notes.md",
+            url: pdfURL,
+            relativePath: "01_Math/Alpha_Notes.md",
+            logicalKey: "01_Math/Alpha_Notes",
+            kind: .markdown,
+            subject: .math,
+            fileSize: 512,
+            modifiedAt: baseDate.addingTimeInterval(600),
+            createdAt: baseDate.addingTimeInterval(50)
+        )
+        let folderNode = DocumentNode(
+            id: "01_Math",
+            name: "01_Math",
+            url: pdfURL.deletingLastPathComponent(),
+            relativePath: "01_Math",
+            logicalKey: "01_Math",
+            kind: .folder,
+            subject: .math,
+            fileSize: 0,
+            modifiedAt: baseDate.addingTimeInterval(100),
+            children: [pdfNode, mdNode],
+            createdAt: baseDate
+        )
+
+        // 1. Default layout is icon grid; layout, sort field/order, favorites, and folder color persist across launches.
+        let storeA = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
+        XCTAssertEqual(storeA.libraryLayoutMode, .grid)
+        XCTAssertEqual(storeA.librarySortField, .modifiedAt)
+        XCTAssertEqual(storeA.librarySortOrder, .descending)
+
+        storeA.setLibraryLayoutMode(.list)
+        storeA.selectLibrarySortField(.name)
+        XCTAssertEqual(storeA.librarySortField, .name)
+        XCTAssertEqual(storeA.librarySortOrder, .ascending)
+        storeA.selectLibrarySortField(.name)
+        XCTAssertEqual(storeA.librarySortOrder, .descending, "Tapping the active sort field must flip asc/desc")
+
+        XCTAssertTrue(storeA.toggleFavorite(folderNode))
+        XCTAssertTrue(storeA.toggleFavorite(pdfNode))
+        XCTAssertTrue(storeA.isFavorite(folderNode))
+        XCTAssertTrue(storeA.isFavorite(pdfNode))
+        storeA.setFolderColor(.sage, for: folderNode)
+
+        let storeB = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
+        XCTAssertEqual(storeB.libraryLayoutMode, .list)
+        XCTAssertEqual(storeB.librarySortField, .name)
+        XCTAssertEqual(storeB.librarySortOrder, .descending)
+        XCTAssertTrue(storeB.isFavorite(folderNode))
+        XCTAssertTrue(storeB.isFavorite(pdfNode))
+        XCTAssertEqual(storeB.folderColorPreset(for: folderNode), .sage)
+
+        // 2. Sorting rules across all 4 sort fields & recursive favorite collection.
+        let byNameAsc = LibraryBrowserLogic.sortedNodes([pdfNode, mdNode], by: .name, order: .ascending)
+        XCTAssertEqual(byNameAsc.map(\.name), ["Alpha_Notes.md", "Lecture_B.pdf"])
+
+        let byCreatedDesc = LibraryBrowserLogic.sortedNodes([pdfNode, mdNode], by: .createdAt, order: .descending)
+        XCTAssertEqual(byCreatedDesc.map(\.name), ["Lecture_B.pdf", "Alpha_Notes.md"])
+
+        let byModifiedDesc = LibraryBrowserLogic.sortedNodes([pdfNode, mdNode], by: .modifiedAt, order: .descending)
+        XCTAssertEqual(byModifiedDesc.map(\.name), ["Alpha_Notes.md", "Lecture_B.pdf"])
+
+        let byKindAsc = LibraryBrowserLogic.sortedNodes([mdNode, pdfNode, folderNode], by: .kind, order: .ascending)
+        XCTAssertEqual(byKindAsc.map(\.kind), [.folder, .pdf, .markdown])
+
+        let favs = LibraryBrowserLogic.favoriteNodes(in: [folderNode], favoriteKeys: storeB.favoriteItemKeys)
+        XCTAssertEqual(Set(favs.map(\.logicalKey)), [folderNode.logicalKey, pdfNode.logicalKey])
+
+        // 3. Off-main-thread PDF first-page thumbnail rendering & NSCache population.
+        DocumentThumbnailService.shared.clearCache()
+        XCTAssertNil(DocumentThumbnailService.shared.cachedThumbnail(for: pdfNode))
+        let renderedThumb = await DocumentThumbnailService.shared.loadThumbnail(for: pdfNode)
+        XCTAssertNotNil(renderedThumb, "PDF first-page thumbnail must render off-main-thread")
+        XCTAssertNotNil(DocumentThumbnailService.shared.cachedThumbnail(for: pdfNode), "Rendered thumbnail must be cached")
+    }
 }

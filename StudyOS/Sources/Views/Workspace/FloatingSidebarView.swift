@@ -2,14 +2,25 @@ import SwiftUI
 import UIKit
 
 enum SidebarTab: String, CaseIterable, Identifiable {
-    case library = "资料"
+    case documents = "文稿"
+    case favorites = "收藏夹"
     case bookmarks = "书签"
 
+    static let library: SidebarTab = .documents
+
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .documents: return "books.vertical"
+        case .favorites: return "star"
+        case .bookmarks: return "bookmark"
+        }
+    }
 }
 
-/// ReadOS-inspired floating Liquid Glass sidebar with subject filter chips,
-/// isolated from PDF canvas re-renders.
+/// Floating Goodnotes-inspired icon-grid & list library sidebar with color-coded folders,
+/// async PDF cover thumbnails, quick filters (`文稿` / `收藏夹` / `书签`), and view/sort popover.
 struct FloatingSidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var workspaceStore: WorkspaceStore
@@ -33,12 +44,62 @@ struct FloatingSidebarView: View {
     var onOpenInSplitPane: ((DocumentNode, Int?) -> Void)? = nil
     var onOpenInPane: ((DocumentNode, WorkspacePaneID, Int?) -> Void)? = nil
 
+    @State private var folderPathIDs: [String] = []
+    @State private var showSearchField: Bool = false
+    @State private var showViewSortPopover: Bool = false
+    @State private var isSelecting: Bool = false
+    @State private var selectedKeys: Set<String> = []
+
     private var isAnySyncing: Bool {
         googleDriveSync.isSyncing || kbSyncService.isSyncing
     }
 
     private var accentColor: Color {
         StudyDesign.accent(colorScheme)
+    }
+
+    private var currentFolderStack: [DocumentNode] {
+        var stack: [DocumentNode] = []
+        var level = workspaceStore.filteredNodes
+        for id in folderPathIDs {
+            if let match = level.first(where: { $0.id == id && $0.isDirectory }) {
+                stack.append(match)
+                level = match.children ?? []
+            } else {
+                break
+            }
+        }
+        return stack
+    }
+
+    private var displayedNodes: [DocumentNode] {
+        switch sidebarTab {
+        case .favorites:
+            return workspaceStore.filteredFavoriteNodes
+        case .bookmarks:
+            return []
+        case .documents:
+            let base: [DocumentNode]
+            if !workspaceStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                base = flattenAllNodes(workspaceStore.filteredNodes)
+            } else if let currentFolder = currentFolderStack.last {
+                base = currentFolder.children ?? []
+            } else {
+                base = workspaceStore.filteredNodes
+            }
+            return workspaceStore.sortedLibraryNodes(base)
+        }
+    }
+
+    private func flattenAllNodes(_ nodes: [DocumentNode]) -> [DocumentNode] {
+        var result: [DocumentNode] = []
+        for node in nodes {
+            result.append(node)
+            if let children = node.children {
+                result.append(contentsOf: flattenAllNodes(children))
+            }
+        }
+        return result
     }
 
     private var alertBanner: (icon: String, color: Color, text: String, dismiss: (() -> Void)?)? {
@@ -59,129 +120,234 @@ struct FloatingSidebarView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if let alert = alertBanner {
-                    Section {
-                        HStack(alignment: .top, spacing: StudyDesign.spacingS) {
-                            Image(systemName: alert.icon)
-                                .font(.caption)
-                                .foregroundStyle(alert.color)
-                                .padding(.top, 2)
-                            Text(alert.text)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                            Spacer(minLength: StudyDesign.spacingXS)
-                            if let dismiss = alert.dismiss {
-                                StudyIconButton(
-                                    systemImage: "xmark",
-                                    accessibilityLabel: "关闭提示",
-                                    size: 28,
-                                    action: dismiss
-                                )
-                            }
-                        }
-                        .padding(.vertical, StudyDesign.spacingXS)
-                    }
-                    .listRowBackground(StudyOSGlassListRowSurface())
+            VStack(spacing: 0) {
+                headerControlCard
+                    .padding(.horizontal, StudyDesign.spacingM)
+                    .padding(.top, StudyDesign.spacingS)
+                    .padding(.bottom, StudyDesign.spacingXS)
+
+                if showSearchField {
+                    searchBar
+                        .padding(.horizontal, StudyDesign.spacingM)
+                        .padding(.bottom, StudyDesign.spacingXS)
                 }
 
-                Section {
-                    HStack(spacing: StudyDesign.spacingXS) {
-                        Label(workspaceStore.mountedFolderName, systemImage: "folder")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer(minLength: StudyDesign.spacingXS)
+                if sidebarTab == .documents && !currentFolderStack.isEmpty && workspaceStore.searchQuery.isEmpty {
+                    breadcrumbBar
+                        .padding(.horizontal, StudyDesign.spacingM)
+                        .padding(.bottom, StudyDesign.spacingXS)
+                }
 
-                        if isAnySyncing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: StudyDesign.minTapTarget, height: StudyDesign.minTapTarget)
-                                .accessibilityLabel("同步中")
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+                        if let alert = alertBanner {
+                            alertBannerCard(alert)
+                                .padding(.horizontal, StudyDesign.spacingM)
+                        }
+
+                        if sidebarTab == .bookmarks {
+                            bookmarksContent
                         } else {
-                            StudyIconButton(
-                                systemImage: "arrow.triangle.2.circlepath",
-                                accessibilityLabel: "立即同步",
-                                size: 34,
-                                action: onTriggerSync
-                            )
+                            libraryGridOrListContent
                         }
-
-                        StudyIconButton(
-                            systemImage: "plus",
-                            accessibilityLabel: "导入文件",
-                            size: 34,
-                            action: onShowFileImporter
-                        )
-
-                        StudyIconButton(
-                            systemImage: "folder.badge.plus",
-                            accessibilityLabel: "挂载文件夹",
-                            size: 34,
-                            action: onShowFolderImporter
-                        )
                     }
-
-                    StudySegmentedPill(
-                        items: SidebarTab.allCases,
-                        selection: $sidebarTab,
-                        title: { tab in
-                            tab == .bookmarks ? "书签 (\(workspaceStore.bookmarks.count))" : tab.rawValue
-                        },
-                        systemImage: { tab in
-                            tab == .bookmarks ? "bookmark" : "books.vertical"
-                        }
-                    )
-
-                    subjectFilterStrip
+                    .padding(.vertical, StudyDesign.spacingS)
                 }
-                .listRowBackground(StudyOSGlassListRowSurface())
+                .refreshable { workspaceStore.rescanWorkspace() }
 
-                if sidebarTab == .bookmarks {
-                    bookmarksSection
+                if isSelecting {
+                    multiSelectActionBar
                 } else {
-                    librarySections
+                    syncFooter
                 }
             }
-            .listStyle(.sidebar)
-            .listRowSeparatorTint(StudyDesign.hairline(colorScheme))
-            .studyOSGlassSheetStyle()
-            .refreshable { workspaceStore.rescanWorkspace() }
-            .searchable(text: $workspaceStore.searchQuery, prompt: sidebarTab == .bookmarks ? "搜索书签" : "搜索讲义")
-            .safeAreaInset(edge: .bottom, spacing: 0) { syncFooter }
+            .background(StudyOSGlassCanvasBackground())
             .navigationTitle("StudyOS")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     StudyIconButton(
                         systemImage: "sidebar.left",
-                        accessibilityLabel: "收起侧边栏"
+                        accessibilityLabel: "收起侧边栏",
+                        size: 32
                     ) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                             isPresented = false
                         }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    StudyIconButton(
+                        systemImage: "magnifyingglass",
+                        isActive: showSearchField || !workspaceStore.searchQuery.isEmpty,
+                        accessibilityLabel: "搜索文稿",
+                        size: 32
+                    ) {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            showSearchField.toggle()
+                            if !showSearchField {
+                                workspaceStore.searchQuery = ""
+                            }
+                        }
+                    }
+
+                    StudyIconButton(
+                        systemImage: workspaceStore.libraryLayoutMode == .grid ? "square.grid.2x2" : "list.bullet",
+                        isActive: showViewSortPopover || isSelecting,
+                        accessibilityLabel: "视图与排序菜单",
+                        size: 32
+                    ) {
+                        showViewSortPopover = true
+                    }
+                    .popover(isPresented: $showViewSortPopover, arrowEdge: .top) {
+                        LibraryViewSortPopover(
+                            workspaceStore: workspaceStore,
+                            isSelecting: $isSelecting,
+                            onDismiss: { showViewSortPopover = false }
+                        )
+                        .presentationCompactAdaptation(.popover)
+                        .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
+                    }
+
                     StudyIconButton(
                         systemImage: "gearshape",
                         accessibilityLabel: "设置",
+                        size: 32,
                         action: onShowSettings
                     )
                 }
             }
         }
-        .frame(width: 328)
+        .frame(width: 344)
         .clipShape(RoundedRectangle(cornerRadius: StudyDesign.panelRadius, style: .continuous))
         .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
         .padding(.leading, StudyDesign.spacingM)
         .padding(.vertical, StudyDesign.spacingM)
     }
 
+    private var headerControlCard: some View {
+        VStack(spacing: StudyDesign.spacingS) {
+            HStack(spacing: StudyDesign.spacingXS) {
+                Label(workspaceStore.mountedFolderName, systemImage: "folder")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: StudyDesign.spacingXS)
+
+                if isAnySyncing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 34, height: 34)
+                        .accessibilityLabel("同步中")
+                } else {
+                    StudyIconButton(
+                        systemImage: "arrow.triangle.2.circlepath",
+                        accessibilityLabel: "立即同步",
+                        size: 30,
+                        action: onTriggerSync
+                    )
+                }
+
+                StudyIconButton(
+                    systemImage: "plus",
+                    accessibilityLabel: "导入文件",
+                    size: 30,
+                    action: onShowFileImporter
+                )
+
+                StudyIconButton(
+                    systemImage: "folder.badge.plus",
+                    accessibilityLabel: "挂载文件夹",
+                    size: 30,
+                    action: onShowFolderImporter
+                )
+            }
+
+            StudySegmentedPill(
+                items: SidebarTab.allCases,
+                selection: $sidebarTab,
+                title: { tab in
+                    switch tab {
+                    case .documents: return "文稿"
+                    case .favorites: return "收藏夹"
+                    case .bookmarks: return "书签(\(workspaceStore.bookmarks.count))"
+                    }
+                },
+                systemImage: { tab in tab.systemImage },
+                compact: true
+            )
+
+            subjectFilterStrip
+        }
+        .padding(StudyDesign.spacingS)
+        .background(StudyOSGlassListRowSurface())
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField(sidebarTab == .bookmarks ? "搜索书签" : "搜索文稿或文件夹", text: $workspaceStore.searchQuery)
+                .font(.footnote)
+                .textFieldStyle(.plain)
+            if !workspaceStore.searchQuery.isEmpty {
+                Button {
+                    workspaceStore.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(StudyDesign.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+        )
+    }
+
+    private var breadcrumbBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        folderPathIDs.removeAll()
+                    }
+                } label: {
+                    Label("全部文稿", systemImage: "chevron.left")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(accentColor)
+                }
+                .buttonStyle(.plain)
+
+                ForEach(Array(currentFolderStack.enumerated()), id: \.element.id) { idx, folder in
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            folderPathIDs = Array(folderPathIDs.prefix(idx + 1))
+                        }
+                    } label: {
+                        Text(folder.name)
+                            .font(.caption.weight(idx == currentFolderStack.count - 1 ? .semibold : .medium))
+                            .foregroundStyle(idx == currentFolderStack.count - 1 ? Color.primary : accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
     private var subjectFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: StudyDesign.spacingS - 2) {
+            HStack(spacing: 6) {
                 filterChip(title: "全部", subject: nil)
                 ForEach(SubjectTag.allCases.filter { $0 != .other }) { subject in
                     filterChip(title: subject.shortName, subject: subject)
@@ -189,7 +355,6 @@ struct FloatingSidebarView: View {
             }
             .padding(.vertical, 2)
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
     }
 
     private func filterChip(title: String, subject: SubjectTag?) -> some View {
@@ -197,13 +362,14 @@ struct FloatingSidebarView: View {
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
                 workspaceStore.selectedSubjectFilter = subject
+                folderPathIDs.removeAll()
             }
         } label: {
             Text(title)
                 .font(.caption.weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.82))
-                .padding(.horizontal, StudyDesign.spacingM)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .background(
                     isSelected ? accentColor : StudyDesign.mutedFill(colorScheme),
                     in: Capsule(style: .continuous)
@@ -215,22 +381,225 @@ struct FloatingSidebarView: View {
                             lineWidth: StudyDesign.hairlineWidth
                         )
                 )
-                .frame(minHeight: StudyDesign.minTapTarget)
-                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private var bookmarksSection: some View {
-        Section("已收藏") {
-            if workspaceStore.filteredBookmarks.isEmpty {
-                ContentUnavailableView(
-                    "暂无书签",
-                    systemImage: "bookmark",
-                    description: Text("阅读时点右上角书签即可收藏错题页。")
+    private func alertBannerCard(_ alert: (icon: String, color: Color, text: String, dismiss: (() -> Void)?)) -> some View {
+        HStack(alignment: .top, spacing: StudyDesign.spacingS) {
+            Image(systemName: alert.icon)
+                .font(.caption)
+                .foregroundStyle(alert.color)
+                .padding(.top, 2)
+            Text(alert.text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: StudyDesign.spacingXS)
+            if let dismiss = alert.dismiss {
+                StudyIconButton(
+                    systemImage: "xmark",
+                    accessibilityLabel: "关闭提示",
+                    size: 26,
+                    action: dismiss
                 )
-            } else {
+            }
+        }
+        .padding(StudyDesign.spacingS)
+        .background(StudyOSGlassListRowSurface())
+    }
+
+    @ViewBuilder
+    private var libraryGridOrListContent: some View {
+        if sidebarTab == .documents
+            && folderPathIDs.isEmpty
+            && !workspaceStore.recents.isEmpty
+            && workspaceStore.searchQuery.isEmpty
+            && workspaceStore.selectedSubjectFilter == nil {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("最近打开")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, StudyDesign.spacingM)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: StudyDesign.spacingS) {
+                        ForEach(workspaceStore.recents.prefix(4)) { entry in
+                            let resolvedKey = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
+                            let matchedNode = workspaceStore.findDocumentNode(logicalKey: resolvedKey)
+                            Button {
+                                if let matchedNode, let onOpenInFocusedPane {
+                                    onOpenInFocusedPane(matchedNode, entry.lastPageIndex)
+                                } else {
+                                    workspaceStore.openRecent(entry)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
+                                        .font(.caption)
+                                        .foregroundStyle(accentColor)
+                                    Text(entry.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 120, alignment: .leading)
+                                    Text("P.\(entry.lastPageIndex + 1)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(StudyOSGlassListRowSurface())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, StudyDesign.spacingM)
+                }
+            }
+        }
+
+        if displayedNodes.isEmpty {
+            ContentUnavailableView(
+                sidebarTab == .favorites ? "收藏夹为空" : "暂无资料",
+                systemImage: sidebarTab == .favorites ? "star" : "doc",
+                description: Text(
+                    sidebarTab == .favorites
+                        ? "点按文稿或文件夹右上角的星标即可加入收藏夹。"
+                        : "请导入讲义或挂载包含 PDF / HTML / TeX 的文件夹。"
+                )
+            )
+            .padding(.top, 24)
+        } else if workspaceStore.libraryLayoutMode == .grid {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: StudyDesign.spacingS),
+                    GridItem(.flexible(), spacing: StudyDesign.spacingS)
+                ],
+                spacing: StudyDesign.spacingM
+            ) {
+                ForEach(displayedNodes) { node in
+                    sidebarGridCell(for: node)
+                }
+            }
+            .padding(.horizontal, StudyDesign.spacingM)
+        } else {
+            LazyVStack(spacing: 4) {
+                ForEach(displayedNodes) { node in
+                    sidebarListCell(for: node)
+                }
+            }
+            .padding(.horizontal, StudyDesign.spacingS)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarGridCell(for node: DocumentNode) -> some View {
+        let isFav = workspaceStore.isFavorite(node)
+        let isFocusedDoc = (focusedDocumentKey ?? workspaceStore.selectedDocument?.logicalKey) == node.logicalKey
+        let isSelected = selectedKeys.contains(node.logicalKey)
+
+        if node.isDirectory {
+            LibraryFolderTile(
+                node: node,
+                colorPreset: workspaceStore.folderColorPreset(for: node),
+                isFavorite: isFav,
+                isSelecting: isSelecting,
+                isSelected: isSelected,
+                compact: true,
+                onOpen: {
+                    if isSelecting {
+                        toggleSelection(for: node)
+                    } else {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            sidebarTab = .documents
+                            folderPathIDs.append(node.id)
+                        }
+                    }
+                },
+                onToggleFavorite: {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        workspaceStore.toggleFavorite(node)
+                    }
+                },
+                onChangeColor: { preset in
+                    workspaceStore.setFolderColor(preset, for: node)
+                }
+            )
+        } else {
+            LibraryDocumentCard(
+                node: node,
+                isFavorite: isFav,
+                isActiveDocument: isFocusedDoc,
+                paneBadge: paneBadgeText(for: node.logicalKey),
+                statusDot: statusDot(for: node),
+                isSelecting: isSelecting,
+                isSelected: isSelected,
+                compact: true,
+                onOpen: {
+                    if isSelecting {
+                        toggleSelection(for: node)
+                    } else if let onOpenInFocusedPane {
+                        onOpenInFocusedPane(node, nil)
+                    } else {
+                        workspaceStore.openDocument(node)
+                    }
+                },
+                onOpenInSplit: onOpenInSplitPane.map { cb in { cb(node, nil) } },
+                onToggleFavorite: {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        workspaceStore.toggleFavorite(node)
+                    }
+                }
+            )
+        }
+    }
+
+    private func sidebarListCell(for node: DocumentNode) -> some View {
+        let isFocusedDoc = (focusedDocumentKey ?? workspaceStore.selectedDocument?.logicalKey) == node.logicalKey
+        return LibraryListItemRow(
+            node: node,
+            folderColor: workspaceStore.folderColorPreset(for: node),
+            isFavorite: workspaceStore.isFavorite(node),
+            isActiveDocument: isFocusedDoc,
+            paneBadge: paneBadgeText(for: node.logicalKey),
+            statusDot: statusDot(for: node),
+            isSelecting: isSelecting,
+            isSelected: selectedKeys.contains(node.logicalKey),
+            onOpen: {
+                if isSelecting {
+                    toggleSelection(for: node)
+                } else if node.isDirectory {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        sidebarTab = .documents
+                        folderPathIDs.append(node.id)
+                    }
+                } else if let onOpenInFocusedPane {
+                    onOpenInFocusedPane(node, nil)
+                } else {
+                    workspaceStore.openDocument(node)
+                }
+            },
+            onOpenInSplit: (!node.isDirectory ? onOpenInSplitPane.map { cb in { cb(node, nil) } } : nil),
+            onToggleFavorite: {
+                withAnimation(.snappy(duration: 0.18)) {
+                    workspaceStore.toggleFavorite(node)
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var bookmarksContent: some View {
+        if workspaceStore.filteredBookmarks.isEmpty {
+            ContentUnavailableView(
+                "暂无书签",
+                systemImage: "bookmark",
+                description: Text("阅读时点顶栏书签按钮即可收藏错题页。")
+            )
+            .padding(.top, 24)
+        } else {
+            LazyVStack(spacing: 6) {
                 ForEach(workspaceStore.filteredBookmarks) { item in
                     Button {
                         if let matchedNode = workspaceStore.findDocumentNode(logicalKey: item.stableKey),
@@ -246,7 +615,8 @@ struct FloatingSidebarView: View {
                         HStack(spacing: StudyDesign.spacingS) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.documentTitle)
-                                    .font(.subheadline)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 if !item.note.isEmpty {
                                     Text(item.note)
@@ -257,100 +627,82 @@ struct FloatingSidebarView: View {
                             }
                             Spacer(minLength: StudyDesign.spacingS)
                             Text(item.pageBadge)
-                                .font(.caption2.monospacedDigit())
+                                .font(.caption2.monospacedDigit().weight(.medium))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, StudyDesign.spacingS)
                                 .padding(.vertical, 3)
                                 .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
                         }
-                        .frame(minHeight: StudyDesign.minTapTarget)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, StudyDesign.spacingM)
+                        .padding(.vertical, 10)
+                        .background(StudyOSGlassListRowSurface())
                     }
                     .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            workspaceStore.deleteBookmark(id: item.id)
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
+                    .contextMenu {
                         Button {
                             onEditBookmark(item)
                         } label: {
-                            Label("备注", systemImage: "square.and.pencil")
+                            Label("编辑备注", systemImage: "square.and.pencil")
                         }
-                        .tint(accentColor)
+                        Button(role: .destructive) {
+                            workspaceStore.deleteBookmark(id: item.id)
+                        } label: {
+                            Label("删除书签", systemImage: "trash")
+                        }
                     }
-                    .listRowBackground(Color.clear)
                 }
             }
+            .padding(.horizontal, StudyDesign.spacingM)
         }
     }
 
-    @ViewBuilder
-    private var librarySections: some View {
-        if !workspaceStore.recents.isEmpty && workspaceStore.searchQuery.isEmpty && workspaceStore.selectedSubjectFilter == nil {
-            Section("最近") {
-                ForEach(workspaceStore.recents.prefix(4)) { entry in
-                    let resolvedKey = entry.documentKey ?? StableKeyBuilder.logicalKey(for: entry.relativePath)
-                    let matchedNode = workspaceStore.findDocumentNode(logicalKey: resolvedKey)
-                    HStack(spacing: 4) {
-                        Button {
-                            if let matchedNode, let onOpenInFocusedPane {
-                                onOpenInFocusedPane(matchedNode, entry.lastPageIndex)
-                            } else {
-                                workspaceStore.openRecent(entry)
-                            }
-                        } label: {
-                            HStack(spacing: StudyDesign.spacingS) {
-                                Label(entry.name, systemImage: (DocumentKind(rawValue: entry.kindRaw) ?? .other).iconName)
-                                    .font(.subheadline)
-                                    .lineLimit(1)
-                                Spacer(minLength: StudyDesign.spacingXS)
-                                Text("P.\(entry.lastPageIndex + 1)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
-                            }
-                            .frame(minHeight: StudyDesign.minTapTarget)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if let matchedNode, let onOpenInSplitPane {
-                            StudyIconButton(
-                                systemImage: "rectangle.split.2x1",
-                                accessibilityLabel: "在另一窗并排打开 \(entry.name)",
-                                size: 28
-                            ) {
-                                onOpenInSplitPane(matchedNode, entry.lastPageIndex)
-                            }
-                        }
-                    }
-                    .listRowBackground(Color.clear)
-                }
+    private var multiSelectActionBar: some View {
+        HStack(spacing: StudyDesign.spacingS) {
+            Text("已选 \(selectedKeys.count)")
+                .font(.caption.weight(.semibold))
+            Spacer()
+            Button {
+                workspaceStore.setFavorite(true, for: selectedKeys)
+                selectedKeys.removeAll()
+                isSelecting = false
+            } label: {
+                Label("标星", systemImage: "star.fill")
+                    .font(.caption2.weight(.semibold))
             }
+            .disabled(selectedKeys.isEmpty)
+
+            Button {
+                workspaceStore.setFavorite(false, for: selectedKeys)
+                selectedKeys.removeAll()
+                isSelecting = false
+            } label: {
+                Label("取消", systemImage: "star.slash")
+                    .font(.caption2)
+            }
+            .disabled(selectedKeys.isEmpty)
+
+            Button("完成") {
+                selectedKeys.removeAll()
+                isSelecting = false
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(accentColor)
         }
+        .padding(.horizontal, StudyDesign.spacingM)
+        .padding(.vertical, 10)
+        .background(StudyDesign.elevatedSurface(colorScheme))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(StudyDesign.hairline(colorScheme))
+                .frame(height: StudyDesign.hairlineWidth)
+        }
+    }
 
-        Section("资料库") {
-            if workspaceStore.filteredNodes.isEmpty {
-                ContentUnavailableView(
-                    "暂无资料",
-                    systemImage: "doc",
-                    description: Text("请挂载包含 PDF / HTML / TeX 的文件夹。")
-                )
-            } else {
-                OutlineGroup(workspaceStore.filteredNodes, children: \.children) { node in
-                    if node.isDirectory {
-                        Label(node.name, systemImage: "folder")
-                            .font(.subheadline)
-                            .frame(minHeight: StudyDesign.minTapTarget - 6, alignment: .leading)
-                    } else {
-                        documentRow(for: node)
-                    }
-                }
-            }
+    private func toggleSelection(for node: DocumentNode) {
+        if selectedKeys.contains(node.logicalKey) {
+            selectedKeys.remove(node.logicalKey)
+        } else {
+            selectedKeys.insert(node.logicalKey)
         }
     }
 
@@ -364,122 +716,13 @@ struct FloatingSidebarView: View {
         return nil
     }
 
-    private func documentRow(for node: DocumentNode) -> some View {
-        let isFocusedDoc = (focusedDocumentKey ?? workspaceStore.selectedDocument?.logicalKey) == node.logicalKey
+    private func statusDot(for node: DocumentNode) -> StudyStatusDot.State? {
+        guard !node.isDirectory else { return nil }
         let normPath = node.relativePath.precomposedStringWithCanonicalMapping
-        let paneTag = paneBadgeText(for: node.logicalKey)
-        let rowStatus: StudyStatusDot.State? = {
-            if googleDriveSync.uploadingDocumentPaths.contains(normPath) { return .syncing }
-            if offlineQueue.entriesByPath[normPath] != nil { return .pending }
-            if node.isRecentlyUpdated { return .updated }
-            return nil
-        }()
-
-        return HStack(spacing: 2) {
-            Button {
-                if let onOpenInFocusedPane {
-                    onOpenInFocusedPane(node, nil)
-                } else {
-                    workspaceStore.openDocument(node)
-                }
-            } label: {
-                HStack(spacing: StudyDesign.spacingS - 2) {
-                    Label(node.name, systemImage: node.kind.iconName)
-                        .font(.subheadline.weight(isFocusedDoc ? .semibold : .regular))
-                        .foregroundStyle(isFocusedDoc ? accentColor : Color.primary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: StudyDesign.spacingXS)
-
-                    if let paneTag {
-                        Text(paneTag)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
-                            .accessibilityLabel("已在\(paneTag)窗打开")
-                    }
-
-                    if let rowStatus {
-                        StudyStatusDot(state: rowStatus, size: 6)
-                            .accessibilityLabel(statusAccessibilityLabel(rowStatus))
-                    }
-                }
-                .padding(.leading, StudyDesign.spacingS)
-                .padding(.trailing, 4)
-                .padding(.vertical, StudyDesign.spacingXS)
-                .frame(minHeight: StudyDesign.minTapTarget)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if let onOpenInSplitPane {
-                StudyIconButton(
-                    systemImage: "rectangle.split.2x1",
-                    accessibilityLabel: "在另一窗并排打开 \(node.name)",
-                    size: 28
-                ) {
-                    onOpenInSplitPane(node, nil)
-                }
-            }
-        }
-        .studyOSGlassSelection(isSelected: isFocusedDoc, cornerRadius: StudyDesign.controlRadius)
-        .contextMenu {
-            if isSplitActive, let onOpenInPane {
-                Button {
-                    onOpenInPane(node, .left, nil)
-                } label: {
-                    Label("在左窗打开", systemImage: "rectangle.lefthalf.inset.filled")
-                }
-
-                Button {
-                    onOpenInPane(node, .right, nil)
-                } label: {
-                    Label("在右窗打开", systemImage: "rectangle.righthalf.inset.filled")
-                }
-            } else {
-                Button {
-                    if let onOpenInFocusedPane {
-                        onOpenInFocusedPane(node, nil)
-                    } else {
-                        workspaceStore.openDocument(node)
-                    }
-                } label: {
-                    Label("在当前窗口打开", systemImage: "doc.text")
-                }
-
-                if let onOpenInSplitPane {
-                    Button {
-                        onOpenInSplitPane(node, nil)
-                    } label: {
-                        Label("并排分屏打开", systemImage: "rectangle.split.2x1")
-                    }
-                }
-            }
-
-            if UIApplication.shared.supportsMultipleScenes {
-                Button {
-                    StudyOSSceneActivity.requestNewWindow(
-                        for: node,
-                        pageIndex: workspaceStore.savedPageIndex(for: node.logicalKey)
-                    )
-                } label: {
-                    Label("在新系统窗口打开", systemImage: "macwindow.badge.plus")
-                }
-            }
-        }
-        .listRowBackground(Color.clear)
-    }
-
-    private func statusAccessibilityLabel(_ state: StudyStatusDot.State) -> String {
-        switch state {
-        case .syncing: return "上传中"
-        case .pending: return "待补传"
-        case .updated: return "最近更新"
-        case .error: return "同步异常"
-        case .idle: return "已同步"
-        }
+        if googleDriveSync.uploadingDocumentPaths.contains(normPath) { return .syncing }
+        if offlineQueue.entriesByPath[normPath] != nil { return .pending }
+        if node.isRecentlyUpdated { return .updated }
+        return nil
     }
 
     private var syncFooterState: (dot: StudyStatusDot.State, text: String) {

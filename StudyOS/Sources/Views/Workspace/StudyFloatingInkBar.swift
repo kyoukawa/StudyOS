@@ -47,6 +47,7 @@ final class StudyInkToolStore: ObservableObject {
         static let markerWidth = "studyos.ink.markerWidth.v2"
         static let eraserMode = "studyos.ink.eraserMode.v2"
         static let eraserRadius = "studyos.ink.eraserRadius.v2"
+        static let fountainPenTuning = "studyos.ink.fountainPenTuning.v1"
     }
 
     @Published var activeTool: StudyActiveTool
@@ -56,6 +57,7 @@ final class StudyInkToolStore: ObservableObject {
     @Published var markerWidth: CGFloat
     @Published var eraserMode: StudyEraserMode
     @Published var eraserRadius: CGFloat
+    @Published var fountainPenTuning: StudyFountainPenTuning
     @Published var canUndo: Bool = false
     @Published var canRedo: Bool = false
 
@@ -80,12 +82,14 @@ final class StudyInkToolStore: ObservableObject {
             range: Self.eraserRadiusRange,
             from: userDefaults
         )
+        let loadedFountainTuning = Self.loadFountainPenTuning(from: userDefaults)
 
         self.penPresets = loadedPresets
         self.markerColor = loadedMarkerColor
         self.markerWidth = loadedMarkerWidth
         self.eraserMode = loadedEraserMode
         self.eraserRadius = loadedEraserRadius
+        self.fountainPenTuning = loadedFountainTuning
         self.activeSlotIndex = 0
 
         let firstPreset = loadedPresets[0]
@@ -131,6 +135,34 @@ final class StudyInkToolStore: ObservableObject {
         if activeSlotIndex == index {
             activeTool = .pen(brush: updated.brush, colorRGBA: updated.color, width: updated.width)
         }
+    }
+
+    func setFountainStabilization(_ value: Double) {
+        var updated = fountainPenTuning
+        updated.stabilization = StudyFountainPenTuning.clamp01(value)
+        fountainPenTuning = updated
+        persistFountainPenTuning()
+    }
+
+    func setFountainTipSharpness(_ value: Double) {
+        var updated = fountainPenTuning
+        updated.tipSharpness = StudyFountainPenTuning.clamp01(value)
+        fountainPenTuning = updated
+        persistFountainPenTuning()
+    }
+
+    func setFountainPressureSensitivity(_ value: Double) {
+        var updated = fountainPenTuning
+        updated.pressureSensitivity = StudyFountainPenTuning.clamp01(value)
+        fountainPenTuning = updated
+        persistFountainPenTuning()
+    }
+
+    func setFountainNibFlatness(_ flatness: StudyNibFlatness) {
+        var updated = fountainPenTuning
+        updated.nibFlatness = flatness
+        fountainPenTuning = updated
+        persistFountainPenTuning()
     }
 
     func selectMarker(color: StudyColorRGBA? = nil, width: CGFloat? = nil) {
@@ -195,10 +227,12 @@ final class StudyInkToolStore: ObservableObject {
         markerWidth = 14.0
         eraserMode = .partial
         eraserRadius = 14.0
+        fountainPenTuning = .default
         lastDrawingSlotIndex = 0
 
         persistPenPresets()
         persistMarkerColor()
+        persistFountainPenTuning()
         userDefaults.set(Double(markerWidth), forKey: Keys.markerWidth)
         userDefaults.set(eraserMode.rawValue, forKey: Keys.eraserMode)
         userDefaults.set(Double(eraserRadius), forKey: Keys.eraserRadius)
@@ -233,6 +267,24 @@ final class StudyInkToolStore: ObservableObject {
     private func persistMarkerColor() {
         guard let data = try? JSONEncoder().encode(markerColor) else { return }
         userDefaults.set(data, forKey: Keys.markerColor)
+    }
+
+    private func persistFountainPenTuning() {
+        guard let data = try? JSONEncoder().encode(fountainPenTuning) else { return }
+        userDefaults.set(data, forKey: Keys.fountainPenTuning)
+    }
+
+    private static func loadFountainPenTuning(from defaults: UserDefaults) -> StudyFountainPenTuning {
+        guard let data = defaults.data(forKey: Keys.fountainPenTuning),
+              let decoded = try? JSONDecoder().decode(StudyFountainPenTuning.self, from: data) else {
+            return .default
+        }
+        return StudyFountainPenTuning(
+            tipSharpness: decoded.tipSharpness,
+            pressureSensitivity: decoded.pressureSensitivity,
+            nibFlatness: decoded.nibFlatness,
+            stabilization: decoded.stabilization
+        )
     }
 
     private static func loadPenPresets(from defaults: UserDefaults) -> [StudyPenPreset] {
@@ -653,9 +705,105 @@ struct StudyFloatingInkBar: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
+
+            if current.brush == .fountain {
+                Divider()
+                fountainPenTuningSection
+            }
         }
         .padding(StudyDesign.spacingL)
-        .frame(width: 272)
+        .frame(width: 288)
+    }
+
+    private var fountainPenTuningSection: some View {
+        let tuning = toolStore.fountainPenTuning
+        let accent = StudyDesign.accent(colorScheme)
+
+        return VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+            fountainTuningSliderRow(
+                title: "笔尖",
+                percent: Int((tuning.tipSharpness * 100.0).rounded()),
+                value: Binding<Double>(
+                    get: { toolStore.fountainPenTuning.tipSharpness },
+                    set: { toolStore.setFountainTipSharpness($0) }
+                ),
+                tint: accent
+            )
+
+            fountainTuningSliderRow(
+                title: "压力灵敏度",
+                percent: Int((tuning.pressureSensitivity * 100.0).rounded()),
+                value: Binding<Double>(
+                    get: { toolStore.fountainPenTuning.pressureSensitivity },
+                    set: { toolStore.setFountainPressureSensitivity($0) }
+                ),
+                tint: accent
+            )
+
+            HStack(spacing: StudyDesign.spacingS) {
+                Text("笔尖扁平度")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    ForEach(StudyNibFlatness.allCases) { flatness in
+                        let selected = tuning.nibFlatness == flatness
+                        Button {
+                            toolStore.setFountainNibFlatness(flatness)
+                        } label: {
+                            Text(flatness.displayTitle)
+                                .font(.caption2.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? accent : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? accent.opacity(0.14) : StudyDesign.mutedFill(colorScheme))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            fountainTuningSliderRow(
+                title: "画笔稳定性",
+                subtitle: tuning.stabilization <= 0.001 ? "原始无平滑" : nil,
+                percent: Int((tuning.stabilization * 100.0).rounded()),
+                value: Binding<Double>(
+                    get: { toolStore.fountainPenTuning.stabilization },
+                    set: { toolStore.setFountainStabilization($0) }
+                ),
+                tint: accent
+            )
+        }
+    }
+
+    private func fountainTuningSliderRow(
+        title: String,
+        subtitle: String? = nil,
+        percent: Int,
+        value: Binding<Double>,
+        tint: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Text("\(percent)%")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            Slider(value: value, in: 0.0...1.0, step: 0.01)
+                .tint(tint)
+        }
     }
 
     private var markerCustomizationPopover: some View {
