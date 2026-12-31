@@ -2585,7 +2585,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(storeA.toggleFavorite(pdfNode))
         XCTAssertTrue(storeA.isFavorite(folderNode))
         XCTAssertTrue(storeA.isFavorite(pdfNode))
-        storeA.setFolderColor(.sage, for: folderNode)
+        storeA.setFolderColor(.sageGreen, for: folderNode)
 
         let storeB = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
         XCTAssertEqual(storeB.libraryLayoutMode, .list)
@@ -2593,7 +2593,7 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(storeB.librarySortOrder, .descending)
         XCTAssertTrue(storeB.isFavorite(folderNode))
         XCTAssertTrue(storeB.isFavorite(pdfNode))
-        XCTAssertEqual(storeB.folderColorPreset(for: folderNode), .sage)
+        XCTAssertEqual(storeB.folderColorPreset(for: folderNode), .sageGreen)
 
         // 2. Sorting rules across all 4 sort fields & recursive favorite collection.
         let byNameAsc = LibraryBrowserLogic.sortedNodes([pdfNode, mdNode], by: .name, order: .ascending)
