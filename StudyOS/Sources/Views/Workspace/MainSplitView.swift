@@ -69,325 +69,349 @@ struct MainSplitView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            NavigationStack {
-                VStack(spacing: 0) {
-                    if !isChromeHidden {
-                        UnifiedReaderTopBar(
-                            workbench: workbench,
-                            pdfController: focusedPane.pdfController,
-                            toolStore: toolStore,
-                            isSidebarPresented: $isSidebarPresented,
-                            splitRatio: $sceneSplitRatio,
-                            showPairedTeXSource: focusedPane.showPairedTeXSource,
-                            pencilOnly: pencilOnly,
-                            onSplitSameDocument: { preferredRatio in
-                                triggerSameDocumentDualSplit(preferredRatio: preferredRatio)
-                            },
-                            onOpenDocumentInFocusedPane: { node, page in
-                                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
-                            },
-                            onShowFileImporter: {
-                                fileImportTargetPaneID = focusedPane.paneID
-                                showFileImporter = true
-                            },
-                            onAlignOtherPaneNextPage: {
-                                if let res = workbench.alignOtherPaneToNextPage(from: focusedPane.paneID) {
-                                    showToast("已在\(res.targetPaneID.label)对齐第 \(res.pageNumber) 页")
-                                    persistSceneSnapshot()
-                                }
-                            },
-                            onSwapSplitPanes: {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                    workbench.swapPanes()
-                                    sceneSplitRatio = SplitRatioAllocator.invert(sceneSplitRatio)
-                                }
-                                persistSceneSnapshot()
-                            },
-                            onCloseSplit: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                                    workbench.closePane(
-                                        workbench.focusedPaneID.opposite,
-                                        mergeTabsIntoRemaining: true,
-                                        workspaceStore: workspaceStore
-                                    )
-                                }
-                                loadPairedTeXIfNeeded()
-                                syncPlatformSnapshots()
-                                persistSceneSnapshot()
-                            },
-                            onShowNavigator: {
-                                navigatorPaneID = focusedPane.paneID
-                                navigatorInitialTab = .outline
-                                showNavigatorSheet = true
-                            },
-                            onToggleTeX: {
-                                focusedPane.showPairedTeXSource.toggle()
-                            },
-                            onTogglePencilOnly: {
-                                pencilOnly.toggle()
-                                showToast(pencilOnly ? "已切换仅 Pencil 书写" : "已切换手指 + Pencil 书写")
-                            },
-                            onShowEInkPopover: { showEInkPopover = true },
-                            onShowShiftPopover: { showShiftPopover = true },
-                            onClearPage: { showClearConfirm = true },
-                            onHideChrome: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                                    isChromeHidden = true
-                                }
-                            },
-                            onManualSync: { Task { await triggerOneClickSync() } },
-                            onShowSettings: { showSettings = true },
-                            onStartFocusSession: { minutes in
-                                startLiveFocusSession(durationMinutes: minutes)
-                            },
-                            onStopFocusSession: {
-                                liveActivity.stopFocusSession()
-                                showToast("已结束专注计时")
-                            },
-                            onCopyReference: { doc in
-                                copyCurrentPageReference(for: doc)
-                            },
-                            onCopyImage: copyCurrentPageImage,
-                            onShare: shareCurrentPage,
-                            onExportVectorPDF: exportFullVectorAnnotatedPDF,
-                            onShowInteractiveCard: { showInteractiveCardSheet = true },
-                            canRestoreClearedPage: activeDocument.map {
-                                $0.kind == .pdf && DrawingStore.shared.canRestoreClearedPage(
-                                    documentKey: $0.logicalKey,
-                                    pageIndex: focusedPane.currentPageIndex
-                                )
-                            } ?? false,
-                            onRestoreClearedPage: restoreClearedPageIfAvailable,
-                            onShowToast: showToast
-                        )
-                    }
+        lifecycleLayer
+    }
 
-                    ZStack(alignment: .bottom) {
-                        detailReader
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        ReaderChromeOverlay(
-                            pdfController: focusedPane.pdfController,
-                            toolStore: toolStore,
-                            isChromeHidden: $isChromeHidden,
-                            showThumbnailBar: showThumbnailBar,
-                            showPairedTeXSource: focusedPane.showPairedTeXSource,
-                            isPhoneAuxiliaryCoveringReader: isPhoneAuxiliaryActive,
-                            toastMessage: toastMessage,
-                            onShowToast: showToast
-                        )
+    private var lifecycleLayer: some View {
+        presentationsLayer
+            .onAppear(perform: handleOnAppear)
+            .onChange(of: colorScheme) { _, newScheme in
+                eInkStore.updateDarkMode(newScheme == .dark)
+            }
+            .onChange(of: scenePhase) { _, newPhase in handleScenePhase(newPhase) }
+            .onChange(of: backgroundAutoSync) { _, enabled in
+                if enabled {
+                    googleDriveSync.startNetworkMonitor(authService: googleDriveAuth, workspaceStore: workspaceStore)
+                } else {
+                    googleDriveSync.stopNetworkMonitor()
+                }
+            }
+            .onChange(of: googleDriveSync.isSyncing) { wasSyncing, isNow in
+                if wasSyncing && !isNow && googleDriveSync.isManualSyncActive && googleDriveSync.errorMessage == nil {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 2_200_000_000)
+                        guard !googleDriveSync.isSyncing, googleDriveSync.errorMessage == nil else { return }
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            googleDriveSync.statusMessage = nil
+                            googleDriveSync.isManualSyncActive = false
+                        }
                     }
                 }
-                .toolbar(.hidden, for: .navigationBar)
             }
-            .statusBarHidden(isChromeHidden)
+            .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
+                workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+            }
+            .onChange(of: workbench.focusedPaneID) { _, _ in
+                workbench.syncActiveContext(to: workspaceStore)
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            }
+            .onChange(of: sceneSplitRatio) { _, newRatio in
+                inspectorSplitRatio = SplitRatioAllocator.clamp(newRatio)
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.isSplitActive) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.auxiliaryHostPaneID) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onChange(of: workbench.auxiliaryMode) { _, _ in
+                persistSceneSnapshot()
+            }
+            .onChange(of: workspaceStore.bookmarks) { _, _ in
+                syncPlatformSnapshots(includeSpotlight: true)
+            }
+            .onChange(of: workspaceStore.rootNodes) { _, _ in
+                restoreSceneSnapshotIfNeeded()
+                refreshOpenTabsFromLibrary()
+                syncPlatformSnapshots(includeSpotlight: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .studyOSHandleDeepLink)) { note in
+                if let url = note.object as? URL {
+                    handleDeepLinkURL(url)
+                }
+            }
+    }
 
-            if isSidebarPresented {
-                Color.black.opacity(0.14)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                            isSidebarPresented = false
-                        }
-                    }
-                    .transition(.opacity)
-                    .zIndex(40)
-
-                FloatingSidebarView(
-                    sidebarTab: $sidebarTab,
-                    isPresented: $isSidebarPresented,
-                    onShowSettings: { showSettings = true },
-                    onShowFileImporter: {
-                        fileImportTargetPaneID = nil
-                        showFileImporter = true
-                    },
-                    onShowFolderImporter: { showFolderImporter = true },
-                    onEditBookmark: { item in
-                        bookmarkNoteDraft = item.note
-                        editingBookmark = item
-                    },
-                    onTriggerSync: { Task { await triggerOneClickSync() } },
-                    isSplitActive: workbench.isShowingDualDocuments,
-                    leftDocumentKey: workbench.leftPane.selectedDocument?.logicalKey,
-                    rightDocumentKey: workbench.rightPane.selectedDocument?.logicalKey,
-                    focusedDocumentKey: focusedPane.selectedDocument?.logicalKey,
-                    onOpenInFocusedPane: { node, page in
-                        openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
-                            isSidebarPresented = false
-                        }
-                    },
-                    onOpenInSplitPane: { node, page in
-                        var targetID: WorkspacePaneID = .right
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
-                        }
-                        loadPairedTeXIfNeeded()
+    private var presentationsLayer: some View {
+        rootContent
+            .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $showInteractiveCardSheet) {
+                InteractiveCardSheet(
+                    documentTitle: activeDocument?.name ?? "StudyOS",
+                    documentKey: activeDocument?.logicalKey,
+                    pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
+                )
+            }
+            .sheet(isPresented: $showNavigatorSheet) {
+                let navPane = workbench.pane(for: navigatorPaneID)
+                PDFUnifiedNavigationSheet(
+                    initialTab: navigatorInitialTab,
+                    document: navPane.pdfController.currentDocument,
+                    documentKey: navPane.selectedDocument?.logicalKey ?? "",
+                    documentNode: navPane.selectedDocument,
+                    outlineNodes: navPane.pdfController.outlineNodes,
+                    texOutline: pairedTeXOutline,
+                    totalPages: max(navPane.currentTotalPages, workspaceStore.activeContext.totalPages),
+                    currentPageIndex: navPane.currentPageIndex,
+                    pdfController: navPane.pdfController,
+                    onSelectDestination: { navPane.pdfController.goToDestination($0) },
+                    onSelectPage: { navPane.jumpToPage($0) },
+                    onDismiss: { showNavigatorSheet = false }
+                )
+            }
+            .popover(isPresented: $showEInkPopover) {
+                EInkReadingPopover(store: eInkStore)
+                    .presentationCompactAdaptation(.popover)
+                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
+            }
+            .popover(isPresented: $showShiftPopover) {
+                ShiftPagesPopover(onShift: shiftAnnotations)
+                    .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
+            }
+            .sheet(item: $editingBookmark) { item in
+                BookmarkNoteSheet(
+                    item: item,
+                    noteText: $bookmarkNoteDraft,
+                    onSave: {
+                        workspaceStore.updateBookmarkNote(id: item.id, note: bookmarkNoteDraft)
+                        editingBookmark = nil
                         syncPlatformSnapshots()
-                        persistSceneSnapshot()
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
-                            isSidebarPresented = false
-                        }
-                        showToast("已在\(targetID.label)并排打开：\(node.name)")
                     },
-                    onOpenInPane: { node, paneID, page in
-                        openDocumentInPane(node, paneID: paneID, atPage: page)
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
-                            isSidebarPresented = false
+                    onCancel: { editingBookmark = nil }
+                )
+            }
+            .confirmationDialog("清空当前窗口本页手写批注？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+                Button("清空本页", role: .destructive) { focusedPane.pdfController.clearPage() }
+                Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showFolderImporter) {
+                FolderDocumentPicker(
+                    onPick: { url in
+                        showFolderImporter = false
+                        workbench.resetAllPanes()
+                        workspaceStore.mountFolder(url: url)
+                    },
+                    onCancel: { showFolderImporter = false }
+                )
+            }
+            .sheet(isPresented: $showFileImporter) {
+                FileDocumentPicker(
+                    onPick: { url in
+                        let targetPane = fileImportTargetPaneID
+                        fileImportTargetPaneID = nil
+                        showFileImporter = false
+                        Task { @MainActor in
+                            do {
+                                if let node = try await workspaceStore.importDocument(from: url) {
+                                    openDocumentInPane(node, paneID: targetPane ?? focusedPane.paneID, atPage: 0)
+                                    showToast("已导入：\(node.name)")
+                                }
+                            } catch {
+                                workspaceStore.errorBanner = "导入文件失败：\(error.localizedDescription)"
+                            }
                         }
-                        showToast("已在\(paneID.label)打开：\(node.name)")
+                    },
+                    onCancel: {
+                        fileImportTargetPaneID = nil
+                        showFileImporter = false
                     }
                 )
-                .transition(.move(edge: .leading).combined(with: .opacity))
-                .zIndex(41)
+            }
+    }
+
+    private var rootContent: some View {
+        ZStack(alignment: .leading) {
+            primaryNavigationStack
+            if isSidebarPresented {
+                sidebarOverlay
             }
         }
-        .sheet(isPresented: $showSettings) { SettingsView() }
-        .sheet(isPresented: $showInteractiveCardSheet) {
-            InteractiveCardSheet(
-                documentTitle: activeDocument?.name ?? "StudyOS",
-                documentKey: activeDocument?.logicalKey,
-                pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
-            )
-        }
-        .sheet(isPresented: $showNavigatorSheet) {
-            let navPane = workbench.pane(for: navigatorPaneID)
-            PDFUnifiedNavigationSheet(
-                initialTab: navigatorInitialTab,
-                document: navPane.pdfController.currentDocument,
-                documentKey: navPane.selectedDocument?.logicalKey ?? "",
-                documentNode: navPane.selectedDocument,
-                outlineNodes: navPane.pdfController.outlineNodes,
-                texOutline: pairedTeXOutline,
-                totalPages: max(navPane.currentTotalPages, workspaceStore.activeContext.totalPages),
-                currentPageIndex: navPane.currentPageIndex,
-                pdfController: navPane.pdfController,
-                onSelectDestination: { navPane.pdfController.goToDestination($0) },
-                onSelectPage: { navPane.jumpToPage($0) },
-                onDismiss: { showNavigatorSheet = false }
-            )
-        }
-        .popover(isPresented: $showEInkPopover) {
-            EInkReadingPopover(store: eInkStore)
-                .presentationCompactAdaptation(.popover)
-                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
-        }
-        .popover(isPresented: $showShiftPopover) {
-            ShiftPagesPopover(onShift: shiftAnnotations)
-                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
-        }
-        .sheet(item: $editingBookmark) { item in
-            BookmarkNoteSheet(
-                item: item,
-                noteText: $bookmarkNoteDraft,
-                onSave: {
-                    workspaceStore.updateBookmarkNote(id: item.id, note: bookmarkNoteDraft)
-                    editingBookmark = nil
-                    syncPlatformSnapshots()
-                },
-                onCancel: { editingBookmark = nil }
-            )
-        }
-        .confirmationDialog("清空当前窗口本页手写批注？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("清空本页", role: .destructive) { focusedPane.pdfController.clearPage() }
-            Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $showFolderImporter) {
-            FolderDocumentPicker(
-                onPick: { url in
-                    showFolderImporter = false
-                    workbench.resetAllPanes()
-                    workspaceStore.mountFolder(url: url)
-                },
-                onCancel: { showFolderImporter = false }
-            )
-        }
-        .sheet(isPresented: $showFileImporter) {
-            FileDocumentPicker(
-                onPick: { url in
-                    let targetPane = fileImportTargetPaneID
-                    fileImportTargetPaneID = nil
-                    showFileImporter = false
-                    Task { @MainActor in
-                        do {
-                            if let node = try await workspaceStore.importDocument(from: url) {
-                                openDocumentInPane(node, paneID: targetPane ?? focusedPane.paneID, atPage: 0)
-                                showToast("已导入：\(node.name)")
-                            }
-                        } catch {
-                            workspaceStore.errorBanner = "导入文件失败：\(error.localizedDescription)"
-                        }
-                    }
-                },
-                onCancel: {
-                    fileImportTargetPaneID = nil
-                    showFileImporter = false
+    }
+
+    private var primaryNavigationStack: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if !isChromeHidden {
+                    topBarView
                 }
-            )
-        }
-        .onAppear(perform: handleOnAppear)
-        .onChange(of: colorScheme) { _, newScheme in
-            eInkStore.updateDarkMode(newScheme == .dark)
-        }
-        .onChange(of: scenePhase) { _, newPhase in handleScenePhase(newPhase) }
-        .onChange(of: backgroundAutoSync) { _, enabled in
-            if enabled {
-                googleDriveSync.startNetworkMonitor(authService: googleDriveAuth, workspaceStore: workspaceStore)
-            } else {
-                googleDriveSync.stopNetworkMonitor()
-            }
-        }
-        .onChange(of: googleDriveSync.isSyncing) { wasSyncing, isNow in
-            if wasSyncing && !isNow && googleDriveSync.isManualSyncActive && googleDriveSync.errorMessage == nil {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 2_200_000_000)
-                    guard !googleDriveSync.isSyncing, googleDriveSync.errorMessage == nil else { return }
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        googleDriveSync.statusMessage = nil
-                        googleDriveSync.isManualSyncActive = false
-                    }
+
+                ZStack(alignment: .bottom) {
+                    detailReader
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    ReaderChromeOverlay(
+                        pdfController: focusedPane.pdfController,
+                        toolStore: toolStore,
+                        isChromeHidden: $isChromeHidden,
+                        showThumbnailBar: showThumbnailBar,
+                        showPairedTeXSource: focusedPane.showPairedTeXSource,
+                        isPhoneAuxiliaryCoveringReader: isPhoneAuxiliaryActive,
+                        toastMessage: toastMessage,
+                        onShowToast: showToast
+                    )
                 }
             }
+            .toolbar(.hidden, for: .navigationBar)
         }
-        .onChange(of: workspaceStore.selectedDocument?.id) { _, _ in
-            workbench.reconcileWithWorkspaceSelection(workspaceStore: workspaceStore)
-            loadPairedTeXIfNeeded()
-            syncPlatformSnapshots()
-        }
-        .onChange(of: workbench.focusedPaneID) { _, _ in
-            workbench.syncActiveContext(to: workspaceStore)
-            loadPairedTeXIfNeeded()
-            syncPlatformSnapshots()
-            persistSceneSnapshot()
-        }
-        .onChange(of: sceneSplitRatio) { _, newRatio in
-            inspectorSplitRatio = SplitRatioAllocator.clamp(newRatio)
-            persistSceneSnapshot()
-        }
-        .onChange(of: workbench.isSplitActive) { _, _ in
-            persistSceneSnapshot()
-        }
-        .onChange(of: workbench.auxiliaryHostPaneID) { _, _ in
-            persistSceneSnapshot()
-        }
-        .onChange(of: workbench.auxiliaryMode) { _, _ in
-            persistSceneSnapshot()
-        }
-        .onChange(of: workspaceStore.bookmarks) { _, _ in
-            syncPlatformSnapshots(includeSpotlight: true)
-        }
-        .onChange(of: workspaceStore.rootNodes) { _, _ in
-            restoreSceneSnapshotIfNeeded()
-            refreshOpenTabsFromLibrary()
-            syncPlatformSnapshots(includeSpotlight: true)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .studyOSHandleDeepLink)) { note in
-            if let url = note.object as? URL {
-                handleDeepLinkURL(url)
+        .statusBarHidden(isChromeHidden)
+    }
+
+    private var topBarView: some View {
+        UnifiedReaderTopBar(
+            workbench: workbench,
+            pdfController: focusedPane.pdfController,
+            toolStore: toolStore,
+            isSidebarPresented: $isSidebarPresented,
+            splitRatio: $sceneSplitRatio,
+            showPairedTeXSource: focusedPane.showPairedTeXSource,
+            pencilOnly: pencilOnly,
+            onSplitSameDocument: { preferredRatio in
+                triggerSameDocumentDualSplit(preferredRatio: preferredRatio)
+            },
+            onOpenDocumentInFocusedPane: { node, page in
+                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
+            },
+            onShowFileImporter: {
+                fileImportTargetPaneID = focusedPane.paneID
+                showFileImporter = true
+            },
+            onAlignOtherPaneNextPage: {
+                if let res = workbench.alignOtherPaneToNextPage(from: focusedPane.paneID) {
+                    showToast("已在\(res.targetPaneID.label)对齐第 \(res.pageNumber) 页")
+                    persistSceneSnapshot()
+                }
+            },
+            onSwapSplitPanes: {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                    workbench.swapPanes()
+                    sceneSplitRatio = SplitRatioAllocator.invert(sceneSplitRatio)
+                }
+                persistSceneSnapshot()
+            },
+            onCloseSplit: {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    workbench.closePane(
+                        workbench.focusedPaneID.opposite,
+                        mergeTabsIntoRemaining: true,
+                        workspaceStore: workspaceStore
+                    )
+                }
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+            },
+            onShowNavigator: {
+                navigatorPaneID = focusedPane.paneID
+                navigatorInitialTab = .outline
+                showNavigatorSheet = true
+            },
+            onToggleTeX: {
+                focusedPane.showPairedTeXSource.toggle()
+            },
+            onTogglePencilOnly: {
+                pencilOnly.toggle()
+                showToast(pencilOnly ? "已切换仅 Pencil 书写" : "已切换手指 + Pencil 书写")
+            },
+            onShowEInkPopover: { showEInkPopover = true },
+            onShowShiftPopover: { showShiftPopover = true },
+            onClearPage: { showClearConfirm = true },
+            onHideChrome: {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    isChromeHidden = true
+                }
+            },
+            onManualSync: { Task { await triggerOneClickSync() } },
+            onShowSettings: { showSettings = true },
+            onStartFocusSession: { minutes in
+                startLiveFocusSession(durationMinutes: minutes)
+            },
+            onStopFocusSession: {
+                liveActivity.stopFocusSession()
+                showToast("已结束专注计时")
+            },
+            onCopyReference: { doc in
+                copyCurrentPageReference(for: doc)
+            },
+            onCopyImage: copyCurrentPageImage,
+            onShare: shareCurrentPage,
+            onExportVectorPDF: exportFullVectorAnnotatedPDF,
+            onShowInteractiveCard: { showInteractiveCardSheet = true },
+            canRestoreClearedPage: activeDocument.map {
+                $0.kind == .pdf && DrawingStore.shared.canRestoreClearedPage(
+                    documentKey: $0.logicalKey,
+                    pageIndex: focusedPane.currentPageIndex
+                )
+            } ?? false,
+            onRestoreClearedPage: restoreClearedPageIfAvailable,
+            onShowToast: showToast
+        )
+    }
+
+    @ViewBuilder
+    private var sidebarOverlay: some View {
+        Color.black.opacity(0.14)
+            .ignoresSafeArea()
+            .onTapGesture {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    isSidebarPresented = false
+                }
             }
-        }
+            .transition(.opacity)
+            .zIndex(40)
+
+        FloatingSidebarView(
+            sidebarTab: $sidebarTab,
+            isPresented: $isSidebarPresented,
+            onShowSettings: { showSettings = true },
+            onShowFileImporter: {
+                fileImportTargetPaneID = nil
+                showFileImporter = true
+            },
+            onShowFolderImporter: { showFolderImporter = true },
+            onEditBookmark: { item in
+                bookmarkNoteDraft = item.note
+                editingBookmark = item
+            },
+            onTriggerSync: { Task { await triggerOneClickSync() } },
+            isSplitActive: workbench.isShowingDualDocuments,
+            leftDocumentKey: workbench.leftPane.selectedDocument?.logicalKey,
+            rightDocumentKey: workbench.rightPane.selectedDocument?.logicalKey,
+            focusedDocumentKey: focusedPane.selectedDocument?.logicalKey,
+            onOpenInFocusedPane: { node, page in
+                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                    isSidebarPresented = false
+                }
+            },
+            onOpenInSplitPane: { node, page in
+                var targetID: WorkspacePaneID = .right
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
+                }
+                loadPairedTeXIfNeeded()
+                syncPlatformSnapshots()
+                persistSceneSnapshot()
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                    isSidebarPresented = false
+                }
+                showToast("已在\(targetID.label)并排打开：\(node.name)")
+            },
+            onOpenInPane: { node, paneID, page in
+                openDocumentInPane(node, paneID: paneID, atPage: page)
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                    isSidebarPresented = false
+                }
+                showToast("已在\(paneID.label)打开：\(node.name)")
+            }
+        )
+        .transition(.move(edge: .leading).combined(with: .opacity))
+        .zIndex(41)
     }
 
     @ViewBuilder

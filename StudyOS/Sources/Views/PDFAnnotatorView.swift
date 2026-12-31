@@ -681,7 +681,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         }
 
         private static func invalidateSublayers(_ layer: CALayer) {
-            if layer is StudyOSInkTiledLayer { return }
+            if layer is StudyOSZeroFadeTiledLayer { return }
             layer.setNeedsDisplay()
             if let sublayers = layer.sublayers {
                 for child in sublayers {
