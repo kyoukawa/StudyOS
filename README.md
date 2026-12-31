@@ -56,8 +56,8 @@
 ### iPad / iPhone 安装（3 步完成）
 
 #### 第 1 步：下载最新 `.ipa` 安装包
-1. 打开本仓库顶部的 **Actions** 页面，点击最新一次绿色通过的 **`Build Unsigned IPA`**。
-2. 滚动到页面底部的 **Artifacts**，下载 **`StudyOS-unsigned-ipa`** 并解压，得到 `StudyOS-unsigned.ipa`。
+1. 打开 [**Releases（最新版本）**](https://github.com/kyoukawa/StudyOS/releases/latest) 页面。
+2. 直接下载附件中的 **`StudyOS-unsigned.ipa`**（免登录即可下载；如需体验未发布的最新开发构建，也可到 **Actions → `Build Unsigned IPA` → Artifacts** 获取）。
 
 #### 第 2 步：用电脑免费侧载到 iPad / iPhone（任选一种）
 - **Windows 电脑（推荐 Sideloadly）**：安装官网版 iTunes/iCloud 与 [Sideloadly](https://sideloadly.io/)，数据线连上 iPad，拖入 `StudyOS-unsigned.ipa` 输入个人 Apple ID 点击 Start 即可安装。
@@ -71,8 +71,8 @@
 3. 返回桌面点击 **StudyOS** 即可开始使用。
 
 ### Android 阅读端安装
-1. 打开本仓库顶部 **Actions** → 点击最新的绿色 **`Build Android Debug APK`**。
-2. 在底部 **Artifacts** 下载 **`StudyOS-reader-debug-apk`**，解压出 `.apk` 传到 Android 手机安装即可（详细配置见 [android/README.md](android/README.md)）。
+1. 打开 [**Releases（最新版本）**](https://github.com/kyoukawa/StudyOS/releases/latest) 页面，直接下载 **`StudyOS-Reader-debug.apk`**。
+2. 传到 Android 手机安装即可（详细配置见 [android/README.md](android/README.md)；最新开发构建也可在 **Actions → `Build Android Debug APK`** 下载）。
 
 ---
 
