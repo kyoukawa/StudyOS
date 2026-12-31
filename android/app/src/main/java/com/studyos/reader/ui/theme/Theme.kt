@@ -12,23 +12,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * ReadOS × X iOS 极简圆角低饱和色板（60-30-10，克制强调蓝 #2563EB，WCAG AA 高对比度）。
+ * StudyOS v2.5 Cross-Platform Unified 60-30-10 Palette (aligned 1:1 with iPadOS StudyDesign).
  */
 object StudyPalette {
-    val Accent = Color(0xFF2563EB)
-    val AccentDark = Color(0xFF60A5FA)
-    val Ink = Color(0xFF141619)
-    val Charcoal = Color(0xFF101215)
-    val PaperBackground = Color(0xFFF6F5F0)
-    val CanvasLight = Color(0xFFF5F6F8)
+    val Accent = Color(0xFF255480)          // Oxford Slate Blue (matches iPadOS Light)
+    val AccentDark = Color(0xFF64A2DC)      // Glacier Sky Cobalt (matches iPadOS Dark)
+    val HighlightAmber = Color(0xFFE5A93C)  // Highlight Behind Ink Amber
+    val Ink = Color(0xFF16181D)
+    val Charcoal = Color(0xFF15171B)        // Low-glare Dark Canvas (never #000000)
+    val PaperBackground = Color(0xFFFAF9F5) // Warm Reading Paper
+    val CanvasLight = Color(0xFFF3F4F7)
     val PureWhite = Color(0xFFFFFFFF)
-    val SoftGray = Color(0xFFECEEF2)
-    val SurfaceDark = Color(0xFF191C21)
-    val SurfaceVariantDark = Color(0xFF23272E)
-    val HairlineLight = Color(0xFFE2E6EC)
-    val HairlineDark = Color(0xFF2A2F38)
-    val MutedLight = Color(0xFF5D6673)
-    val MutedDark = Color(0xFF9CA3AF)
+    val SoftGray = Color(0xFFECEFF3)
+    val SurfaceDark = Color(0xFF1D2026)
+    val SurfaceVariantDark = Color(0xFF262A32)
+    val HairlineLight = Color(0xFFE5E8EE)
+    val HairlineDark = Color(0xFF2F343F)
+    val MutedLight = Color(0xFF5A6270)
+    val MutedDark = Color(0xFF9BA3B0)
 }
 
 private val LightColorScheme = lightColorScheme(

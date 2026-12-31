@@ -7,21 +7,15 @@ import WidgetKit
 
 private enum WidgetPalette {
     static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.36, green: 0.62, blue: 0.96)
-            : Color(red: 0.14, green: 0.39, blue: 0.78)
+        StudySharedPalette.accent(scheme)
     }
 
     static func paperBackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.11, green: 0.12, blue: 0.14)
-            : Color(red: 0.98, green: 0.98, blue: 0.97)
+        StudySharedPalette.paperSurface(scheme)
     }
 
     static func mutedSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.08)
-            : Color.black.opacity(0.045)
+        StudySharedPalette.mutedFill(scheme)
     }
 }
 
@@ -352,7 +346,7 @@ struct StudyFocusLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: StudyFocusActivityAttributes.self) { context in
             LockScreenFocusBannerView(context: context)
-                .activityBackgroundTint(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.88))
+                .activityBackgroundTint(StudySharedPalette.paperDark.opacity(0.90))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             let state = context.state
@@ -365,7 +359,7 @@ struct StudyFocusLiveActivityWidget: Widget {
                     HStack(spacing: 5) {
                         Image(systemName: "book.pages.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(red: 0.42, green: 0.68, blue: 0.98))
+                            .foregroundStyle(StudySharedPalette.accentDark)
                         Text(state.subjectShortName)
                             .font(.caption.weight(.semibold))
                     }
@@ -375,7 +369,7 @@ struct StudyFocusLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.trailing) {
                     focusTimerText(for: state)
                         .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(Color(red: 0.42, green: 0.68, blue: 0.98))
+                        .foregroundStyle(StudySharedPalette.accentDark)
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 74, alignment: .trailing)
                         .padding(.trailing, 4)
@@ -395,7 +389,7 @@ struct StudyFocusLiveActivityWidget: Widget {
 
                         HStack(spacing: 10) {
                             ProgressView(value: state.pageProgress)
-                                .tint(Color(red: 0.42, green: 0.68, blue: 0.98))
+                                .tint(StudySharedPalette.accentDark)
 
                             Button(intent: StopStudyFocusLiveActivityIntent()) {
                                 Text("结束")
@@ -414,20 +408,20 @@ struct StudyFocusLiveActivityWidget: Widget {
                 HStack(spacing: 4) {
                     Image(systemName: "book.pages.fill")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.42, green: 0.68, blue: 0.98))
+                        .foregroundStyle(StudySharedPalette.accentDark)
                     Text("P.\(state.currentPage)")
                         .font(.caption2.monospacedDigit().weight(.semibold))
                 }
             } compactTrailing: {
                 focusTimerText(for: state)
                     .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(Color(red: 0.42, green: 0.68, blue: 0.98))
+                    .foregroundStyle(StudySharedPalette.accentDark)
                     .multilineTextAlignment(.trailing)
                     .frame(maxWidth: 50)
             } minimal: {
                 Image(systemName: "timer")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.42, green: 0.68, blue: 0.98))
+                    .foregroundStyle(StudySharedPalette.accentDark)
             }
             .widgetURL(deepLink)
         }
@@ -447,7 +441,7 @@ private struct LockScreenFocusBannerView: View {
             HStack(spacing: 8) {
                 Label(context.attributes.sessionModeTitle, systemImage: "timer")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.45, green: 0.71, blue: 0.99))
+                    .foregroundStyle(StudySharedPalette.accentDark)
 
                 Text("· \(state.subjectShortName)")
                     .font(.caption.weight(.medium))
@@ -474,7 +468,7 @@ private struct LockScreenFocusBannerView: View {
                                 .foregroundStyle(.white.opacity(0.75))
                         }
                         ProgressView(value: state.pageProgress)
-                            .tint(Color(red: 0.45, green: 0.71, blue: 0.99))
+                            .tint(StudySharedPalette.accentDark)
                     }
                 }
 

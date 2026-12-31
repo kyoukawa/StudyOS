@@ -10,6 +10,7 @@ struct AILocatorMenuButton: View {
     let onShowInteractiveCard: () -> Void
     let onShare: () -> Void
     var onExportVectorPDF: (() -> Void)? = nil
+    var hasInteractiveCardBadge: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -37,6 +38,14 @@ struct AILocatorMenuButton: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(StudyDesign.accent(colorScheme))
+                .overlay(alignment: .topTrailing) {
+                    if hasInteractiveCardBadge {
+                        Circle()
+                            .fill(StudyDesign.highlightAmber)
+                            .frame(width: 5, height: 5)
+                            .offset(x: 3, y: -2)
+                    }
+                }
                 .frame(width: 34, height: 34)
                 .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
@@ -45,26 +54,22 @@ struct AILocatorMenuButton: View {
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
-        .accessibilityLabel("复制当前页定位并同步笔迹")
+        .accessibilityLabel(hasInteractiveCardBadge ? "复制当前页定位并同步笔迹（本页含离线交互卡片）" : "复制当前页定位并同步笔迹")
         .help("单击复制页码定位并同步笔迹，长按复制页图或打开交互卡片")
     }
 }
 
 struct MoreMenuButton: View {
     let doc: DocumentNode
-    let isBookmarked: Bool
     let isFocusActive: Bool
-    let activeAuxiliaryMode: WorkspaceInspectorMode
     let showPairedTeXSource: Bool
     let pencilOnly: Bool
     let isZoomLocked: Bool
     let isContinuousScroll: Bool
 
-    let onToggleBookmark: () -> Void
     let onStartFocus25: () -> Void
     let onStopFocus: () -> Void
     let onHideChrome: () -> Void
-    let onToggleAuxiliary: (WorkspaceInspectorMode) -> Void
     let onToggleTeX: () -> Void
     let onToggleScrollMode: () -> Void
     let onTogglePencilOnly: () -> Void
@@ -80,13 +85,6 @@ struct MoreMenuButton: View {
 
     var body: some View {
         Menu {
-            Button(action: onToggleBookmark) {
-                Label(
-                    isBookmarked ? "取消收藏本页" : "收藏本页",
-                    systemImage: isBookmarked ? "bookmark.slash" : "bookmark"
-                )
-            }
-
             if isFocusActive {
                 Button(action: onStopFocus) {
                     Label("结束灵动岛专注", systemImage: "timer.circle.fill")
@@ -99,15 +97,6 @@ struct MoreMenuButton: View {
 
             Button(action: onHideChrome) {
                 Label("专注全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-
-            Button {
-                onToggleAuxiliary(.scratchpad)
-            } label: {
-                Label(
-                    activeAuxiliaryMode == .scratchpad ? "收起演算草稿" : "演算草稿",
-                    systemImage: "square.and.pencil"
-                )
             }
 
             if doc.hasPairedTeX {

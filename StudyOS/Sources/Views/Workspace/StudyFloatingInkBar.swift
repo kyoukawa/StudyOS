@@ -448,6 +448,7 @@ struct StudyFloatingInkBar: View {
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
             penCustomizationPopover(for: preset)
                 .presentationCompactAdaptation(.popover)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
         }
     }
 
@@ -505,6 +506,7 @@ struct StudyFloatingInkBar: View {
         .popover(isPresented: $showMarkerPopover, arrowEdge: .bottom) {
             markerCustomizationPopover
                 .presentationCompactAdaptation(.popover)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
         }
     }
 
@@ -539,6 +541,7 @@ struct StudyFloatingInkBar: View {
         .popover(isPresented: $showEraserPopover, arrowEdge: .bottom) {
             eraserCustomizationPopover
                 .presentationCompactAdaptation(.popover)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
         }
     }
 

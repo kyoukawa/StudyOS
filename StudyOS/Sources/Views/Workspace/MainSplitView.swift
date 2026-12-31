@@ -243,7 +243,11 @@ struct MainSplitView: View {
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showInteractiveCardSheet) {
-            InteractiveCardSheet(documentTitle: activeDocument?.name ?? "StudyOS")
+            InteractiveCardSheet(
+                documentTitle: activeDocument?.name ?? "StudyOS",
+                documentKey: activeDocument?.logicalKey,
+                pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
+            )
         }
         .sheet(isPresented: $showNavigatorSheet) {
             let navPane = workbench.pane(for: navigatorPaneID)
@@ -264,6 +268,7 @@ struct MainSplitView: View {
         }
         .popover(isPresented: $showShiftPopover) {
             ShiftPagesPopover(onShift: shiftAnnotations)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
         }
         .sheet(item: $editingBookmark) { item in
             BookmarkNoteSheet(

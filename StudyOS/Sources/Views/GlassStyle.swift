@@ -1,71 +1,91 @@
 import SwiftUI
 
-/// Unified Apple Liquid Glass + X iOS minimalist rounded design primitives for StudyOS.
-/// Tuned for 120Hz iPadOS gestures: clean frosted materials for floating panels, sheets,
-/// capsules, and toolbars with crisp hairline rims and generous >=44pt touch targets.
-enum StudyOSGlassMetrics {
-    static let panelRadius: CGFloat = 24
-    static let cardRadius: CGFloat = 16
-    static let rowRadius: CGFloat = 14
-    static let chipRadius: CGFloat = 12
-    static let tabRadius: CGFloat = 10
-    static let barHorizontalPadding: CGFloat = 12
-    static let barVerticalPadding: CGFloat = 7
+/// StudyOS v2.5 Unified Design System (60-30-10 Low-Saturation Academic Minimalist Tokens).
+/// Consolidates legacy `StudyOSGlassMetrics` and `StudyDesign` into one token hierarchy:
+/// - Persistent reading chrome (48pt top bar, 36pt pane tab bar, 8pt split divider): zero blur, zero shadow, solid 0.75pt hairline.
+/// - Transient floating surfaces (sidebar, sheets, popovers, Zen capsule, toast HUD): clean `.thinMaterial` + single 0.75pt hairline + restrained elevation.
+enum StudyDesign {
+    // 8pt Grid Spacing Scale
+    static let spacingXS: CGFloat = 4
+    static let spacingS: CGFloat = 8
+    static let spacingM: CGFloat = 12
+    static let spacingL: CGFloat = 16
+    static let spacingXL: CGFloat = 24
+
+    // 4-Tier Continuous Corner Radius Scale
+    static let panelRadius: CGFloat = 20
+    static let cardRadius: CGFloat = 14
+    static let controlRadius: CGFloat = 10
+    static let hairlineWidth: CGFloat = 0.75
+
+    // Fixed Bar & Touch Ergonomics
+    static let topBarHeight: CGFloat = 48
+    static let paneTabBarHeight: CGFloat = 36 // Aligned 1:1 with MultiDocPaneTabHeader & DotGridScratchView 36pt header
+    static let splitDividerWidth: CGFloat = 8
     static let minTapTarget: CGFloat = 44
+
+    // Unified Palette (synced 1:1 with Assets.xcassets/AccentColor & StudySharedPalette)
+    static let accentLight = StudySharedPalette.accentLight
+    static let accentDark  = StudySharedPalette.accentDark
+    static let highlightAmber = StudySharedPalette.highlightAmber
+
+    static func accent(_ scheme: ColorScheme) -> Color {
+        StudySharedPalette.accent(scheme)
+    }
+
+    static func paperSurface(_ scheme: ColorScheme) -> Color {
+        StudySharedPalette.paperSurface(scheme)
+    }
+
+    static func elevatedSurface(_ scheme: ColorScheme) -> Color {
+        StudySharedPalette.elevatedSurface(scheme)
+    }
+
+    static func mutedFill(_ scheme: ColorScheme) -> Color {
+        StudySharedPalette.mutedFill(scheme)
+    }
+
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        StudySharedPalette.hairline(scheme)
+    }
+
+    static let success = StudySharedPalette.successLight
+    static let warning = StudySharedPalette.warningLight
+    static let danger  = StudySharedPalette.dangerLight
 }
 
-/// Frosted Liquid Glass backdrop for sheets, directories, settings, and sidebars.
+/// Backward-compatible alias mapped strictly onto `StudyDesign` tokens (eliminates 24/16/14/12 drift).
+enum StudyOSGlassMetrics {
+    static let panelRadius: CGFloat = StudyDesign.panelRadius
+    static let cardRadius: CGFloat = StudyDesign.cardRadius
+    static let rowRadius: CGFloat = StudyDesign.cardRadius
+    static let chipRadius: CGFloat = StudyDesign.controlRadius
+    static let tabRadius: CGFloat = StudyDesign.controlRadius
+    static let barHorizontalPadding: CGFloat = StudyDesign.spacingM
+    static let barVerticalPadding: CGFloat = 7
+    static let minTapTarget: CGFloat = StudyDesign.minTapTarget
+}
+
+/// Clean neutral backdrop for sheets, settings, and floating sidebar (zero tinted gradient noise).
 struct StudyOSGlassCanvasBackground: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.regularMaterial)
-
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [
-                        Color.white.opacity(0.05),
-                        Color.clear,
-                        Color.black.opacity(0.14)
-                    ]
-                    : [
-                        Color.white.opacity(0.45),
-                        Color.white.opacity(0.16),
-                        Color.accentColor.opacity(0.03)
-                    ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-        .ignoresSafeArea()
+        StudyDesign.paperSurface(colorScheme)
+            .ignoresSafeArea()
     }
 }
 
-/// Clean translucent rounded row/card surface for grouped List / Form rows over a glass backdrop.
+/// Clean elevated rounded row surface for grouped List / Form rows.
 struct StudyOSGlassListRowSurface: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: StudyOSGlassMetrics.rowRadius, style: .continuous)
-            .fill(
-                colorScheme == .dark
-                    ? Color.white.opacity(0.07)
-                    : Color.white.opacity(0.62)
-            )
+        RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+            .fill(StudyDesign.elevatedSurface(colorScheme))
             .overlay(
-                RoundedRectangle(cornerRadius: StudyOSGlassMetrics.rowRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color.white.opacity(0.16), Color.white.opacity(0.05)]
-                                : [Color.white.opacity(0.90), Color.black.opacity(0.06)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.6
-                    )
+                RoundedRectangle(cornerRadius: StudyDesign.cardRadius, style: .continuous)
+                    .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
             )
     }
 }
@@ -76,89 +96,72 @@ struct StudyOSGlassCapsuleModifier: ViewModifier {
     var tint: Color? = nil
 
     func body(content: Content) -> some View {
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.06)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.05)
 
         content
             .background {
                 Capsule(style: .continuous)
-                    .fill(prominent ? .thinMaterial : .ultraThinMaterial)
+                    .fill(prominent ? AnyShapeStyle(.thinMaterial) : AnyShapeStyle(StudyDesign.elevatedSurface(colorScheme)))
                     .overlay {
                         if let tint {
                             Capsule(style: .continuous)
-                                .fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                                .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
                         }
                     }
             }
             .overlay {
                 Capsule(style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color.white.opacity(0.28), Color.white.opacity(0.09)]
-                                : [Color.white.opacity(0.90), Color.black.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.75
-                    )
+                    .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
             }
-            .shadow(color: shadowColor, radius: prominent ? 8 : 4, x: 0, y: prominent ? 3 : 1)
+            .shadow(color: prominent ? shadowColor : .clear, radius: 6, x: 0, y: 2)
     }
 }
 
 struct StudyOSGlassCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
-    var cornerRadius: CGFloat = StudyOSGlassMetrics.cardRadius
+    var cornerRadius: CGFloat = StudyDesign.cardRadius
     var prominent: Bool = false
     var tint: Color? = nil
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.07)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.06)
 
         content
             .background {
                 shape
-                    .fill(prominent ? .regularMaterial : .thinMaterial)
+                    .fill(prominent ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(StudyDesign.elevatedSurface(colorScheme)))
                     .overlay {
                         if let tint {
-                            shape.fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                            shape.fill(tint.opacity(colorScheme == .dark ? 0.12 : 0.07))
                         }
                     }
             }
             .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: colorScheme == .dark
-                            ? [Color.white.opacity(0.24), Color.white.opacity(0.08)]
-                            : [Color.white.opacity(0.88), Color.black.opacity(0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.75
-                )
+                shape.strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
             }
-            .shadow(color: shadowColor, radius: prominent ? 10 : 5, x: 0, y: prominent ? 4 : 2)
+            .shadow(color: prominent ? shadowColor : .clear, radius: 8, x: 0, y: 3)
     }
 }
 
-/// Zero-blur selection highlight for scrolling list rows (keeps sidebar scrolling at 120Hz).
+/// Zero-blur 120Hz selection highlight using `StudyDesign.accent` (fixes electric-blue vs slate-blue clash).
 struct StudyOSGlassSelectionModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     var isSelected: Bool
-    var cornerRadius: CGFloat = StudyOSGlassMetrics.chipRadius
+    var cornerRadius: CGFloat = StudyDesign.controlRadius
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let accent = StudyDesign.accent(colorScheme)
         content
             .background {
                 if isSelected {
                     shape
-                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.12))
+                        .fill(accent.opacity(colorScheme == .dark ? 0.20 : 0.11))
                         .overlay(
                             shape.strokeBorder(
-                                Color.accentColor.opacity(colorScheme == .dark ? 0.40 : 0.26),
-                                lineWidth: 0.75
+                                accent.opacity(colorScheme == .dark ? 0.36 : 0.22),
+                                lineWidth: StudyDesign.hairlineWidth
                             )
                         )
                 }
@@ -166,15 +169,16 @@ struct StudyOSGlassSelectionModifier: ViewModifier {
     }
 }
 
-/// Unified floating Liquid Glass style for every sheet, settings screen, and directory overlay.
 struct StudyOSGlassSheetStyleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(.hidden)
             .background(StudyOSGlassCanvasBackground())
-            .presentationBackground(.regularMaterial)
-            .presentationCornerRadius(StudyOSGlassMetrics.panelRadius)
-            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .presentationBackground(StudyDesign.paperSurface(colorScheme))
+            .presentationCornerRadius(StudyDesign.panelRadius)
+            .toolbarBackground(StudyDesign.elevatedSurface(colorScheme), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
     }
 }
@@ -205,35 +209,32 @@ extension View {
     }
 }
 
-/// ReadOS-inspired desktop workspace tab pill with minimal Liquid Glass rim.
 struct StudyOSFloatingTabPillModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let isActive: Bool
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: StudyOSGlassMetrics.tabRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
         content
             .background {
                 if isActive {
-                    shape.fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.92))
+                    shape.fill(StudyDesign.elevatedSurface(colorScheme))
                 } else {
-                    shape.fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.primary.opacity(0.04))
+                    shape.fill(StudyDesign.mutedFill(colorScheme))
                 }
             }
             .overlay {
                 shape.strokeBorder(
-                    isActive
-                        ? (colorScheme == .dark ? Color.white.opacity(0.28) : Color.black.opacity(0.09))
-                        : Color.clear,
-                    lineWidth: 0.7
+                    isActive ? StudyDesign.hairline(colorScheme) : Color.clear,
+                    lineWidth: StudyDesign.hairlineWidth
                 )
             }
-            .shadow(color: isActive ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06) : .clear, radius: 4, y: 1)
     }
 }
 
-/// Top-center floating Liquid Glass capsule HUD for live sync progress and completion timing.
+/// Top-center floating capsule HUD for live sync progress and completion timing.
 struct StudyOSSyncHUD: View {
+    @Environment(\.colorScheme) private var colorScheme
     let isSyncing: Bool
     let message: String
     let isError: Bool
@@ -244,11 +245,11 @@ struct StudyOSSyncHUD: View {
             if isSyncing {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(.accentColor)
+                    .tint(StudyDesign.accent(colorScheme))
             } else {
                 Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(isError ? Color.red : Color.green)
+                    .foregroundStyle(isError ? StudyDesign.danger : StudyDesign.success)
             }
 
             Text(message)
@@ -270,62 +271,15 @@ struct StudyOSSyncHUD: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .studyOSGlassCapsule(prominent: true, tint: isError ? .red : (isSyncing ? .accentColor : .green))
+        .studyOSGlassCapsule(
+            prominent: true,
+            tint: isError ? StudyDesign.danger : (isSyncing ? StudyDesign.accent(colorScheme) : StudyDesign.success)
+        )
         .padding(.horizontal, 20)
     }
 }
 
-// MARK: - StudyOS v2.0 Unified Design System
-
-/// Core spacing, radius, hairline, and academic color tokens for StudyOS v2.0.
-enum StudyDesign {
-    static let spacingXS: CGFloat = 4
-    static let spacingS: CGFloat = 8
-    static let spacingM: CGFloat = 12
-    static let spacingL: CGFloat = 16
-    static let spacingXL: CGFloat = 24
-
-    static let panelRadius: CGFloat = 22
-    static let cardRadius: CGFloat = 14
-    static let controlRadius: CGFloat = 10
-    static let hairlineWidth: CGFloat = 0.75
-    static let minTapTarget: CGFloat = 44
-
-    static let accentLight = Color(red: 0x25 / 255.0, green: 0x54 / 255.0, blue: 0x80 / 255.0)
-    static let accentDark  = Color(red: 0x5B / 255.0, green: 0x9B / 255.0, blue: 0xD5 / 255.0)
-
-    static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? accentDark : accentLight
-    }
-
-    static func paperSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x1A / 255.0)
-            : Color(red: 0xFC / 255.0, green: 0xFB / 255.0, blue: 0xF8 / 255.0)
-    }
-
-    static func elevatedSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0x1F / 255.0, green: 0x21 / 255.0, blue: 0x26 / 255.0)
-            : Color.white
-    }
-
-    static func mutedFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.08)
-            : Color.black.opacity(0.05)
-    }
-
-    static func hairline(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color.black.opacity(0.10)
-    }
-
-    static let success = Color(red: 0x1F / 255.0, green: 0x6F / 255.0, blue: 0x4A / 255.0)
-    static let warning = Color(red: 0x9A / 255.0, green: 0x5B / 255.0, blue: 0x13 / 255.0)
-    static let danger  = Color(red: 0xB4 / 255.0, green: 0x23 / 255.0, blue: 0x18 / 255.0)
-}
+// MARK: - StudyOS Unified Controls
 
 /// Compact icon button with a 36pt default visual chip and enforced >=44x44pt touch target.
 struct StudyIconButton: View {

@@ -42,6 +42,8 @@ struct UnifiedReaderTopBar: View {
     let onRestoreClearedPage: (() -> Void)?
     let onShowToast: (String) -> Void
 
+    @State private var hasInteractiveCardForCurrentPage: Bool = false
+
     private var activeDocument: DocumentNode? {
         workbench.focusedPane.selectedDocument ?? workspaceStore.selectedDocument
     }
@@ -94,6 +96,19 @@ struct UnifiedReaderTopBar: View {
         !workbench.isSplitActive && workbench.leftPane.tabs.count <= 1
     }
 
+    private func refreshInteractiveCardBadge() {
+        guard let doc = activeDocument else {
+            hasInteractiveCardForCurrentPage = false
+            return
+        }
+        hasInteractiveCardForCurrentPage = InteractiveCardStore.hasCard(
+            documentKey: doc.logicalKey,
+            documentName: doc.name,
+            relativePath: doc.relativePath,
+            pageIndex: doc.kind == .pdf ? activePageIndex : nil
+        )
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
@@ -124,14 +139,26 @@ struct UnifiedReaderTopBar: View {
             }
             .padding(.horizontal, StudyDesign.spacingS)
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 48, maxHeight: 48)
+            .frame(minHeight: StudyDesign.topBarHeight, maxHeight: StudyDesign.topBarHeight)
         }
-        .frame(height: 48)
+        .frame(height: StudyDesign.topBarHeight)
         .background(StudyDesign.elevatedSurface(colorScheme))
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(StudyDesign.hairline(colorScheme))
                 .frame(height: StudyDesign.hairlineWidth)
+        }
+        .onAppear {
+            refreshInteractiveCardBadge()
+        }
+        .onChange(of: activeDocument?.logicalKey) { _, _ in
+            refreshInteractiveCardBadge()
+        }
+        .onChange(of: activePageIndex) { _, _ in
+            refreshInteractiveCardBadge()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .studyOSInteractiveCardsDidChange)) { _ in
+            refreshInteractiveCardBadge()
         }
     }
 
@@ -151,8 +178,10 @@ struct UnifiedReaderTopBar: View {
 
             if let doc = activeDocument {
                 if doc.kind == .pdf && !showPairedTeXSource {
-                    navigatorPill
-                } else if !isCompact {
+                    if !workbench.isShowingDualDocuments {
+                        navigatorPill
+                    }
+                } else if !isCompact && !workbench.isShowingDualDocuments {
                     Text(doc.name)
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -329,6 +358,23 @@ struct UnifiedReaderTopBar: View {
             )
 
             HStack(spacing: 4) {
+                StudyIconButton(
+                    systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
+                    isActive: isBookmarked,
+                    activeColor: StudyDesign.accent(colorScheme),
+                    accessibilityLabel: isBookmarked ? "取消收藏本页" : "收藏本页",
+                    size: 34
+                ) {
+                    let shortAnchor = String(workspaceStore.activeContext.effectiveSnippet.prefix(40))
+                    let saved = workspaceStore.toggleBookmark(
+                        for: doc,
+                        pageIndex: activePageIndex,
+                        anchorLabel: shortAnchor
+                    )
+                    onShowToast(saved ? "已收藏本页" : "已取消收藏")
+                }
+                .help(isBookmarked ? "取消收藏本页" : "收藏本页")
+
                 if isPhoneWidth {
                     phoneAuxiliaryToggle(for: doc)
                 } else {
@@ -352,35 +398,20 @@ struct UnifiedReaderTopBar: View {
                     onCopyImage: onCopyImage,
                     onShowInteractiveCard: onShowInteractiveCard,
                     onShare: onShare,
-                    onExportVectorPDF: doc.kind == .pdf ? onExportVectorPDF : nil
+                    onExportVectorPDF: doc.kind == .pdf ? onExportVectorPDF : nil,
+                    hasInteractiveCardBadge: hasInteractiveCardForCurrentPage
                 )
 
                 MoreMenuButton(
                     doc: doc,
-                    isBookmarked: isBookmarked,
                     isFocusActive: liveActivity.isFocusActive,
-                    activeAuxiliaryMode: workbench.isSplitActive ? workbench.auxiliaryMode : .none,
                     showPairedTeXSource: showPairedTeXSource,
                     pencilOnly: pencilOnly,
                     isZoomLocked: pdfController.isZoomLocked,
                     isContinuousScroll: pdfController.isContinuousScroll,
-                    onToggleBookmark: {
-                        let shortAnchor = String(workspaceStore.activeContext.effectiveSnippet.prefix(40))
-                        let saved = workspaceStore.toggleBookmark(
-                            for: doc,
-                            pageIndex: activePageIndex,
-                            anchorLabel: shortAnchor
-                        )
-                        onShowToast(saved ? "已收藏本页" : "已取消收藏")
-                    },
                     onStartFocus25: { onStartFocusSession(25) },
                     onStopFocus: { onStopFocusSession() },
                     onHideChrome: onHideChrome,
-                    onToggleAuxiliary: { mode in
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            workbench.toggleAuxiliaryMode(mode)
-                        }
-                    },
                     onToggleTeX: onToggleTeX,
                     onToggleScrollMode: {
                         pdfController.toggleScrollMode()
@@ -732,6 +763,20 @@ struct ReaderChromeOverlay: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(isEraserSelected ? "切回画笔" : "快速切换橡皮")
+
+                        Button {
+                            pdfController.undo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(toolStore.canUndo ? Color.primary.opacity(0.84) : Color.secondary.opacity(0.42))
+                                .frame(width: 30, height: 30)
+                                .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!toolStore.canUndo)
+                        .accessibilityLabel("撤销上一笔")
                     }
                 }
                 .padding(.horizontal, 4)
@@ -739,8 +784,8 @@ struct ReaderChromeOverlay: View {
 
                 Spacer()
             }
-            .padding(.leading, StudyDesign.spacingM)
-            .padding(.top, StudyDesign.spacingS)
+            .padding(.top, 14)
+            .padding(.leading, 16)
             Spacer()
         }
         .transition(.move(edge: .top).combined(with: .opacity))

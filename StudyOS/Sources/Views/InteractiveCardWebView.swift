@@ -25,8 +25,8 @@ struct InteractiveCardWebView: UIViewRepresentable {
     var onAction: ((String) -> Void)? = nil
 
     private static let bridgeName = "iuiBridge"
-    private static let paperBackground = UIColor(red: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0, alpha: 1.0)
-    private static let noirBackground = UIColor(red: 0x07 / 255.0, green: 0x08 / 255.0, blue: 0x0A / 255.0, alpha: 1.0)
+    private static let paperBackground = UIColor(red: 0xFA / 255.0, green: 0xF9 / 255.0, blue: 0xF5 / 255.0, alpha: 1.0)
+    private static let noirBackground = UIColor(red: 0x15 / 255.0, green: 0x17 / 255.0, blue: 0x1B / 255.0, alpha: 1.0)
 
     private var normalizedTheme: String {
         theme == "noir" ? "noir" : "paper"
@@ -297,11 +297,17 @@ struct InteractiveCardWebView: UIViewRepresentable {
     }
 }
 
+extension Notification.Name {
+    static let studyOSInteractiveCardsDidChange = Notification.Name("studyos.interactiveCardsDidChange")
+}
+
 struct SavedInteractiveCard: Identifiable, Codable, Hashable {
     var id: UUID
     var title: String
     var markup: String
     var sourceDocument: String?
+    var documentKey: String?
+    var pageIndex: Int?
     var createdAt: Date
     var updatedAt: Date
 
@@ -310,6 +316,8 @@ struct SavedInteractiveCard: Identifiable, Codable, Hashable {
         title: String,
         markup: String,
         sourceDocument: String? = nil,
+        documentKey: String? = nil,
+        pageIndex: Int? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -317,6 +325,8 @@ struct SavedInteractiveCard: Identifiable, Codable, Hashable {
         self.title = title
         self.markup = markup
         self.sourceDocument = sourceDocument
+        self.documentKey = documentKey
+        self.pageIndex = pageIndex
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -371,11 +381,44 @@ enum InteractiveCardStore {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    static func hasCard(
+        documentKey: String,
+        documentName: String,
+        relativePath: String? = nil,
+        pageIndex: Int?
+    ) -> Bool {
+        let cards = listCards()
+        guard !cards.isEmpty else { return false }
+        return cards.contains { card in
+            let matchesDocument: Bool = {
+                if let key = card.documentKey, !key.isEmpty, key == documentKey {
+                    return true
+                }
+                if let src = card.sourceDocument, !src.isEmpty {
+                    if src == documentName || src == documentKey {
+                        return true
+                    }
+                    if let relativePath, !relativePath.isEmpty, src == relativePath {
+                        return true
+                    }
+                }
+                return false
+            }()
+            guard matchesDocument else { return false }
+            if let cardPage = card.pageIndex, let pageIndex {
+                return cardPage == pageIndex
+            }
+            return true
+        }
+    }
+
     @discardableResult
     static func saveCard(
         title: String,
         markup: String,
-        sourceDocument: String? = nil
+        sourceDocument: String? = nil,
+        documentKey: String? = nil,
+        pageIndex: Int? = nil
     ) throws -> SavedInteractiveCard {
         let dir = try ensureDirectory()
         let now = Date()
@@ -384,12 +427,15 @@ enum InteractiveCardStore {
             title: cleanTitle.isEmpty ? "交互卡片" : cleanTitle,
             markup: markup,
             sourceDocument: sourceDocument,
+            documentKey: documentKey,
+            pageIndex: pageIndex,
             createdAt: now,
             updatedAt: now
         )
         let fileURL = dir.appendingPathComponent("\(card.id.uuidString).json")
         let data = try makeEncoder().encode(card)
         try data.write(to: fileURL, options: .atomic)
+        NotificationCenter.default.post(name: .studyOSInteractiveCardsDidChange, object: nil)
         return card
     }
 
@@ -398,6 +444,7 @@ enum InteractiveCardStore {
         let fileURL = dir.appendingPathComponent("\(id.uuidString).json")
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try FileManager.default.removeItem(at: fileURL)
+            NotificationCenter.default.post(name: .studyOSInteractiveCardsDidChange, object: nil)
         }
     }
 }
@@ -421,6 +468,8 @@ struct InteractiveCardSheet: View {
     let initialMarkup: String
     let defaultTitle: String
     var sourceDocument: String? = nil
+    var documentKey: String? = nil
+    var pageIndex: Int? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -437,19 +486,25 @@ struct InteractiveCardSheet: View {
     init(
         initialMarkup: String = "",
         defaultTitle: String,
-        sourceDocument: String? = nil
+        sourceDocument: String? = nil,
+        documentKey: String? = nil,
+        pageIndex: Int? = nil
     ) {
         self.initialMarkup = initialMarkup
         self.defaultTitle = defaultTitle
         self.sourceDocument = sourceDocument
+        self.documentKey = documentKey
+        self.pageIndex = pageIndex
     }
 
-    init(documentTitle: String) {
+    init(documentTitle: String, documentKey: String? = nil, pageIndex: Int? = nil) {
         let clip = GeminiBridge.readTextFromPasteboard() ?? ""
         let autoMarkup = GeminiBridge.containsIUIMarkup(clip) ? GeminiBridge.stripCodeFenceIfWrapped(clip) : ""
         self.initialMarkup = autoMarkup
         self.defaultTitle = documentTitle
         self.sourceDocument = documentTitle
+        self.documentKey = documentKey
+        self.pageIndex = pageIndex
     }
 
     private var resolvedTheme: String {
@@ -763,7 +818,9 @@ struct InteractiveCardSheet: View {
             let saved = try InteractiveCardStore.saveCard(
                 title: defaultTitle,
                 markup: content,
-                sourceDocument: sourceDocument ?? defaultTitle
+                sourceDocument: sourceDocument ?? defaultTitle,
+                documentKey: documentKey,
+                pageIndex: pageIndex
             )
             reloadSavedCards()
             statusMessage = "已保存离线：\(saved.title)"

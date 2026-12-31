@@ -1051,23 +1051,17 @@ struct MultiDocPaneTabHeader: View {
                 .padding(.leading, StudyDesign.spacingS)
                 .padding(.trailing, StudyDesign.spacingXS)
             }
+            .opacity((!isSplitActive || isFocused) ? 1.0 : 0.65)
 
             trailingCluster
                 .padding(.trailing, StudyDesign.spacingS)
         }
-        .frame(height: 36)
+        .frame(height: StudyDesign.paneTabBarHeight)
         .background(
             (!isSplitActive || isFocused)
                 ? StudyDesign.elevatedSurface(colorScheme)
                 : StudyDesign.paperSurface(colorScheme)
         )
-        .overlay(alignment: .top) {
-            if isSplitActive {
-                Rectangle()
-                    .fill(isFocused ? accentColor : Color.clear)
-                    .frame(height: 2)
-            }
-        }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(StudyDesign.hairline(colorScheme))
@@ -1206,6 +1200,15 @@ struct MultiDocPaneTabHeader: View {
                         : StudyDesign.mutedFill(colorScheme),
                     in: Capsule(style: .continuous)
                 )
+                .overlay {
+                    if isFocused {
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                accentColor.opacity(colorScheme == .dark ? 0.40 : 0.24),
+                                lineWidth: StudyDesign.hairlineWidth
+                            )
+                    }
+                }
                 .frame(minHeight: StudyDesign.minTapTarget)
                 .contentShape(Rectangle())
         }

@@ -1,0 +1,17 @@
+/*
+ * StudyOS v2.5 WebRuntime Theme Override (append to WebRuntime/index.html after iui-styles.css)
+ * Aligns <intelligent-ui> & .studyui.json cards with SwiftUI StudyDesign tokens.
+ */
+.iui-root {
+  --ui-background: light-dark(#FAF9F5, #15171B);
+  --ui-foreground: light-dark(#16181D, #ECEFF4);
+  --ui-muted: light-dark(#EFEFF2, #1D2026);
+  --ui-muted-foreground: light-dark(#5A6270, #9BA3B0);
+  --ui-border: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.12));
+  --ui-primary: light-dark(#255480, #64A2DC);
+  --ui-primary-foreground: light-dark(#FFFFFF, #101317);
+  --ui-ring: light-dark(rgba(37, 84, 128, 0.22), rgba(100, 162, 220, 0.28));
+  --ui-radius: 14px;
+  --ui-font-size: 0.9375rem;
+  --ui-line-height: 1.68;
+}
