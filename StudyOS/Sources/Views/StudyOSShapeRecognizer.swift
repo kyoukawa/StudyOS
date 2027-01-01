@@ -77,7 +77,7 @@ enum StudyOSShapeRecognizer {
         guard diag >= 28 else { return nil }
 
         // Reject complex multi-turn cursive / CJK character strokes early.
-        let (totalTurnRad, sharpReversals) = turningMetrics(of: workingPoints)
+        let (totalTurnRad, sharpReversals) = turningMetrics(of: workingPoints, diag: diag)
         let isClosed = endpointDist <= max(26, diag * 0.28)
 
         // 1. Open shapes: Line, Coordinate Axes (L-shaped), Double Arrow, Arrow.
@@ -808,28 +808,19 @@ enum StudyOSShapeRecognizer {
         return b
     }
 
-    private static func turningMetrics(of points: [CGPoint]) -> (totalTurnRad: CGFloat, sharpReversals: Int) {
-        // Subsample by minimum chord step so normal micro-jitter does not count as handwriting bends.
-        var filtered: [CGPoint] = []
-        filtered.reserveCapacity(points.count)
-        for pt in points {
-            if let last = filtered.last {
-                if hypot(pt.x - last.x, pt.y - last.y) >= 4.0 {
-                    filtered.append(pt)
-                }
-            } else {
-                filtered.append(pt)
-            }
-        }
-        guard filtered.count >= 3 else { return (0, 0) }
+    private static func turningMetrics(of points: [CGPoint], diag: CGFloat) -> (totalTurnRad: CGFloat, sharpReversals: Int) {
+        // Simplify with a light RDP epsilon first so normal hand micro-jitter along straight edges
+        // does not accumulate linearly into false handwriting turns.
+        let simplified = rdpSimplify(points, epsilon: max(5.0, diag * 0.025))
+        guard simplified.count >= 3 else { return (0, 0) }
 
         var totalTurn: CGFloat = 0
         var sharpReversals = 0
-        for i in 1..<(filtered.count - 1) {
-            let v1x = filtered[i].x - filtered[i - 1].x
-            let v1y = filtered[i].y - filtered[i - 1].y
-            let v2x = filtered[i + 1].x - filtered[i].x
-            let v2y = filtered[i + 1].y - filtered[i].y
+        for i in 1..<(simplified.count - 1) {
+            let v1x = simplified[i].x - simplified[i - 1].x
+            let v1y = simplified[i].y - simplified[i - 1].y
+            let v2x = simplified[i + 1].x - simplified[i].x
+            let v2y = simplified[i + 1].y - simplified[i].y
             let l1 = hypot(v1x, v1y)
             let l2 = hypot(v2x, v2y)
             guard l1 > 1e-3, l2 > 1e-3 else { continue }
