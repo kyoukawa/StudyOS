@@ -2829,4 +2829,163 @@ final class StudyOSFunctionalTests: XCTestCase {
             XCTFail("Vector PDF export containing standalone shapes must produce a readable PDF")
         }
     }
+
+    // MARK: - FIFO Study Queue Integration Tests
+
+    func testQueueDeepLinkParsing() {
+        let headURL = StudyDeepLink.queueHeadURL()
+        XCTAssertEqual(headURL.absoluteString, "studyos://queue/head")
+        XCTAssertEqual(StudyDeepLink.parse(headURL), .openQueueHead)
+        XCTAssertEqual(StudyDeepLink.parse(URL(string: "studyos://queue")!), .openQueueHead)
+        XCTAssertEqual(StudyDeepLink.parse(URL(string: "studyos://queue/")!), .openQueueHead)
+    }
+
+    func testQueueModelDecodingWithDriveFields() throws {
+        let populatedJSON = """
+        {
+          "item": {
+            "id": 7,
+            "position": 1,
+            "title": "现代文阅读训练",
+            "subject": "语文",
+            "kind": "文件",
+            "note": "先标段意",
+            "source_url": "https://drive.google.com/file/d/abc123/view",
+            "drive_path": "01_语文/现代文阅读训练.pdf",
+            "drive_file_id": "abc123",
+            "study_mode": "blank_page",
+            "status": "pending",
+            "created_at": "2027-01-01T12:00:00Z",
+            "done_at": null
+          },
+          "pending_count": 3,
+          "done_count": 5,
+          "auth_required": true
+        }
+        """.data(using: .utf8)!
+
+        let decoded = try JSONDecoder().decode(StudyQueueHeadResponse.self, from: populatedJSON)
+        XCTAssertEqual(decoded.pendingCount, 3)
+        XCTAssertEqual(decoded.doneCount, 5)
+        XCTAssertTrue(decoded.authRequired)
+        XCTAssertEqual(decoded.item?.id, 7)
+        XCTAssertEqual(decoded.item?.drivePath, "01_语文/现代文阅读训练.pdf")
+        XCTAssertEqual(decoded.item?.driveFileID, "abc123")
+        XCTAssertEqual(decoded.item?.studyMode, "blank_page")
+
+        let emptyJSON = """
+        {"item": null, "pending_count": 0, "done_count": 5, "auth_required": false}
+        """.data(using: .utf8)!
+        let emptyDecoded = try JSONDecoder().decode(StudyQueueHeadResponse.self, from: emptyJSON)
+        XCTAssertNil(emptyDecoded.item)
+        XCTAssertEqual(emptyDecoded.pendingCount, 0)
+    }
+
+    func testWidgetSnapshotBackwardCompatibleDecoding() throws {
+        let legacyJSON = """
+        {
+          "activeDocumentKey": "02_数学/导数",
+          "activeDocumentTitle": "导数.pdf",
+          "activeSubjectShortName": "数学",
+          "currentPage": 2,
+          "totalPages": 10,
+          "totalLibraryCount": 12,
+          "bookmarks": [],
+          "isFocusActive": false,
+          "updatedAt": 0
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(StudyWidgetSnapshot.self, from: legacyJSON)
+        XCTAssertEqual(decoded.activeDocumentKey, "02_数学/导数")
+        XCTAssertNil(decoded.queueHeadTitle)
+        XCTAssertEqual(decoded.queuePendingCount, 0)
+    }
+
+    func testQueueServiceOnlineAndOfflineRetry() async {
+        final class MockQueueURLProtocol: URLProtocol {
+            static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let handler = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                    return
+                }
+                do {
+                    let (response, data) = try handler(request)
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockQueueURLProtocol.self]
+        let session = URLSession(configuration: config)
+        var capturedTokens: [String] = []
+        var isOffline = false
+        var flushedDone = false
+
+        MockQueueURLProtocol.handler = { req in
+            capturedTokens.append(req.value(forHTTPHeaderField: "X-Queue-Token") ?? "")
+            if isOffline {
+                throw URLError(.notConnectedToInternet)
+            }
+            let path = req.url?.path ?? ""
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if path.hasSuffix("/api/head") {
+                let json = """
+                {
+                  "item": {"id": 1, "position": 1, "title": "Item1", "subject": "数学", "kind": "错题", "drive_path": "02_数学/a.pdf", "drive_file_id": "fid1", "study_mode": "blank_page"},
+                  "pending_count": 2,
+                  "done_count": 0,
+                  "auth_required": false
+                }
+                """
+                return (resp, Data(json.utf8))
+            }
+            if path.hasSuffix("/api/items/1/done") {
+                flushedDone = true
+                let json = """
+                {
+                  "item": {"id": 1, "position": 1, "title": "Item1", "status": "done"},
+                  "next_item": {"id": 2, "position": 2, "title": "Item2", "subject": "英语", "kind": "链接"},
+                  "pending_count": 1,
+                  "done_count": 1
+                }
+                """
+                return (resp, Data(json.utf8))
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let service = StudyQueueService(
+            session: session,
+            persistsState: false,
+            syncWidgetSnapshot: false,
+            startNetworkMonitor: false,
+            tokenProvider: { "unit-test-token" }
+        )
+
+        let head = await service.refreshHead()
+        XCTAssertEqual(head?.id, 1)
+        XCTAssertEqual(service.pendingCount, 2)
+        XCTAssertEqual(capturedTokens.last, "unit-test-token")
+
+        isOffline = true
+        _ = await service.markDone(itemID: 1)
+        XCTAssertEqual(service.offlineQueueCount, 1)
+        XCTAssertEqual(service.pendingCount, 1)
+        XCTAssertNil(service.headItem)
+
+        isOffline = false
+        await service.flushOfflineActions()
+        XCTAssertTrue(flushedDone)
+        XCTAssertEqual(service.offlineQueueCount, 0)
+        MockQueueURLProtocol.handler = nil
+    }
 }

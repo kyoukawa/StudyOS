@@ -9,6 +9,7 @@ struct MainSplitView: View {
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    @EnvironmentObject private var queueService: StudyQueueService
     @ObservedObject private var toolStore = StudyInkToolStore.shared
     @ObservedObject private var liveActivity = StudyLiveActivityController.shared
     @ObservedObject private var eInkStore = StudyEInkReadingStore.shared
@@ -366,6 +367,10 @@ struct MainSplitView: View {
                 )
             } ?? false,
             onRestoreClearedPage: restoreClearedPageIfAvailable,
+            activeQueueItem: queueService.activeQueueItem,
+            onCompleteQueueItem: {
+                Task { await completeActiveQueueItemAndAdvance() }
+            },
             onShowToast: showToast
         )
     }
@@ -666,29 +671,66 @@ struct MainSplitView: View {
         }
     }
 
-    private var emptyLaunchWorkspace: some View {
-        StudyLibraryBrowserView(
-            onOpenDocument: { node, page in
-                openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
+    private var queueHomeHeader: some View {
+        QueueHomeCardView(
+            queueService: queueService,
+            onStartBlankPage: { item in
+                openQueueItemInBlankPageWorkbench(item)
             },
-            onOpenInSplit: { node, page in
-                var targetID: WorkspacePaneID = .right
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
+            onMarkDone: { item in
+                Task {
+                    let next = await queueService.markDone(itemID: item.id)
+                    if let next {
+                        showToast("已完成，下一项：\(next.title)")
+                    } else {
+                        showToast("已完成，队列已清空")
+                    }
+                    syncPlatformSnapshots()
                 }
-                loadPairedTeXIfNeeded()
-                syncPlatformSnapshots()
-                persistSceneSnapshot()
-                showToast("已在\(targetID.label)并排打开：\(node.name)")
             },
-            onShowFileImporter: {
-                fileImportTargetPaneID = focusedPane.paneID
-                showFileImporter = true
-            },
-            onShowFolderImporter: { showFolderImporter = true },
-            onShowSettings: { showSettings = true },
-            onTriggerSync: { Task { await triggerOneClickSync() } }
+            onDefer: { item in
+                Task {
+                    let next = await queueService.deferItem(itemID: item.id)
+                    if let next {
+                        showToast("已移至队尾，当前 #1：\(next.title)")
+                    } else {
+                        showToast("已移至队尾")
+                    }
+                    syncPlatformSnapshots()
+                }
+            }
         )
+        .padding(.horizontal, StudyDesign.spacingL)
+        .padding(.top, StudyDesign.spacingM)
+    }
+
+    private var emptyLaunchWorkspace: some View {
+        VStack(spacing: 0) {
+            queueHomeHeader
+            StudyLibraryBrowserView(
+                onOpenDocument: { node, page in
+                    openDocumentInPane(node, paneID: focusedPane.paneID, atPage: page)
+                },
+                onOpenInSplit: { node, page in
+                    var targetID: WorkspacePaneID = .right
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        targetID = workbench.openInOppositePane(node, atPage: page, workspaceStore: workspaceStore)
+                    }
+                    loadPairedTeXIfNeeded()
+                    syncPlatformSnapshots()
+                    persistSceneSnapshot()
+                    showToast("已在\(targetID.label)并排打开：\(node.name)")
+                },
+                onShowFileImporter: {
+                    fileImportTargetPaneID = focusedPane.paneID
+                    showFileImporter = true
+                },
+                onShowFolderImporter: { showFolderImporter = true },
+                onShowSettings: { showSettings = true },
+                onTriggerSync: { Task { await triggerOneClickSync() } }
+            )
+        }
+        .background(StudyDesign.paperSurface(colorScheme).ignoresSafeArea())
     }
 
     private func startLiveFocusSession(durationMinutes: Int?) {
@@ -732,6 +774,10 @@ struct MainSplitView: View {
             isFocusActive: liveActivity.isFocusActive,
             focusStartedAt: liveActivity.startedAt,
             focusTargetEndAt: liveActivity.targetEndAt,
+            queueHeadTitle: queueService.headItem?.title,
+            queueHeadSubject: queueService.headItem?.subject,
+            queueHeadKind: queueService.headItem?.kind,
+            queuePendingCount: queueService.pendingCount,
             updatedAt: Date()
         )
         StudyWidgetStore.shared.saveSnapshot(snapshot, reloadWidgets: true)
@@ -771,6 +817,15 @@ struct MainSplitView: View {
             sidebarTab = .bookmarks
             withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
                 isSidebarPresented = true
+            }
+        case .openQueueHead:
+            Task { @MainActor in
+                let item = await queueService.refreshHead() ?? queueService.headItem
+                if let item {
+                    openQueueItemInBlankPageWorkbench(item)
+                } else {
+                    showToast("学习队列已清空")
+                }
             }
         case .openDocument(let logicalKey, let pageIndex):
             if let node = workspaceStore.findDocumentNode(logicalKey: logicalKey) {
@@ -882,6 +937,166 @@ struct MainSplitView: View {
         }
     }
 
+    private func completeActiveQueueItemAndAdvance() async {
+        guard let current = queueService.activeQueueItem else { return }
+        workbench.flushAllPendingSaves()
+        let next = await queueService.markDone(itemID: current.id)
+        if let next {
+            openQueueItemInBlankPageWorkbench(next)
+            showToast("已完成，已切到下一项：\(next.title)")
+        } else {
+            queueService.activeQueueItem = nil
+            showToast("已完成！学习队列已清空")
+        }
+        syncPlatformSnapshots()
+    }
+
+    private func openQueueItemInBlankPageWorkbench(_ item: StudyQueueItem) {
+        let resolvedNode = resolveQueueDocumentNode(for: item)
+        let studyMode = item.studyMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if studyMode == "blank_page" || studyMode.isEmpty {
+            DrawingStore.shared.setScratchTemplateRaw("blank", for: resolvedNode.logicalKey)
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            workbench.openDocument(resolvedNode, in: .left, atPage: nil, workspaceStore: workspaceStore)
+            workbench.auxiliaryHostPaneID = .left
+            if studyMode == "read_only" {
+                workbench.auxiliaryMode = .none
+                workbench.isSplitActive = false
+            } else {
+                workbench.auxiliaryMode = .scratchpad
+                workbench.isSplitActive = true
+                sceneSplitRatio = 0.50
+                inspectorSplitRatio = 0.50
+            }
+        }
+        queueService.activeQueueItem = item
+        loadPairedTeXIfNeeded()
+        syncPlatformSnapshots()
+        persistSceneSnapshot()
+    }
+
+    private func resolveQueueDocumentNode(for item: StudyQueueItem) -> DocumentNode {
+        let allDocs = workspaceStore.allLibraryDocuments()
+        let rawDrivePath = item.drivePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        if !rawDrivePath.isEmpty {
+            let targetLower = rawDrivePath.lowercased()
+            let targetKey = StableKeyBuilder.logicalKey(for: rawDrivePath)
+            let targetFileName = (rawDrivePath as NSString).lastPathComponent.lowercased()
+
+            if let exact = allDocs.first(where: {
+                $0.relativePath.replacingOccurrences(of: "\\", with: "/").lowercased() == targetLower
+            }) {
+                return exact
+            }
+            if let suffixMatch = allDocs.first(where: {
+                $0.relativePath.replacingOccurrences(of: "\\", with: "/").lowercased().hasSuffix("/" + targetLower)
+            }) {
+                return suffixMatch
+            }
+            if let keyMatch = allDocs.first(where: { $0.logicalKey == targetKey }) {
+                return keyMatch
+            }
+            if !targetFileName.isEmpty,
+               let nameMatch = allDocs.first(where: { $0.name.lowercased() == targetFileName }) {
+                return nameMatch
+            }
+        }
+
+        let previewURL = writeQueuePreviewHTML(for: item)
+        let subject = SubjectTag.infer(from: item.subject)
+        return DocumentNode(
+            id: "queue/item_\(item.id)",
+            name: "\(item.title).html",
+            url: previewURL,
+            relativePath: "queue/item_\(item.id).html",
+            logicalKey: "queue/item_\(item.id)",
+            kind: .html,
+            subject: subject,
+            fileSize: 0,
+            modifiedAt: Date(),
+            pairedTeXURL: nil,
+            isRecentlyUpdated: false,
+            children: nil
+        )
+    }
+
+    private func writeQueuePreviewHTML(for item: StudyQueueItem) -> URL {
+        let fm = FileManager.default
+        let baseDir = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory)
+            .appendingPathComponent("StudyOS/QueuePreview", isDirectory: true)
+        try? fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        let fileURL = baseDir.appendingPathComponent("queue_item_\(item.id).html")
+
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&#39;")
+        }
+
+        let noteHTML = item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ""
+            : "<p class=\"note\">\(esc(item.note))</p>"
+        let pathHTML = item.drivePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ""
+            : "<div class=\"meta-line\">Drive 路径：<code>\(esc(item.drivePath))</code>（本地尚未同步该实体文件）</div>"
+        let linkHTML: String = {
+            guard let url = item.resolvedExternalURL else { return "" }
+            let href = esc(url.absoluteString)
+            return "<a class=\"btn\" href=\"\(href)\" target=\"_blank\" rel=\"noopener noreferrer\">打开原件 / 外部链接 ↗</a>"
+        }()
+
+        let html = """
+        <!DOCTYPE html>
+        <html lang="zh-CN">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="color-scheme" content="light dark">
+          <style>
+            :root { --bg:#FAF9F5; --card:#FFFFFF; --line:rgba(0,0,0,0.09); --ink:#1E2024; --muted:#5C626E; --accent:#255480; }
+            @media (prefers-color-scheme: dark) {
+              :root { --bg:#15171B; --card:#1D2026; --line:rgba(255,255,255,0.12); --ink:#E6E8EC; --muted:#9AA1AD; --accent:#64A2DC; }
+            }
+            * { box-sizing:border-box; margin:0; padding:0; }
+            body { font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:var(--bg); color:var(--ink); padding:24px 20px; line-height:1.6; }
+            .card { background:var(--card); border:0.75px solid var(--line); border-radius:14px; padding:20px; max-width:680px; margin:0 auto; }
+            .tags { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
+            .tag { font-size:12px; padding:3px 10px; border-radius:999px; border:0.75px solid var(--line); color:var(--muted); }
+            .tag-accent { color:var(--accent); border-color:var(--accent); }
+            h1 { font-size:21px; font-weight:650; line-height:1.4; margin-bottom:12px; }
+            .note { font-size:15px; color:var(--muted); border-left:2px solid var(--line); padding-left:12px; margin-bottom:16px; }
+            .meta-line { font-size:12px; color:var(--muted); margin-bottom:16px; word-break:break-all; }
+            code { font-family:ui-monospace,Menlo,monospace; }
+            .btn { display:inline-block; padding:11px 18px; border-radius:999px; background:var(--accent); color:#fff; text-decoration:none; font-size:14px; font-weight:600; }
+          </style>
+        </head>
+        <body>
+          <article class="card">
+            <div class="tags">
+              <span class="tag tag-accent">#1 学习队列</span>
+              <span class="tag">\(esc(item.subject))</span>
+              <span class="tag">\(esc(item.kind))</span>
+            </div>
+            <h1>\(esc(item.title))</h1>
+            \(noteHTML)
+            \(pathHTML)
+            \(linkHTML)
+          </article>
+        </body>
+        </html>
+        """
+        try? html.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
+    }
+
     private func handleExtractedSnippet(
         _ image: UIImage,
         for doc: DocumentNode,
@@ -936,6 +1151,10 @@ struct MainSplitView: View {
         liveActivity.reconcileExistingActivities()
         syncPlatformSnapshots(includeSpotlight: true)
 
+        Task { @MainActor in
+            await queueService.refreshHead()
+        }
+
         if let pendingURL = StudyWidgetStore.shared.consumePendingURLCommand() {
             handleDeepLinkURL(pendingURL)
         }
@@ -958,6 +1177,9 @@ struct MainSplitView: View {
         case .active:
             workspaceStore.rescanWorkspace()
             liveActivity.reconcileExistingActivities()
+            Task { @MainActor in
+                await queueService.refreshHead()
+            }
             if let pendingURL = StudyWidgetStore.shared.consumePendingURLCommand() {
                 handleDeepLinkURL(pendingURL)
             }

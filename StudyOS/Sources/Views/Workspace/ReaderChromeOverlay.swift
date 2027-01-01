@@ -43,6 +43,8 @@ struct UnifiedReaderTopBar: View {
     let onShowInteractiveCard: () -> Void
     let canRestoreClearedPage: Bool
     let onRestoreClearedPage: (() -> Void)?
+    var activeQueueItem: StudyQueueItem? = nil
+    var onCompleteQueueItem: (() -> Void)? = nil
     let onShowToast: (String) -> Void
 
     @State private var hasInteractiveCardForCurrentPage: Bool = false
@@ -387,6 +389,26 @@ struct UnifiedReaderTopBar: View {
             )
 
             HStack(spacing: 4) {
+                if activeQueueItem != nil, let onCompleteQueueItem {
+                    Button(action: onCompleteQueueItem) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(isPhoneWidth ? "完成" : "完成并下一项")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, isPhoneWidth ? 9 : 11)
+                        .frame(height: 32)
+                        .background(StudyDesign.accent(colorScheme), in: Capsule(style: .continuous))
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("完成当前队列项并推进到下一项")
+                }
+
                 StudyIconButton(
                     systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
                     isActive: isBookmarked,

@@ -7,6 +7,7 @@ enum KeychainStore {
     enum Keys {
         static let apiKey = "openai_compatible_api_key"
         static let syncBearerToken = "kb_sync_bearer_token"
+        static let queueAccessToken = "study_queue_access_token"
         static let googleDriveAccessToken = "google_drive_access_token"
         static let googleDriveRefreshToken = "google_drive_refresh_token"
         static let googleDriveTokenExpiry = "google_drive_token_expiry"

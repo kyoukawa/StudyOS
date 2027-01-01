@@ -15,6 +15,7 @@ public enum StudyDeepLinkAction: Equatable, Sendable {
     case continueLastReading
     case openDocument(logicalKey: String, pageIndex: Int)
     case openBookmarks
+    case openQueueHead
     case focusSession(command: String, durationMinutes: Int)
 }
 
@@ -27,6 +28,10 @@ public enum StudyDeepLink {
 
     public static func bookmarksURL() -> URL {
         URL(string: "studyos://bookmarks")!
+    }
+
+    public static func queueHeadURL() -> URL {
+        URL(string: "studyos://queue/head")!
     }
 
     public static func openDocumentURL(logicalKey: String, pageIndex: Int) -> URL {
@@ -62,6 +67,12 @@ public enum StudyDeepLink {
             return .continueLastReading
         case "bookmarks":
             return .openBookmarks
+        case "queue":
+            let normalizedPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            if normalizedPath.isEmpty || normalizedPath == "head" {
+                return .openQueueHead
+            }
+            return .openQueueHead
         case "open":
             let key = items.first(where: { $0.name == "key" })?.value ?? ""
             let page = Int(items.first(where: { $0.name == "page" })?.value ?? "0") ?? 0
@@ -122,6 +133,10 @@ public struct StudyWidgetSnapshot: Codable, Equatable, Sendable {
     public var isFocusActive: Bool
     public var focusStartedAt: Date?
     public var focusTargetEndAt: Date?
+    public var queueHeadTitle: String?
+    public var queueHeadSubject: String?
+    public var queueHeadKind: String?
+    public var queuePendingCount: Int
     public var updatedAt: Date
 
     public init(
@@ -135,6 +150,10 @@ public struct StudyWidgetSnapshot: Codable, Equatable, Sendable {
         isFocusActive: Bool = false,
         focusStartedAt: Date? = nil,
         focusTargetEndAt: Date? = nil,
+        queueHeadTitle: String? = nil,
+        queueHeadSubject: String? = nil,
+        queueHeadKind: String? = nil,
+        queuePendingCount: Int = 0,
         updatedAt: Date = Date()
     ) {
         self.activeDocumentKey = activeDocumentKey
@@ -147,7 +166,48 @@ public struct StudyWidgetSnapshot: Codable, Equatable, Sendable {
         self.isFocusActive = isFocusActive
         self.focusStartedAt = focusStartedAt
         self.focusTargetEndAt = focusTargetEndAt
+        self.queueHeadTitle = queueHeadTitle
+        self.queueHeadSubject = queueHeadSubject
+        self.queueHeadKind = queueHeadKind
+        self.queuePendingCount = max(0, queuePendingCount)
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case activeDocumentKey
+        case activeDocumentTitle
+        case activeSubjectShortName
+        case currentPage
+        case totalPages
+        case totalLibraryCount
+        case bookmarks
+        case isFocusActive
+        case focusStartedAt
+        case focusTargetEndAt
+        case queueHeadTitle
+        case queueHeadSubject
+        case queueHeadKind
+        case queuePendingCount
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeDocumentKey = try c.decodeIfPresent(String.self, forKey: .activeDocumentKey) ?? ""
+        self.activeDocumentTitle = try c.decodeIfPresent(String.self, forKey: .activeDocumentTitle) ?? "暂无最近文稿"
+        self.activeSubjectShortName = try c.decodeIfPresent(String.self, forKey: .activeSubjectShortName) ?? "资料库"
+        self.currentPage = max(1, try c.decodeIfPresent(Int.self, forKey: .currentPage) ?? 1)
+        self.totalPages = max(1, try c.decodeIfPresent(Int.self, forKey: .totalPages) ?? 1)
+        self.totalLibraryCount = max(0, try c.decodeIfPresent(Int.self, forKey: .totalLibraryCount) ?? 0)
+        self.bookmarks = try c.decodeIfPresent([StudyWidgetBookmarkEntry].self, forKey: .bookmarks) ?? []
+        self.isFocusActive = try c.decodeIfPresent(Bool.self, forKey: .isFocusActive) ?? false
+        self.focusStartedAt = try c.decodeIfPresent(Date.self, forKey: .focusStartedAt)
+        self.focusTargetEndAt = try c.decodeIfPresent(Date.self, forKey: .focusTargetEndAt)
+        self.queueHeadTitle = try c.decodeIfPresent(String.self, forKey: .queueHeadTitle)
+        self.queueHeadSubject = try c.decodeIfPresent(String.self, forKey: .queueHeadSubject)
+        self.queueHeadKind = try c.decodeIfPresent(String.self, forKey: .queueHeadKind)
+        self.queuePendingCount = max(0, try c.decodeIfPresent(Int.self, forKey: .queuePendingCount) ?? 0)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public var cleanActiveTitle: String {

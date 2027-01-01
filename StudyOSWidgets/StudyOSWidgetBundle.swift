@@ -496,11 +496,114 @@ private func focusTimerText(for state: StudyFocusActivityAttributes.ContentState
     }
 }
 
+// MARK: - 4. FIFO Study Queue Head Widget
+
+struct StudyQueueHeadWidget: Widget {
+    let kind = "StudyQueueHeadWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: StudySnapshotTimelineProvider()) { entry in
+            QueueHeadWidgetView(entry: entry)
+        }
+        .configurationDisplayName("学习队列 #1")
+        .description("仅显示当前队头待办与剩余总数，点击直接进入左原件右白纸双窗。")
+        .supportedFamilies([
+            .systemSmall,
+            .systemMedium,
+            .accessoryRectangular
+        ])
+    }
+}
+
+private struct QueueHeadWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
+    let entry: StudySnapshotEntry
+
+    private var snap: StudyWidgetSnapshot { entry.snapshot }
+    private var headTitle: String? {
+        guard let raw = snap.queueHeadTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var body: some View {
+        let accent = WidgetPalette.accent(colorScheme)
+        let deepLink = StudyDeepLink.queueHeadURL()
+
+        switch family {
+        case .accessoryRectangular:
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text("#1")
+                        .font(.caption2.weight(.bold))
+                    if let subject = snap.queueHeadSubject, !subject.isEmpty {
+                        Text(subject)
+                            .font(.caption2.weight(.medium))
+                    }
+                    Spacer(minLength: 4)
+                    Text("余 \(snap.queuePendingCount)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                }
+                Text(headTitle ?? "学习队列已清空")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(2)
+            }
+            .widgetURL(deepLink)
+            .containerBackground(for: .widget) { Color.clear }
+
+        default:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("#1 队列")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.12), in: Capsule(style: .continuous))
+
+                    if family == .systemMedium, let subject = snap.queueHeadSubject, !subject.isEmpty {
+                        Text(subject)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("待处理 \(snap.queuePendingCount)")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+
+                Text(headTitle ?? "队列已清空")
+                    .font(family == .systemMedium ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+                    .foregroundStyle(headTitle == nil ? .secondary : .primary)
+                    .lineLimit(2)
+
+                if family == .systemMedium {
+                    Text(headTitle == nil ? "暂无待办，有新资料再入队" : "点击进入左原件右白纸工作台")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .widgetURL(deepLink)
+            .containerBackground(for: .widget) {
+                WidgetPalette.paperBackground(colorScheme)
+            }
+        }
+    }
+}
+
 // MARK: - Widget Bundle Entry Point
 
 @main
 struct StudyOSWidgetBundle: WidgetBundle {
     var body: some Widget {
+        StudyQueueHeadWidget()
         StudyContinueReadingWidget()
         StudyBookmarksWidget()
         StudyFocusLiveActivityWidget()

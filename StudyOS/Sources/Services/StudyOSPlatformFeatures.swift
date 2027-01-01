@@ -438,8 +438,80 @@ struct OpenStudyBookmarksAppIntent: AppIntent {
     }
 }
 
+struct OpenQueueHeadAppIntent: AppIntent {
+    static var title: LocalizedStringResource = "打开学习队列第一项"
+    static var description = IntentDescription("打开 StudyOS 并进入当前学习队列 #1 的左原件右白纸双窗工作台。")
+    static var openAppWhenRun: Bool = true
+
+    func perform() async throws -> some IntentResult {
+        let url = StudyDeepLink.queueHeadURL()
+        StudyWidgetStore.shared.enqueuePendingURLCommand(url.absoluteString)
+        await MainActor.run {
+            NotificationCenter.default.post(name: .studyOSHandleDeepLink, object: url)
+        }
+        return .result()
+    }
+}
+
+struct EnqueueStudyItemAppIntent: AppIntent {
+    static var title: LocalizedStringResource = "加入学习队列"
+    static var description = IntentDescription("将一条学习资料或网页链接添加到 VPS 先进先出学习队列队尾。")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "标题")
+    var itemTitle: String
+
+    @Parameter(title: "学科", default: "通用")
+    var subject: String
+
+    @Parameter(title: "类型", default: "链接")
+    var kind: String
+
+    @Parameter(title: "链接（可选）", default: "")
+    var sourceURL: String
+
+    @Parameter(title: "Drive 相对路径（可选）", default: "")
+    var drivePath: String
+
+    @Parameter(title: "一句话备注（可选）", default: "")
+    var note: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("将 \(\.$itemTitle) 加入学习队列")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let result = await StudyQueueService.enqueueFromIntent(
+            title: itemTitle,
+            subject: subject,
+            kind: kind,
+            note: note,
+            sourceURL: sourceURL,
+            drivePath: drivePath
+        )
+        return .result(dialog: IntentDialog(stringLiteral: result.message))
+    }
+}
+
 struct StudyShortcutsProvider: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: OpenQueueHeadAppIntent(),
+            phrases: [
+                "用 \(.applicationName) 打开学习队列",
+                "在 \(.applicationName) 从白纸开始"
+            ],
+            shortTitle: "学习队列 #1",
+            systemImageName: "rectangle.split.2x1"
+        )
+        AppShortcut(
+            intent: EnqueueStudyItemAppIntent(),
+            phrases: [
+                "用 \(.applicationName) 加入学习队列"
+            ],
+            shortTitle: "加入学习队列",
+            systemImageName: "plus.circle"
+        )
         AppShortcut(
             intent: ContinueLastStudyAppIntent(),
             phrases: [

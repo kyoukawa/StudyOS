@@ -41,6 +41,7 @@ private struct StudyOSSceneRootView: View {
     @ObservedObject var kbSyncService: KBSyncService
     @ObservedObject var googleDriveAuth: GoogleDriveAuthService
     @ObservedObject var googleDriveSync: GoogleDriveSyncService
+    @ObservedObject var queueService: StudyQueueService
 
     @StateObject private var workspaceStore = WorkspaceStore()
 
@@ -50,6 +51,7 @@ private struct StudyOSSceneRootView: View {
             .environmentObject(kbSyncService)
             .environmentObject(googleDriveAuth)
             .environmentObject(googleDriveSync)
+            .environmentObject(queueService)
             .onOpenURL { url in
                 if googleDriveAuth.handleRedirectURL(url) {
                     return
@@ -106,6 +108,7 @@ struct StudyOSApp: App {
     @StateObject private var kbSyncService = KBSyncService()
     @StateObject private var googleDriveAuth = GoogleDriveAuthService()
     @StateObject private var googleDriveSync = GoogleDriveSyncService()
+    @StateObject private var queueService = StudyQueueService()
     @AppStorage("studyos.pencilOnlyDefault") private var pencilOnlyDefault: Bool = true
 
     init() {
@@ -118,7 +121,8 @@ struct StudyOSApp: App {
                 pencilOnlyDefault: pencilOnlyDefault,
                 kbSyncService: kbSyncService,
                 googleDriveAuth: googleDriveAuth,
-                googleDriveSync: googleDriveSync
+                googleDriveSync: googleDriveSync,
+                queueService: queueService
             )
         }
     }

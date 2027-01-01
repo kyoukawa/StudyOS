@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    @EnvironmentObject private var queueService: StudyQueueService
     @AppStorage("studyos.pencilOnlyDefault") private var pencilOnlyDefault: Bool = true
     @AppStorage("studyos.syncBackend") private var syncBackendRaw: String = StudySyncBackend.googleDrive.rawValue
     @AppStorage("studyos.backgroundAutoSync") private var backgroundAutoSync: Bool = true
@@ -14,6 +15,8 @@ struct SettingsView: View {
 
     @State private var syncTokenInput: String = ""
     @State private var syncTokenSavedNotice: Bool = false
+    @State private var queueTokenInput: String = ""
+    @State private var queueTokenSavedNotice: Bool = false
     @State private var cacheSizeText: String = "计算中…"
     @State private var showClearCacheConfirm: Bool = false
     @State private var showResetPresetsConfirm: Bool = false
@@ -199,6 +202,76 @@ struct SettingsView: View {
                 }
                 .listRowBackground(StudyOSGlassListRowSurface())
 
+                Section("学习队列（VPS）") {
+                    TextField("Base URL", text: $queueService.baseURLString)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                    SecureField("Access Token（可选，存 Keychain）", text: $queueTokenInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        Button("保存 Token") {
+                            let ok = KeychainStore.save(queueTokenInput, for: KeychainStore.Keys.queueAccessToken)
+                            queueTokenSavedNotice = ok && !queueTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        }
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .disabled(queueTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Spacer()
+
+                        if queueTokenSavedNotice || queueService.hasAccessToken {
+                            Button("删除", role: .destructive) {
+                                KeychainStore.delete(key: KeychainStore.Keys.queueAccessToken)
+                                queueTokenInput = ""
+                                queueTokenSavedNotice = false
+                            }
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                        }
+                    }
+
+                    HStack {
+                        Text("当前 #1")
+                        Spacer()
+                        Text(queueService.headItem?.title ?? "队列已空")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    LabeledContent("待处理", value: "\(queueService.pendingCount) 项")
+
+                    if queueService.offlineQueueCount > 0 {
+                        LabeledContent("离线待补发", value: "\(queueService.offlineQueueCount) 项")
+                    }
+
+                    Button {
+                        Task { await queueService.refreshHead() }
+                    } label: {
+                        if queueService.isLoading {
+                            HStack(spacing: StudyDesign.spacingS) {
+                                ProgressView().controlSize(.small)
+                                Text("刷新中…")
+                            }
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                        } else {
+                            Label("立即刷新 #1", systemImage: "arrow.clockwise")
+                                .frame(minHeight: StudyDesign.minTapTarget)
+                        }
+                    }
+                    .disabled(queueService.isLoading)
+
+                    if let queueError = queueService.lastError {
+                        HStack(spacing: StudyDesign.spacingS) {
+                            StudyStatusDot(state: .error, size: 6)
+                            Text(queueError).font(.caption).foregroundStyle(StudyDesign.danger)
+                        }
+                    }
+                }
+                .listRowBackground(StudyOSGlassListRowSurface())
+
                 Section("局域网同步（可选）") {
                     TextField("服务器地址", text: $kbSyncService.serverURLString)
                         .textInputAutocapitalization(.never)
@@ -261,6 +334,8 @@ struct SettingsView: View {
             .onAppear {
                 syncTokenInput = KeychainStore.load(key: KeychainStore.Keys.syncBearerToken) ?? ""
                 syncTokenSavedNotice = !syncTokenInput.isEmpty
+                queueTokenInput = KeychainStore.load(key: KeychainStore.Keys.queueAccessToken) ?? ""
+                queueTokenSavedNotice = !queueTokenInput.isEmpty
                 refreshCacheSize()
             }
             .confirmationDialog(
