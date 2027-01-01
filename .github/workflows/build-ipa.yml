@@ -4,6 +4,17 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional semver release tag (e.g. v2.6.0). Leave empty to auto-bump patch version."
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release when all builds and StudyOSTests pass"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build-unsigned-ipa:
@@ -232,3 +243,123 @@ jobs:
           path: StudyOSTests.xcresult
           if-no-files-found: ignore
           retention-days: 7
+
+  publish-release:
+    needs: [build-unsigned-ipa, simulator-smoke-test]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built unsigned IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: StudyOS-unsigned-ipa
+          path: release-assets
+
+      - name: Prepare version tag and carry forward Android APK
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # Inspect existing releases/tags to determine next patch version and latest release target
+          LATEST_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
+          LATEST_TARGET=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.target_commitish' 2>/dev/null || echo "")
+
+          if [ -n "$LATEST_TAG" ]; then
+            LATEST_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${LATEST_TAG}" --jq '.sha' 2>/dev/null || echo "$LATEST_TARGET")
+          else
+            LATEST_SHA=""
+          fi
+
+          if [ -z "$INPUT_TAG" ] && [ "$LATEST_SHA" = "$GITHUB_SHA" ]; then
+            echo "Latest release ${LATEST_TAG} already targets ${GITHUB_SHA}; skipping duplicate release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_TAG" ]; then
+            NEXT_TAG="$INPUT_TAG"
+          else
+            NEXT_TAG=$(python3 -c '
+          import json, os, re, subprocess
+          repo = os.environ["GITHUB_REPOSITORY"]
+          out = subprocess.check_output(["gh", "api", f"repos/{repo}/tags?per_page=100"], text=True)
+          tags = [t["name"] for t in json.loads(out)]
+          semver = [tuple(int(x) for x in m.groups()) for t in tags if (m := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t))]
+          if not semver:
+              print("v2.5.0")
+          else:
+              major, minor, patch = max(semver)
+              print(f"v{major}.{minor}.{patch + 1}")
+          ')
+          fi
+
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          echo "Computed release tag: $NEXT_TAG (previous latest: ${LATEST_TAG:-none})"
+
+          # Carry forward StudyOS-Reader-debug.apk from the previous latest release so /releases/latest always includes it
+          if [ -n "$LATEST_TAG" ]; then
+            gh release download "$LATEST_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "StudyOS-Reader-debug.apk" \
+              --dir release-assets \
+              --clobber || true
+          fi
+          ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          {
+            echo "## StudyOS ${TAG}"
+            echo ""
+            echo "本版本由 GitHub Actions 自动构建并通过 \`build-unsigned-ipa\` 与 \`StudyOSTests\` 全量验证（[CI Run #${GITHUB_RUN_ID}](${RUN_URL})）。"
+            echo ""
+            echo "### 安装包说明"
+            echo "- **iPadOS / iOS**：下载 \`StudyOS-unsigned.ipa\`，使用 AltStore / SideStore / Sideloadly / 爱思助手签名安装（要求 iPadOS 17.0+）。"
+            echo "- **Android 阅读伴侣**：下载 \`StudyOS-Reader-debug.apk\` 直接安装。"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              GENERATED=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                -f tag_name="$TAG" \
+                -f target_commitish="$GITHUB_SHA" \
+                -f previous_tag_name="$PREV_TAG" \
+                --jq '.body' 2>/dev/null || true)
+            else
+              GENERATED=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                -f tag_name="$TAG" \
+                -f target_commitish="$GITHUB_SHA" \
+                --jq '.body' 2>/dev/null || true)
+            fi
+            if [ -n "$GENERATED" ]; then
+              echo "$GENERATED"
+            fi
+          } > release-notes.md
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "StudyOS $TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
