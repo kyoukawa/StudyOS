@@ -199,6 +199,7 @@ struct LibraryFolderTile: View {
     @Environment(\.colorScheme) private var colorScheme
     let node: DocumentNode
     let colorPreset: LibraryFolderColorPreset
+    let iconSymbol: String
     let isFavorite: Bool
     let isSelecting: Bool
     let isSelected: Bool
@@ -206,6 +207,8 @@ struct LibraryFolderTile: View {
     let onOpen: () -> Void
     let onToggleFavorite: () -> Void
     let onChangeColor: (LibraryFolderColorPreset) -> Void
+    var onChangeIcon: ((LibraryFolderIconPreset) -> Void)? = nil
+    var onEditAppearance: (() -> Void)? = nil
 
     private var childCount: Int {
         node.children?.count ?? 0
@@ -213,7 +216,7 @@ struct LibraryFolderTile: View {
 
     var body: some View {
         let baseColor = colorPreset.bodyColor(colorScheme)
-        let glyph = LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name)
+        let glyph = iconSymbol
         let iconWidth: CGFloat = compact ? 104 : 124
         let iconHeight: CGFloat = compact ? 84 : 98
 
@@ -251,7 +254,7 @@ struct LibraryFolderTile: View {
                         // Centered subtle category glyph
                         Image(systemName: glyph)
                             .font(.system(size: compact ? 22 : 26, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.84))
+                            .foregroundStyle(Color.white.opacity(0.86))
                             .offset(y: 6)
 
                         if isSelecting {
@@ -310,6 +313,22 @@ struct LibraryFolderTile: View {
             }
             Button(action: onToggleFavorite) {
                 Label(isFavorite ? "取消收藏" : "添加到收藏夹", systemImage: isFavorite ? "star.slash" : "star")
+            }
+            if let onEditAppearance {
+                Button(action: onEditAppearance) {
+                    Label("自定义图标与颜色…", systemImage: "paintbrush")
+                }
+            }
+            if let onChangeIcon {
+                Menu("文件夹图标") {
+                    ForEach(LibraryFolderIconPreset.allCases) { preset in
+                        Button {
+                            onChangeIcon(preset)
+                        } label: {
+                            Label(preset.title, systemImage: preset.systemImage)
+                        }
+                    }
+                }
             }
             Menu("文件夹颜色") {
                 ForEach(LibraryFolderColorPreset.allCases) { preset in
@@ -518,6 +537,7 @@ struct LibraryListItemRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let node: DocumentNode
     let folderColor: LibraryFolderColorPreset
+    var folderIconSymbol: String? = nil
     let isFavorite: Bool
     let isActiveDocument: Bool
     let paneBadge: String?
@@ -527,12 +547,16 @@ struct LibraryListItemRow: View {
     let onOpen: () -> Void
     let onOpenInSplit: (() -> Void)?
     let onToggleFavorite: () -> Void
+    var onEditAppearance: (() -> Void)? = nil
 
     var body: some View {
         let accent = StudyDesign.accent(colorScheme)
         let tintColor = node.isDirectory
             ? folderColor.bodyColor(colorScheme)
             : LibraryFolderColorPreset.defaultPreset(for: node.subject).bodyColor(colorScheme)
+        let resolvedIcon = node.isDirectory
+            ? (folderIconSymbol ?? LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name))
+            : node.kind.iconName
 
         HStack(spacing: StudyDesign.spacingS) {
             if isSelecting {
@@ -545,11 +569,7 @@ struct LibraryListItemRow: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(tintColor.opacity(colorScheme == .dark ? 0.22 : 0.14))
                             .frame(width: 34, height: 34)
-                        Image(
-                            systemName: node.isDirectory
-                                ? LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name)
-                                : node.kind.iconName
-                        )
+                        Image(systemName: resolvedIcon)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(tintColor)
                     }
@@ -623,6 +643,188 @@ struct LibraryListItemRow: View {
                     .fill(accent.opacity(colorScheme == .dark ? 0.16 : 0.08))
             }
         }
+        .contextMenu {
+            Button(action: onOpen) {
+                Label(node.isDirectory ? "打开文件夹" : "打开文稿", systemImage: node.isDirectory ? "folder" : "doc.text")
+            }
+            if !node.isDirectory, let onOpenInSplit {
+                Button(action: onOpenInSplit) {
+                    Label("并排分屏打开", systemImage: "rectangle.split.2x1")
+                }
+            }
+            Button(action: onToggleFavorite) {
+                Label(isFavorite ? "取消收藏" : "添加到收藏夹", systemImage: isFavorite ? "star.slash" : "star")
+            }
+            if node.isDirectory, let onEditAppearance {
+                Button(action: onEditAppearance) {
+                    Label("自定义图标与颜色…", systemImage: "paintbrush")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Folder Appearance Customization Sheet (Color + Symbol Icon Picker)
+
+struct LibraryFolderAppearanceSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var workspaceStore: WorkspaceStore
+    let folder: DocumentNode
+
+    var body: some View {
+        let accent = StudyDesign.accent(colorScheme)
+        let currentColor = workspaceStore.folderColorPreset(for: folder)
+        let currentIconSymbol = workspaceStore.folderIconSymbol(for: folder)
+        let baseColor = currentColor.bodyColor(colorScheme)
+
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: StudyDesign.spacingXL) {
+                    // Live sculpted folder preview
+                    VStack(spacing: StudyDesign.spacingS) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(baseColor.opacity(colorScheme == .dark ? 0.52 : 0.72))
+                                .frame(width: 124, height: 84)
+                                .offset(y: -4)
+
+                            LibraryFolderShape()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [baseColor.opacity(0.92), baseColor],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .overlay(
+                                    LibraryFolderShape()
+                                        .stroke(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.26), lineWidth: StudyDesign.hairlineWidth)
+                                )
+                                .frame(width: 124, height: 98)
+                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 8, x: 0, y: 4)
+
+                            Image(systemName: currentIconSymbol)
+                                .font(.system(size: 28, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.90))
+                                .offset(y: 6)
+                        }
+                        .padding(.top, StudyDesign.spacingS)
+
+                        Text(folder.name)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+
+                    // Calm 60-30-10 color palette
+                    VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+                        Text("文件夹颜色")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5),
+                            spacing: 12
+                        ) {
+                            ForEach(LibraryFolderColorPreset.allCases) { preset in
+                                let isSelected = preset == currentColor
+                                Button {
+                                    withAnimation(.snappy(duration: 0.18)) {
+                                        workspaceStore.setFolderColor(preset, for: folder)
+                                    }
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        ZStack {
+                                            Circle()
+                                                .fill(preset.bodyColor(colorScheme))
+                                                .frame(width: 30, height: 30)
+                                            if isSelected {
+                                                Circle()
+                                                    .strokeBorder(accent, lineWidth: 2.2)
+                                                    .frame(width: 38, height: 38)
+                                            }
+                                        }
+                                        .frame(height: 40)
+                                        Text(preset.title)
+                                            .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? accent : .secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Customizable symbol icon picker
+                    VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+                        Text("居中图标")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
+                            spacing: 8
+                        ) {
+                            ForEach(LibraryFolderIconPreset.allCases) { preset in
+                                let isSelected = currentIconSymbol == preset.systemImage
+                                Button {
+                                    withAnimation(.snappy(duration: 0.18)) {
+                                        workspaceStore.setFolderIcon(preset, for: folder)
+                                    }
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: preset.systemImage)
+                                            .font(.system(size: 16, weight: isSelected ? .semibold : .medium))
+                                        Text(preset.title)
+                                            .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(isSelected ? accent : .primary)
+                                    .frame(maxWidth: .infinity, minHeight: 54)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                            .fill(isSelected ? accent.opacity(0.14) : StudyDesign.mutedFill(colorScheme))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                                            .strokeBorder(isSelected ? accent.opacity(0.45) : .clear, lineWidth: StudyDesign.hairlineWidth)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            workspaceStore.resetFolderAppearance(for: folder)
+                        }
+                    } label: {
+                        Label("恢复默认图标与颜色", systemImage: "arrow.counterclockwise")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                            .background(
+                                StudyDesign.mutedFill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(StudyDesign.spacingL)
+            }
+            .background(StudyDesign.paperSurface(colorScheme).ignoresSafeArea())
+            .navigationTitle("自定义文件夹外观")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -767,6 +969,7 @@ struct StudyLibraryBrowserView: View {
     @State private var showViewSortPopover: Bool = false
     @State private var isSelecting: Bool = false
     @State private var selectedKeys: Set<String> = []
+    @State private var editingFolderNode: DocumentNode? = nil
 
     private var currentFolderStack: [DocumentNode] {
         var stack: [DocumentNode] = []
@@ -780,6 +983,23 @@ struct StudyLibraryBrowserView: View {
             }
         }
         return stack
+    }
+
+    private var isAtRootHome: Bool {
+        activeFilter == .documents
+            && currentFolderStack.isEmpty
+            && workspaceStore.selectedSubjectFilter == nil
+            && workspaceStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func returnToRootHome() {
+        withAnimation(.snappy(duration: 0.2)) {
+            folderPathIDs.removeAll()
+            activeFilter = .documents
+            workspaceStore.selectedSubjectFilter = nil
+            workspaceStore.searchQuery = ""
+            showSearchBar = false
+        }
     }
 
     private var displayedNodes: [DocumentNode] {
@@ -866,10 +1086,30 @@ struct StudyLibraryBrowserView: View {
             }
         }
         .background(StudyDesign.paperSurface(colorScheme).ignoresSafeArea())
+        .sheet(item: $editingFolderNode) { folder in
+            LibraryFolderAppearanceSheet(workspaceStore: workspaceStore, folder: folder)
+        }
     }
 
     private func libraryHeaderBar(accent: Color) -> some View {
         HStack(spacing: StudyDesign.spacingS) {
+            if !isAtRootHome {
+                Button(action: returnToRootHome) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "house.fill")
+                            .font(.caption.weight(.semibold))
+                        Text("回主页")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(accent.opacity(0.12), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("回主页")
+            }
+
             StudySegmentedPill(
                 items: SidebarTab.allCases,
                 selection: $activeFilter,
@@ -983,13 +1223,9 @@ struct StudyLibraryBrowserView: View {
     private func breadcrumbBar(accent: Color) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        folderPathIDs.removeAll()
-                    }
-                } label: {
-                    Label(workspaceStore.mountedFolderName, systemImage: "books.vertical")
-                        .font(.caption.weight(.medium))
+                Button(action: returnToRootHome) {
+                    Label("回主页", systemImage: "house.fill")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
                 }
                 .buttonStyle(.plain)
@@ -1057,6 +1293,7 @@ struct StudyLibraryBrowserView: View {
             LibraryFolderTile(
                 node: node,
                 colorPreset: workspaceStore.folderColorPreset(for: node),
+                iconSymbol: workspaceStore.folderIconSymbol(for: node),
                 isFavorite: isFav,
                 isSelecting: isSelecting,
                 isSelected: isSelected,
@@ -1078,6 +1315,12 @@ struct StudyLibraryBrowserView: View {
                 },
                 onChangeColor: { preset in
                     workspaceStore.setFolderColor(preset, for: node)
+                },
+                onChangeIcon: { preset in
+                    workspaceStore.setFolderIcon(preset, for: node)
+                },
+                onEditAppearance: {
+                    editingFolderNode = node
                 }
             )
         } else {
@@ -1111,6 +1354,7 @@ struct StudyLibraryBrowserView: View {
         LibraryListItemRow(
             node: node,
             folderColor: workspaceStore.folderColorPreset(for: node),
+            folderIconSymbol: node.isDirectory ? workspaceStore.folderIconSymbol(for: node) : nil,
             isFavorite: workspaceStore.isFavorite(node),
             isActiveDocument: false,
             paneBadge: nil,
@@ -1134,7 +1378,8 @@ struct StudyLibraryBrowserView: View {
                 withAnimation(.snappy(duration: 0.18)) {
                     _ = workspaceStore.toggleFavorite(node)
                 }
-            }
+            },
+            onEditAppearance: node.isDirectory ? { editingFolderNode = node } : nil
         )
     }
 

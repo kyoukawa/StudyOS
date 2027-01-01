@@ -2586,6 +2586,8 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(storeA.isFavorite(folderNode))
         XCTAssertTrue(storeA.isFavorite(pdfNode))
         storeA.setFolderColor(.sageGreen, for: folderNode)
+        storeA.setFolderIcon(.flask, for: folderNode)
+        XCTAssertEqual(storeA.folderIconSymbol(for: folderNode), LibraryFolderIconPreset.flask.systemImage)
 
         let storeB = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
         XCTAssertEqual(storeB.libraryLayoutMode, .list)
@@ -2594,6 +2596,23 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(storeB.isFavorite(folderNode))
         XCTAssertTrue(storeB.isFavorite(pdfNode))
         XCTAssertEqual(storeB.folderColorPreset(for: folderNode), .sageGreen)
+        XCTAssertEqual(storeB.customFolderIconPreset(for: folderNode), .flask)
+        XCTAssertEqual(storeB.folderIconSymbol(for: folderNode), LibraryFolderIconPreset.flask.systemImage)
+
+        storeB.resetFolderAppearance(for: folderNode)
+        XCTAssertNil(storeB.customFolderIconPreset(for: folderNode))
+        XCTAssertEqual(storeB.folderColorPreset(for: folderNode), LibraryFolderColorPreset.defaultPreset(for: folderNode.subject))
+        XCTAssertEqual(storeB.folderIconSymbol(for: folderNode), LibraryFolderColorPreset.categoryGlyph(for: folderNode.subject, folderName: folderNode.name))
+
+        // Verify returning to home from an active document clears workbench panes cleanly.
+        let workbench = MultiDocWorkbenchController()
+        workbench.openDocument(pdfNode, in: .left, atPage: 0, workspaceStore: storeB)
+        XCTAssertNotNil(workbench.leftPane.selectedDocument)
+        workbench.resetAllPanes()
+        storeB.selectedDocument = nil
+        XCTAssertNil(workbench.leftPane.selectedDocument)
+        XCTAssertNil(workbench.rightPane.selectedDocument)
+        XCTAssertNil(storeB.selectedDocument)
 
         // 2. Sorting rules across all 4 sort fields & recursive favorite collection.
         let byNameAsc = LibraryBrowserLogic.sortedNodes([pdfNode, mdNode], by: .name, order: .ascending)

@@ -28,6 +28,7 @@ struct UnifiedReaderTopBar: View {
     let onToggleTeX: () -> Void
     let onTogglePencilOnly: () -> Void
     var onShowEInkPopover: (() -> Void)? = nil
+    var onReturnToHome: (() -> Void)? = nil
     let onShowShiftPopover: () -> Void
     let onClearPage: () -> Void
     let onHideChrome: () -> Void
@@ -179,6 +180,32 @@ struct UnifiedReaderTopBar: View {
             }
 
             if let doc = activeDocument {
+                if let onReturnToHome {
+                    Button(action: onReturnToHome) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "house")
+                                .font(.system(size: 13, weight: .semibold))
+                            if !isPhoneWidth && !isCompact {
+                                Text("回主页")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .foregroundStyle(StudyDesign.accent(colorScheme))
+                        .padding(.horizontal, (!isPhoneWidth && !isCompact) ? 9 : 0)
+                        .frame(minWidth: (!isPhoneWidth && !isCompact) ? nil : 34, minHeight: 34)
+                        .background(
+                            StudyDesign.accent(colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10),
+                            in: Capsule(style: .continuous)
+                        )
+                        .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("回主页")
+                    .help("返回图标网格资料库主页")
+                }
+
                 if doc.kind == .pdf && !showPairedTeXSource {
                     if !workbench.isShowingDualDocuments {
                         navigatorPill

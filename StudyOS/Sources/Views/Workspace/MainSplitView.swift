@@ -335,6 +335,7 @@ struct MainSplitView: View {
                 showToast(pencilOnly ? "已切换仅 Pencil 书写" : "已切换手指 + Pencil 书写")
             },
             onShowEInkPopover: { showEInkPopover = true },
+            onReturnToHome: returnToLibraryHome,
             onShowShiftPopover: { showShiftPopover = true },
             onClearPage: { showClearConfirm = true },
             onHideChrome: {
@@ -424,7 +425,8 @@ struct MainSplitView: View {
                     isSidebarPresented = false
                 }
                 showToast("已在\(paneID.label)打开：\(node.name)")
-            }
+            },
+            onReturnToHome: returnToLibraryHome
         )
         .transition(.move(edge: .leading).combined(with: .opacity))
         .zIndex(41)
@@ -790,6 +792,18 @@ struct MainSplitView: View {
                 startLiveFocusSession(durationMinutes: minutes)
             }
         }
+    }
+
+    private func returnToLibraryHome() {
+        workbench.flushAllPendingSaves()
+        DrawingStore.shared.flushMetadataImmediately()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+            isSidebarPresented = false
+            workbench.resetAllPanes()
+            workspaceStore.selectedDocument = nil
+        }
+        sceneSnapshotJSON = ""
+        syncPlatformSnapshots()
     }
 
     private func openDocumentInPane(_ node: DocumentNode, paneID: WorkspacePaneID, atPage initialPage: Int?) {

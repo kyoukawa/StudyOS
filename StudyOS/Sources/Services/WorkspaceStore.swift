@@ -47,6 +47,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var lastSyncTimestamp: Date?
     @Published var favoriteItemKeys: Set<String> = []
     @Published var customFolderColors: [String: String] = [:]
+    @Published var customFolderIcons: [String: String] = [:]
     @Published var libraryLayoutMode: LibraryLayoutMode = .grid
     @Published var librarySortField: LibrarySortField = .modifiedAt
     @Published var librarySortOrder: LibrarySortOrder = .descending
@@ -57,6 +58,7 @@ final class WorkspaceStore: ObservableObject {
     private let seenDatesKey = "studyos.lastSeenModifiedDates"
     private let favoriteItemKeysStorageKey = "studyos.favoriteItemKeys.v1"
     private let customFolderColorsStorageKey = "studyos.folderColors.v1"
+    private let customFolderIconsStorageKey = "studyos.folderIcons.v1"
     private let libraryLayoutModeStorageKey = "studyos.libraryLayoutMode.v1"
     private let librarySortFieldStorageKey = "studyos.librarySortField.v1"
     private let librarySortOrderStorageKey = "studyos.librarySortOrder.v1"
@@ -710,6 +712,34 @@ final class WorkspaceStore: ObservableObject {
         persistCustomFolderColors()
     }
 
+    func folderIconSymbol(for node: DocumentNode) -> String {
+        if let raw = customFolderIcons[node.logicalKey], !raw.isEmpty {
+            return raw
+        }
+        return LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name)
+    }
+
+    func customFolderIconPreset(for node: DocumentNode) -> LibraryFolderIconPreset? {
+        guard let raw = customFolderIcons[node.logicalKey] else { return nil }
+        return LibraryFolderIconPreset(rawValue: raw)
+    }
+
+    func setFolderIcon(_ preset: LibraryFolderIconPreset?, for node: DocumentNode) {
+        if let preset {
+            customFolderIcons[node.logicalKey] = preset.rawValue
+        } else {
+            customFolderIcons.removeValue(forKey: node.logicalKey)
+        }
+        persistCustomFolderIcons()
+    }
+
+    func resetFolderAppearance(for node: DocumentNode) {
+        customFolderColors.removeValue(forKey: node.logicalKey)
+        customFolderIcons.removeValue(forKey: node.logicalKey)
+        persistCustomFolderColors()
+        persistCustomFolderIcons()
+    }
+
     func setLibraryLayoutMode(_ mode: LibraryLayoutMode) {
         guard libraryLayoutMode != mode else { return }
         libraryLayoutMode = mode
@@ -733,6 +763,9 @@ final class WorkspaceStore: ObservableObject {
         }
         if let savedColors = userDefaults.dictionary(forKey: customFolderColorsStorageKey) as? [String: String] {
             customFolderColors = savedColors
+        }
+        if let savedIcons = userDefaults.dictionary(forKey: customFolderIconsStorageKey) as? [String: String] {
+            customFolderIcons = savedIcons
         }
         if let rawMode = userDefaults.string(forKey: libraryLayoutModeStorageKey),
            let mode = LibraryLayoutMode(rawValue: rawMode) {
@@ -760,6 +793,10 @@ final class WorkspaceStore: ObservableObject {
 
     private func persistCustomFolderColors() {
         userDefaults.set(customFolderColors, forKey: customFolderColorsStorageKey)
+    }
+
+    private func persistCustomFolderIcons() {
+        userDefaults.set(customFolderIcons, forKey: customFolderIconsStorageKey)
     }
 
     private func filterNodes(_ nodes: [DocumentNode], query: String, subject: SubjectTag?) -> [DocumentNode] {

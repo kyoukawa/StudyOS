@@ -413,6 +413,49 @@ enum LibraryFolderColorPreset: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+enum LibraryFolderIconPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case folder = "folder.fill"
+    case book = "book.closed.fill"
+    case books = "books.vertical.fill"
+    case flask = "flask.fill"
+    case graduationCap = "graduationcap.fill"
+    case pencil = "pencil.and.outline"
+    case star = "star.fill"
+    case function = "function"
+    case atom = "atom"
+    case abc = "textformat.abc"
+    case globe = "globe.asia.australia.fill"
+    case document = "doc.text.fill"
+    case lightbulb = "lightbulb.fill"
+    case bookmark = "bookmark.fill"
+    case chart = "chart.xyaxis.line"
+    case tray = "tray.and.arrow.down.fill"
+
+    var id: String { rawValue }
+    var systemImage: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .folder: return "文件夹"
+        case .book: return "书本"
+        case .books: return "书架"
+        case .flask: return "实验"
+        case .graduationCap: return "考试"
+        case .pencil: return "笔记"
+        case .star: return "重点"
+        case .function: return "数学"
+        case .atom: return "物理"
+        case .abc: return "英语"
+        case .globe: return "地理"
+        case .document: return "讲义"
+        case .lightbulb: return "灵感"
+        case .bookmark: return "错题"
+        case .chart: return "图表"
+        case .tray: return "归档"
+        }
+    }
+}
+
 enum LibraryBrowserLogic {
     static func sortedNodes(
         _ nodes: [DocumentNode],
