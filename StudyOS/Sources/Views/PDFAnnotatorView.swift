@@ -89,7 +89,7 @@ final class PDFReaderController: ObservableObject {
         case .lasso:
             self.isEraserActive = false
             self.isLassoActive = true
-        case .pen:
+        case .pen, .shape:
             self.isEraserActive = false
             self.isLassoActive = false
         }
@@ -1672,6 +1672,9 @@ private struct PDFInkRepresentable: UIViewRepresentable {
         }
 
         func flushAllPendingSaves() {
+            for overlay in overlayByPageIndex.values {
+                _ = overlay.liveCanvas.commitDraftShapeIfNeeded()
+            }
             let pagesToFlush = dirtyPages.union(pendingSaveWorkItems.keys)
             for pageIndex in pagesToFlush {
                 flushSave(forPageIndex: pageIndex)

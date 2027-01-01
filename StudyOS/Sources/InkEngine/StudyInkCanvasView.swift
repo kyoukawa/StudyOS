@@ -34,6 +34,17 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
                 } else {
                     clearSelection()
                 }
+                if case let .shape(kind, colorRGBA, width) = activeTool {
+                    if var currentDraft = draftShape {
+                        currentDraft.kind = kind
+                        currentDraft.color = colorRGBA
+                        currentDraft.width = width
+                        draftShape = currentDraft
+                        updateDraftShapeVisuals()
+                    }
+                } else {
+                    commitDraftShapeIfNeeded()
+                }
                 eraserCursorPoint = nil
                 updateEraserCursorLayer()
             }
@@ -63,7 +74,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    var canUndo: Bool { !undoStack.isEmpty }
+    var canUndo: Bool { !undoStack.isEmpty || draftShape != nil }
     var canRedo: Bool { !redoStack.isEmpty }
 
     var onDocumentChanged: ((StudyInkDocument, CGRect?) -> Void)?
@@ -124,6 +135,31 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorPoint: CGPoint = .zero
     private var holdAnchorTimestamp: TimeInterval = 0
     private var didSnapCurrentStroke = false
+
+    // Standalone Shape (`图形`) tool state (live drag-to-place + move/resize handles)
+    private struct DraftShapeSession {
+        var kind: StudyVectorShapeKind
+        var start: CGPoint
+        var end: CGPoint
+        var color: StudyColorRGBA
+        var width: CGFloat
+    }
+
+    private enum ShapeDragMode {
+        case none
+        case creating
+        case moving(lastPoint: CGPoint)
+        case draggingStart
+        case draggingEnd
+        case resizingBox(anchor: CGPoint)
+    }
+
+    private var draftShape: DraftShapeSession?
+    private var shapeDragMode: ShapeDragMode = .none
+    private let shapeGuideBoxLayer = CAShapeLayer()
+    private var shapeHandleLayers: [CAShapeLayer] = []
+    private static let shapeHandleVisualRadius: CGFloat = 6.5
+    private static let shapeHandleHitRadius: CGFloat = 26.0
 
     // Direct vector eraser state (aggregated into a single undo command per gesture)
     private var isErasing = false
@@ -198,6 +234,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     override func removeFromSuperview() {
         cancelHoldTimer()
+        commitDraftShapeIfNeeded()
         finishPencilTouchTrackingIfNeeded()
         super.removeFromSuperview()
     }
@@ -247,6 +284,25 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         wetCoreShapeLayer.lineJoin = .round
         wetCoreShapeLayer.isHidden = true
         wetLayerContainer.addSublayer(wetCoreShapeLayer)
+
+        shapeGuideBoxLayer.fillColor = nil
+        shapeGuideBoxLayer.lineWidth = 1.25
+        shapeGuideBoxLayer.lineDashPattern = [5, 4]
+        shapeGuideBoxLayer.lineCap = .round
+        shapeGuideBoxLayer.isHidden = true
+        layer.addSublayer(shapeGuideBoxLayer)
+
+        shapeHandleLayers.removeAll()
+        for _ in 0..<4 {
+            let handle = CAShapeLayer()
+            handle.lineWidth = 2.0
+            handle.shadowRadius = 2.5
+            handle.shadowOffset = CGSize(width: 0, height: 1)
+            handle.shadowOpacity = 0.22
+            handle.isHidden = true
+            layer.addSublayer(handle)
+            shapeHandleLayers.append(handle)
+        }
 
         eraserCursorLayer.fillColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.25)
         eraserCursorLayer.strokeColor = CGColor(srgbRed: 0.22, green: 0.26, blue: 0.34, alpha: 0.65)
@@ -340,9 +396,16 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             : UIColor.white.withAlphaComponent(0.65)
         ).cgColor
 
-        for shape in [lassoLoopLayer, selectionBoxLayer] {
+        for shape in [lassoLoopLayer, selectionBoxLayer, shapeGuideBoxLayer] {
             shape.strokeColor = accentCG
             shape.shadowColor = haloCG
+        }
+
+        let handleFillCG = UIColor.systemBackground.resolvedColor(with: tc).cgColor
+        for handle in shapeHandleLayers {
+            handle.fillColor = handleFillCG
+            handle.strokeColor = accentCG
+            handle.shadowColor = UIColor.black.cgColor
         }
 
         let separatorCG = UIColor.separator.resolvedColor(with: tc).cgColor
@@ -536,6 +599,11 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @discardableResult
     func performUndo() -> Bool {
+        if draftShape != nil {
+            cancelDraftShape()
+            onUndoStateChanged?(canUndo, canRedo)
+            return true
+        }
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
@@ -555,6 +623,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @discardableResult
     func performRedo() -> Bool {
+        cancelDraftShape()
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
@@ -573,6 +642,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     func clearAll() {
+        cancelDraftShape()
         cancelHoldTimer()
         resetActiveGestureState()
         clearSelection()
@@ -972,6 +1042,10 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             clearSelection()
             beginPenStroke(touch: touch, event: event, brush: brush, color: colorRGBA, width: width)
 
+        case let .shape(kind, colorRGBA, width):
+            clearSelection()
+            beginShapeInteraction(at: loc, kind: kind, color: colorRGBA, width: width)
+
         case let .eraser(mode, radius):
             clearSelection()
             isErasing = true
@@ -1011,6 +1085,10 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         case .pen:
             guard isDrawingStroke else { return }
             movePenStroke(touch: touch, event: event)
+
+        case .shape:
+            let loc = touch.preciseLocation(in: self)
+            moveShapeInteraction(to: loc)
 
         case let .eraser(mode, radius):
             guard isErasing else { return }
@@ -1075,6 +1153,9 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             guard isDrawingStroke else { return }
             endPenStroke(touch: touch, event: event)
 
+        case .shape:
+            endShapeInteraction()
+
         case .eraser:
             guard isErasing else { return }
             finalizeEraseUndo()
@@ -1102,7 +1183,16 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         if isDrawingStroke {
             resetActiveGestureState()
             clearWetInkLayers()
-        } else if isErasing {
+        } else if case .creating = shapeDragMode {
+            cancelDraftShape()
+            onUndoStateChanged?(canUndo, canRedo)
+        } else if case .none = shapeDragMode {
+            // Keep existing idle draft shape if any
+        } else {
+            shapeDragMode = .none
+        }
+
+        if isErasing {
             finalizeEraseUndo()
             isErasing = false
             lastErasePoint = nil
@@ -1122,6 +1212,308 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         guard isTrackingPencilTouch else { return }
         isTrackingPencilTouch = false
         onPencilStrokeEnded?()
+    }
+
+    // MARK: - Standalone Shape Tool (Drag-to-Place, Move & Resize Handles)
+
+    var hasActiveDraftShape: Bool { draftShape != nil }
+
+    var activeDraftShapeBounds: CGRect? {
+        guard let draft = draftShape else { return nil }
+        let strokes = buildDraftShapeStrokes(for: draft)
+        guard !strokes.isEmpty else { return nil }
+        return strokes.reduce(CGRect.null) { unionBounds($0, $1.boundingBox) }
+    }
+
+    func placeDraftShapeForTesting(
+        kind: StudyVectorShapeKind,
+        from start: CGPoint,
+        to end: CGPoint,
+        color: StudyColorRGBA,
+        width: CGFloat
+    ) {
+        commitDraftShapeIfNeeded()
+        draftShape = DraftShapeSession(kind: kind, start: start, end: end, color: color, width: width)
+        shapeDragMode = .none
+        updateDraftShapeVisuals()
+        onUndoStateChanged?(canUndo, canRedo)
+    }
+
+    func moveDraftShapeForTesting(dx: CGFloat, dy: CGFloat) {
+        guard var draft = draftShape else { return }
+        draft.start = CGPoint(x: draft.start.x + dx, y: draft.start.y + dy)
+        draft.end = CGPoint(x: draft.end.x + dx, y: draft.end.y + dy)
+        draftShape = draft
+        updateDraftShapeVisuals()
+    }
+
+    func resizeDraftShapeForTesting(toEnd end: CGPoint) {
+        guard var draft = draftShape else { return }
+        draft.end = end
+        draftShape = draft
+        updateDraftShapeVisuals()
+    }
+
+    @discardableResult
+    func commitDraftShapeIfNeeded() -> Bool {
+        guard let draft = draftShape else { return false }
+        let strokes = buildDraftShapeStrokes(for: draft)
+        draftShape = nil
+        shapeDragMode = .none
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hideDraftShapeOverlays()
+        hideAllWetInkLayers()
+        CATransaction.commit()
+
+        guard !strokes.isEmpty else {
+            onUndoStateChanged?(canUndo, canRedo)
+            return false
+        }
+
+        var committed: [StudyStroke] = []
+        committed.reserveCapacity(strokes.count)
+        var dirty: CGRect = .null
+        for var stroke in strokes {
+            stroke.id = UUID()
+            stroke.updatedAt = nextMutationTimestamp()
+            stroke.recomputeBounds()
+            committed.append(stroke)
+            _document.append(stroke)
+            dirty = unionBounds(dirty, stroke.boundingBox)
+        }
+
+        pushUndo(.addStrokes(committed))
+        let paddedDirty = dirty.isNull ? nil : dirty.insetBy(dx: -16, dy: -16)
+        syncFallbackCommittedLayer(invalidateRect: paddedDirty)
+        onDocumentChanged?(_document, paddedDirty)
+        return true
+    }
+
+    private func cancelDraftShape() {
+        draftShape = nil
+        shapeDragMode = .none
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hideDraftShapeOverlays()
+        hideAllWetInkLayers()
+        CATransaction.commit()
+    }
+
+    private func beginShapeInteraction(
+        at loc: CGPoint,
+        kind: StudyVectorShapeKind,
+        color: StudyColorRGBA,
+        width: CGFloat
+    ) {
+        if let existing = draftShape {
+            if let hitMode = hitTestDraftShape(existing, at: loc) {
+                shapeDragMode = hitMode
+                return
+            }
+            // User tapped/dragged outside the placed draft shape: finalize it and begin a new shape.
+            commitDraftShapeIfNeeded()
+        }
+
+        draftShape = DraftShapeSession(
+            kind: kind,
+            start: loc,
+            end: loc,
+            color: color,
+            width: width
+        )
+        shapeDragMode = .creating
+        updateDraftShapeVisuals()
+        onUndoStateChanged?(canUndo, canRedo)
+    }
+
+    private func moveShapeInteraction(to loc: CGPoint) {
+        guard var draft = draftShape else { return }
+        switch shapeDragMode {
+        case .none:
+            return
+        case .creating:
+            draft.end = loc
+        case .draggingStart:
+            draft.start = loc
+        case .draggingEnd:
+            draft.end = loc
+        case let .resizingBox(anchor):
+            draft.start = anchor
+            draft.end = loc
+        case let .moving(lastPoint):
+            let dx = loc.x - lastPoint.x
+            let dy = loc.y - lastPoint.y
+            draft.start = CGPoint(x: draft.start.x + dx, y: draft.start.y + dy)
+            draft.end = CGPoint(x: draft.end.x + dx, y: draft.end.y + dy)
+            shapeDragMode = .moving(lastPoint: loc)
+        }
+        draftShape = draft
+        updateDraftShapeVisuals()
+    }
+
+    private func endShapeInteraction() {
+        defer { shapeDragMode = .none }
+        guard var draft = draftShape else { return }
+
+        if draft.kind.isEndpointDefined {
+            draft.end = StudyVectorShapeBuilder.snappedEndpoint(from: draft.start, to: draft.end)
+            draftShape = draft
+        }
+
+        let span = hypot(draft.end.x - draft.start.x, draft.end.y - draft.start.y)
+        if case .creating = shapeDragMode, span < 8.0 {
+            cancelDraftShape()
+            onUndoStateChanged?(canUndo, canRedo)
+            return
+        }
+
+        updateDraftShapeVisuals()
+        onUndoStateChanged?(canUndo, canRedo)
+    }
+
+    private func hitTestDraftShape(_ draft: DraftShapeSession, at point: CGPoint) -> ShapeDragMode? {
+        if draft.kind.isEndpointDefined {
+            let snappedEnd = StudyVectorShapeBuilder.snappedEndpoint(from: draft.start, to: draft.end)
+            if hypot(point.x - draft.start.x, point.y - draft.start.y) <= Self.shapeHandleHitRadius {
+                return .draggingStart
+            }
+            if hypot(point.x - snappedEnd.x, point.y - snappedEnd.y) <= Self.shapeHandleHitRadius {
+                return .draggingEnd
+            }
+            if Self.distanceFromPoint(point, toSegmentFrom: draft.start, to: snappedEnd) <= 18.0 {
+                return .moving(lastPoint: point)
+            }
+            return nil
+        }
+
+        let rect = StudyVectorShapeBuilder.normalizedRect(from: draft.start, to: draft.end)
+        let corners: [(point: CGPoint, opposite: CGPoint)] = [
+            (CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY)),
+            (CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.minX, y: rect.maxY)),
+            (CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.minY)),
+            (CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.minY))
+        ]
+        for corner in corners {
+            if hypot(point.x - corner.point.x, point.y - corner.point.y) <= Self.shapeHandleHitRadius {
+                return .resizingBox(anchor: corner.opposite)
+            }
+        }
+        if rect.insetBy(dx: -14, dy: -14).contains(point) {
+            return .moving(lastPoint: point)
+        }
+        return nil
+    }
+
+    private func buildDraftShapeStrokes(for draft: DraftShapeSession) -> [StudyStroke] {
+        StudyVectorShapeBuilder.buildStrokes(
+            kind: draft.kind,
+            from: draft.start,
+            to: draft.end,
+            color: draft.color,
+            width: draft.width,
+            brush: .ballpoint,
+            snapAngles: true,
+            timestamp: 0
+        )
+    }
+
+    private func updateDraftShapeVisuals() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard let draft = draftShape else {
+            hideDraftShapeOverlays()
+            hideAllWetInkLayers()
+            return
+        }
+
+        let strokes = buildDraftShapeStrokes(for: draft)
+        let scale = max(window?.screen.scale ?? 2.0, 2.0)
+
+        wetPrimaryShapeLayer.isHidden = true
+        wetPrimaryShapeLayer.path = nil
+        wetCoreShapeLayer.isHidden = true
+        wetCoreShapeLayer.path = nil
+
+        while wetSnappedLayerPool.count < strokes.count {
+            let shape = CAShapeLayer()
+            shape.fillRule = .nonZero
+            shape.strokeColor = nil
+            shape.isHidden = true
+            wetLayerContainer.addSublayer(shape)
+            wetSnappedLayerPool.append(shape)
+        }
+        for (idx, stroke) in strokes.enumerated() {
+            let layer = wetSnappedLayerPool[idx]
+            layer.path = StudyInkRenderer.buildRibbonPath(for: stroke, scale: scale)
+            layer.fillColor = wetFillCGColor(for: stroke.color, brush: stroke.brush)
+            layer.isHidden = false
+        }
+        if wetSnappedLayerPool.count > strokes.count {
+            for idx in strokes.count..<wetSnappedLayerPool.count {
+                wetSnappedLayerPool[idx].isHidden = true
+                wetSnappedLayerPool[idx].path = nil
+            }
+        }
+
+        let handlePoints: [CGPoint]
+        if draft.kind.isEndpointDefined {
+            let snappedEnd = StudyVectorShapeBuilder.snappedEndpoint(from: draft.start, to: draft.end)
+            handlePoints = [draft.start, snappedEnd]
+            shapeGuideBoxLayer.isHidden = true
+            shapeGuideBoxLayer.path = nil
+        } else {
+            let rect = StudyVectorShapeBuilder.normalizedRect(from: draft.start, to: draft.end)
+            if rect.width >= 4 || rect.height >= 4 {
+                shapeGuideBoxLayer.path = CGPath(roundedRect: rect.insetBy(dx: -4, dy: -4), cornerWidth: 4, cornerHeight: 4, transform: nil)
+                shapeGuideBoxLayer.isHidden = false
+            } else {
+                shapeGuideBoxLayer.isHidden = true
+                shapeGuideBoxLayer.path = nil
+            }
+            handlePoints = [
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY)
+            ]
+        }
+
+        let r = Self.shapeHandleVisualRadius
+        for (idx, handleLayer) in shapeHandleLayers.enumerated() {
+            if idx < handlePoints.count {
+                let pt = handlePoints[idx]
+                handleLayer.path = CGPath(
+                    ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2.0, height: r * 2.0),
+                    transform: nil
+                )
+                handleLayer.isHidden = false
+            } else {
+                handleLayer.isHidden = true
+                handleLayer.path = nil
+            }
+        }
+    }
+
+    private func hideDraftShapeOverlays() {
+        shapeGuideBoxLayer.isHidden = true
+        shapeGuideBoxLayer.path = nil
+        for handle in shapeHandleLayers {
+            handle.isHidden = true
+            handle.path = nil
+        }
+    }
+
+    private static func distanceFromPoint(_ p: CGPoint, toSegmentFrom a: CGPoint, to b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 1e-6 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        return hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
     }
 
     // MARK: - Pen Capture & Draw-and-Hold

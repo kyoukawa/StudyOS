@@ -13,6 +13,7 @@ final class StudyInkToolStore: ObservableObject {
     static let shared = StudyInkToolStore()
 
     static let penWidthRange: ClosedRange<CGFloat> = 0.8...12.0
+    static let shapeWidthRange: ClosedRange<CGFloat> = 1.0...10.0
     static let markerWidthRange: ClosedRange<CGFloat> = 6.0...32.0
     static let eraserRadiusRange: ClosedRange<CGFloat> = 6.0...36.0
     static let markerSlotIndex = 3
@@ -48,6 +49,9 @@ final class StudyInkToolStore: ObservableObject {
         static let eraserMode = "studyos.ink.eraserMode.v2"
         static let eraserRadius = "studyos.ink.eraserRadius.v2"
         static let fountainPenTuning = "studyos.ink.fountainPenTuning.v1"
+        static let shapeKind = "studyos.ink.shapeKind.v1"
+        static let shapeColor = "studyos.ink.shapeColor.v1"
+        static let shapeWidth = "studyos.ink.shapeWidth.v1"
     }
 
     @Published var activeTool: StudyActiveTool
@@ -58,6 +62,9 @@ final class StudyInkToolStore: ObservableObject {
     @Published var eraserMode: StudyEraserMode
     @Published var eraserRadius: CGFloat
     @Published var fountainPenTuning: StudyFountainPenTuning
+    @Published var shapeKind: StudyVectorShapeKind
+    @Published var shapeColor: StudyColorRGBA
+    @Published var shapeWidth: CGFloat
     @Published var canUndo: Bool = false
     @Published var canRedo: Bool = false
 
@@ -83,6 +90,14 @@ final class StudyInkToolStore: ObservableObject {
             from: userDefaults
         )
         let loadedFountainTuning = Self.loadFountainPenTuning(from: userDefaults)
+        let loadedShapeKind = Self.loadShapeKind(from: userDefaults)
+        let loadedShapeColor = Self.loadShapeColor(from: userDefaults)
+        let loadedShapeWidth = Self.loadClampedCGFloat(
+            key: Keys.shapeWidth,
+            defaultValue: 2.2,
+            range: Self.shapeWidthRange,
+            from: userDefaults
+        )
 
         self.penPresets = loadedPresets
         self.markerColor = loadedMarkerColor
@@ -90,6 +105,9 @@ final class StudyInkToolStore: ObservableObject {
         self.eraserMode = loadedEraserMode
         self.eraserRadius = loadedEraserRadius
         self.fountainPenTuning = loadedFountainTuning
+        self.shapeKind = loadedShapeKind
+        self.shapeColor = loadedShapeColor
+        self.shapeWidth = loadedShapeWidth
         self.activeSlotIndex = 0
 
         let firstPreset = loadedPresets[0]
@@ -107,6 +125,11 @@ final class StudyInkToolStore: ObservableObject {
 
     var isLassoActive: Bool {
         if case .lasso = activeTool { return true }
+        return false
+    }
+
+    var isShapeActive: Bool {
+        if case .shape = activeTool { return true }
         return false
     }
 
@@ -221,6 +244,43 @@ final class StudyInkToolStore: ObservableObject {
         }
     }
 
+    func selectShape(
+        kind: StudyVectorShapeKind? = nil,
+        color: StudyColorRGBA? = nil,
+        width: CGFloat? = nil
+    ) {
+        if let kind {
+            shapeKind = kind
+            userDefaults.set(kind.rawValue, forKey: Keys.shapeKind)
+        }
+        if let color {
+            shapeColor = color
+            persistShapeColor()
+        }
+        if let width {
+            shapeWidth = Self.clamp(width, to: Self.shapeWidthRange)
+            userDefaults.set(Double(shapeWidth), forKey: Keys.shapeWidth)
+        }
+        activeSlotIndex = nil
+        activeTool = .shape(kind: shapeKind, colorRGBA: shapeColor, width: shapeWidth)
+    }
+
+    func toggleShape() {
+        if isShapeActive {
+            restoreLastDrawingSlot()
+        } else {
+            selectShape()
+        }
+    }
+
+    func syncShapeStyleWithActivePen() {
+        let presetIndex = penPresets.indices.contains(lastDrawingSlotIndex) ? lastDrawingSlotIndex : 0
+        guard let preset = penPresets.indices.contains(presetIndex) ? penPresets[presetIndex] : penPresets.first else {
+            return
+        }
+        selectShape(color: preset.color, width: preset.width)
+    }
+
     func resetPresetsToDefault() {
         penPresets = Self.defaultPenPresets
         markerColor = .yellowMarker
@@ -228,14 +288,20 @@ final class StudyInkToolStore: ObservableObject {
         eraserMode = .partial
         eraserRadius = 14.0
         fountainPenTuning = .default
+        shapeKind = .rectangle
+        shapeColor = .black
+        shapeWidth = 2.2
         lastDrawingSlotIndex = 0
 
         persistPenPresets()
         persistMarkerColor()
         persistFountainPenTuning()
+        persistShapeColor()
         userDefaults.set(Double(markerWidth), forKey: Keys.markerWidth)
         userDefaults.set(eraserMode.rawValue, forKey: Keys.eraserMode)
         userDefaults.set(Double(eraserRadius), forKey: Keys.eraserRadius)
+        userDefaults.set(shapeKind.rawValue, forKey: Keys.shapeKind)
+        userDefaults.set(Double(shapeWidth), forKey: Keys.shapeWidth)
 
         selectPenSlot(0)
     }
@@ -274,6 +340,11 @@ final class StudyInkToolStore: ObservableObject {
         userDefaults.set(data, forKey: Keys.fountainPenTuning)
     }
 
+    private func persistShapeColor() {
+        guard let data = try? JSONEncoder().encode(shapeColor) else { return }
+        userDefaults.set(data, forKey: Keys.shapeColor)
+    }
+
     private static func loadFountainPenTuning(from defaults: UserDefaults) -> StudyFountainPenTuning {
         guard let data = defaults.data(forKey: Keys.fountainPenTuning),
               let decoded = try? JSONDecoder().decode(StudyFountainPenTuning.self, from: data) else {
@@ -308,6 +379,22 @@ final class StudyInkToolStore: ObservableObject {
         guard let data = defaults.data(forKey: Keys.markerColor),
               let decoded = try? JSONDecoder().decode(StudyColorRGBA.self, from: data) else {
             return .yellowMarker
+        }
+        return decoded
+    }
+
+    private static func loadShapeKind(from defaults: UserDefaults) -> StudyVectorShapeKind {
+        guard let raw = defaults.string(forKey: Keys.shapeKind),
+              let kind = StudyVectorShapeKind(rawValue: raw) else {
+            return .rectangle
+        }
+        return kind
+    }
+
+    private static func loadShapeColor(from defaults: UserDefaults) -> StudyColorRGBA {
+        guard let data = defaults.data(forKey: Keys.shapeColor),
+              let decoded = try? JSONDecoder().decode(StudyColorRGBA.self, from: data) else {
+            return .black
         }
         return decoded
     }
@@ -351,6 +438,7 @@ struct StudyFloatingInkBar: View {
     @State private var editingPenSlot: Int?
     @State private var showMarkerPopover = false
     @State private var showEraserPopover = false
+    @State private var showShapePopover = false
 
     private var horizontalItemSpacing: CGFloat {
         compact ? 0 : (embeddedInBar ? 1 : 2)
@@ -385,6 +473,8 @@ struct StudyFloatingInkBar: View {
             if showDividers {
                 toolbarDivider
             }
+
+            shapeSlotButton
 
             eraserSlotButton
 
@@ -964,6 +1054,208 @@ struct StudyFloatingInkBar: View {
         }
         .padding(StudyDesign.spacingL)
         .frame(width: 244)
+    }
+
+    private var shapeSlotButton: some View {
+        let isActive = toolStore.isShapeActive
+        let accent = StudyDesign.accent(colorScheme)
+        let swatchColor = Color(uiColor: toolStore.shapeColor.uiColor)
+        let visualSize = chipVisualSize
+
+        return Button {
+            if isActive {
+                showShapePopover = true
+            } else {
+                toolStore.selectShape()
+                onShowToast?("已切换：图形（\(toolStore.shapeKind.displayTitle)）")
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(isActive ? accent.opacity(colorScheme == .dark ? 0.22 : 0.14) : .clear)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isActive ? accent.opacity(0.60) : .clear,
+                                lineWidth: StudyDesign.hairlineWidth
+                            )
+                    )
+                    .frame(width: visualSize, height: visualSize)
+
+                Image(systemName: toolStore.shapeKind.systemImage)
+                    .font(.system(size: compact ? 13 : 14, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? accent : Color.primary.opacity(0.80))
+
+                Circle()
+                    .fill(swatchColor)
+                    .frame(width: 6, height: 6)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 0.75)
+                    )
+                    .offset(x: visualSize * 0.26, y: visualSize * 0.26)
+            }
+            .frame(minWidth: StudyDesign.minTapTarget, minHeight: StudyDesign.minTapTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                toolStore.selectShape()
+                showShapePopover = true
+            }
+        )
+        .animation(.easeOut(duration: 0.16), value: isActive)
+        .accessibilityLabel("图形工具：\(toolStore.shapeKind.displayTitle)")
+        .accessibilityHint(isActive ? "轻点选择图形类型、颜色与线宽" : "轻点切换到图形工具")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .popover(isPresented: $showShapePopover, arrowEdge: .bottom) {
+            shapeCustomizationPopover
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(StudyDesign.elevatedSurface(colorScheme))
+        }
+    }
+
+    private var shapeCustomizationPopover: some View {
+        let accent = StudyDesign.accent(colorScheme)
+
+        return VStack(alignment: .leading, spacing: StudyDesign.spacingM) {
+            HStack {
+                Label("图形工具", systemImage: "square.on.circle")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    toolStore.syncShapeStyleWithActivePen()
+                    onShowToast?("已同步当前画笔样式")
+                } label: {
+                    Text("跟随画笔")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(accent.opacity(0.12), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            shapePickerGrid(accent: accent)
+
+            Divider()
+
+            shapeStyleControls(accent: accent)
+
+            Text("拖拽绘制图形，松手后可拖动内部移动或拉动角点/端点缩放。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if toolStore.isShapeActive {
+                Button {
+                    toolStore.toggleShape()
+                    showShapePopover = false
+                } label: {
+                    Text("切回画笔")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: StudyDesign.minTapTarget)
+                        .background(
+                            StudyDesign.mutedFill(colorScheme),
+                            in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(StudyDesign.spacingL)
+        .frame(width: 288)
+    }
+
+    private func shapePickerGrid(accent: Color) -> some View {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
+            spacing: 6
+        ) {
+            ForEach(StudyVectorShapeKind.allCases) { kind in
+                let selected = toolStore.shapeKind == kind
+                Button {
+                    toolStore.selectShape(kind: kind)
+                    onShowToast?("图形：\(kind.displayTitle)")
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: kind.systemImage)
+                            .font(.system(size: 15, weight: selected ? .semibold : .medium))
+                        Text(kind.displayTitle)
+                            .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(selected ? accent : .secondary)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            .fill(selected ? accent.opacity(0.14) : StudyDesign.mutedFill(colorScheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                            .strokeBorder(selected ? accent.opacity(0.45) : .clear, lineWidth: StudyDesign.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func shapeStyleControls(accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
+                spacing: 8
+            ) {
+                ForEach(StudyInkToolStore.academicPenColors, id: \.name) { item in
+                    let isSelected = colorsApproximatelyEqual(toolStore.shapeColor, item.color)
+                    Button {
+                        toolStore.selectShape(color: item.color)
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color(uiColor: item.color.uiColor))
+                                .frame(width: 24, height: 24)
+                            if isSelected {
+                                Circle()
+                                    .strokeBorder(accent, lineWidth: 2)
+                                    .frame(width: 31, height: 31)
+                            }
+                        }
+                        .frame(minWidth: StudyDesign.minTapTarget, minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("图形颜色：\(item.name)")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: StudyDesign.spacingXS) {
+                HStack {
+                    Text("线宽")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.1f pt", Double(toolStore.shapeWidth)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+
+                Slider(
+                    value: Binding<Double>(
+                        get: { Double(toolStore.shapeWidth) },
+                        set: { toolStore.selectShape(width: CGFloat($0)) }
+                    ),
+                    in: 1.0...10.0,
+                    step: 0.2
+                )
+                .tint(accent)
+            }
+        }
     }
 
     private func brushTitle(_ brush: StudyBrushKind) -> String {

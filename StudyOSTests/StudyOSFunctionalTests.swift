@@ -2618,4 +2618,196 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertNotNil(renderedThumb, "PDF first-page thumbnail must render off-main-thread")
         XCTAssertNotNil(DocumentThumbnailService.shared.cachedThumbnail(for: pdfNode), "Rendered thumbnail must be cached")
     }
+
+    // MARK: - v2.5 Issue #4: Optimized Ink-to-Shape Recognition & Standalone Shape Tool
+
+    func testOptimizedShapeRecognitionAndHandwritingFalseTriggerRejection() {
+        // 1. Intentional study shapes must recognize cleanly with crisp sharp-corner densification.
+        let squarePts = densify([
+            CGPoint(x: 40, y: 40),
+            CGPoint(x: 130, y: 42),
+            CGPoint(x: 128, y: 132),
+            CGPoint(x: 42, y: 130),
+            CGPoint(x: 40, y: 41)
+        ], perSegment: 8, jitter: 1.0)
+        let rawSquare = makeStroke(points: squarePts, color: .black, brush: .fountain, holdEndSeconds: 0.34)
+        let snappedSquare = StudyOSShapeRecognizer.recognize(rawSquare)
+        XCTAssertEqual(snappedSquare?.kind, .rectangle)
+        XCTAssertGreaterThan(snappedSquare?.strokes.first?.points.count ?? 0, 12, "Sharp-corner densified rectangle should preserve crisp 90° vertices")
+
+        // 2. Normal CJK & English handwriting characters must NOT falsely trigger shape snapping.
+        // 2a. Small CJK "口" (~18x18 pt)
+        let tinyKou = makeStroke(
+            points: densify([
+                CGPoint(x: 20, y: 20), CGPoint(x: 38, y: 20),
+                CGPoint(x: 38, y: 38), CGPoint(x: 20, y: 38), CGPoint(x: 20, y: 21)
+            ], perSegment: 4),
+            holdEndSeconds: 0.34
+        )
+        XCTAssertNil(StudyOSShapeRecognizer.recognize(tinyKou), "Small CJK '口' character must not snap into a rectangle")
+
+        // 2b. CJK "日" (outer box with inner cross-bar stroke)
+        let riChar = makeStroke(
+            points: densify([
+                CGPoint(x: 20, y: 20), CGPoint(x: 80, y: 20),
+                CGPoint(x: 80, y: 100), CGPoint(x: 20, y: 100),
+                CGPoint(x: 20, y: 20), CGPoint(x: 20, y: 60),
+                CGPoint(x: 80, y: 60), CGPoint(x: 20, y: 60), CGPoint(x: 20, y: 22)
+            ], perSegment: 6),
+            holdEndSeconds: 0.34
+        )
+        XCTAssertNil(StudyOSShapeRecognizer.recognize(riChar), "CJK '日' with internal stroke must not snap into a rectangle")
+
+        // 2c. Figure-8 / cursive loop glyph
+        let figure8Pts: [CGPoint] = (0...60).map { i in
+            let t = CGFloat(i) / 60.0 * .pi * 2.0
+            return CGPoint(x: 100 + sin(t) * 32, y: 100 + sin(2 * t) * 44)
+        }
+        let figure8 = makeStroke(points: figure8Pts, holdEndSeconds: 0.34)
+        XCTAssertNil(StudyOSShapeRecognizer.recognize(figure8), "Figure-8 handwriting must not snap into an ellipse")
+
+        // 2d. Open "C" arc (less than 65% angular sweep)
+        let openCPts: [CGPoint] = (0...24).map { i in
+            let th = (.pi * 0.30) + (CGFloat(i) / 24.0) * (.pi * 1.15)
+            return CGPoint(x: 100 + cos(th) * 45, y: 100 + sin(th) * 45)
+        }
+        let openC = makeStroke(points: openCPts, holdEndSeconds: 0.34)
+        XCTAssertNil(StudyOSShapeRecognizer.recognize(openC), "Open letter 'C' must not snap into an ellipse")
+
+        // 2e. Cursive English multi-turn word stroke ("mmm" / "www")
+        let cursiveWord: [CGPoint] = (0...40).map { i in
+            let t = CGFloat(i) / 40.0
+            return CGPoint(x: 20 + t * 140, y: 80 + sin(t * .pi * 9.0) * 18.0)
+        }
+        let cursiveStroke = makeStroke(points: cursiveWord, holdEndSeconds: 0.34)
+        XCTAssertNil(StudyOSShapeRecognizer.recognize(cursiveStroke), "Multi-bend cursive handwriting must never snap")
+    }
+
+    func testStandaloneShapeToolPlacementHandlesUndoPersistenceAndVectorExport() {
+        // 1. All 7 standalone shape kinds build crisp native vector StudyStroke arrays.
+        for kind in StudyVectorShapeKind.allCases {
+            let strokes = StudyVectorShapeBuilder.buildStrokes(
+                kind: kind,
+                from: CGPoint(x: 30, y: 30),
+                to: CGPoint(x: 160, y: 120),
+                color: .blue,
+                width: 2.6
+            )
+            XCTAssertFalse(strokes.isEmpty, "Shape \(kind.rawValue) must produce non-empty vector strokes")
+            for stroke in strokes {
+                XCTAssertGreaterThanOrEqual(stroke.points.count, 2)
+                XCTAssertEqual(stroke.color, .blue)
+                XCTAssertEqual(stroke.baseWidth, 2.6, accuracy: 0.01)
+            }
+        }
+
+        // 2. Shape tool preferences persist across launches in StudyInkToolStore.
+        let suiteName = "studyos.test.shape.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let storeA = StudyInkToolStore(userDefaults: defaults)
+        storeA.selectShape(kind: .roundedRectangle, color: .red, width: 3.4)
+        XCTAssertTrue(storeA.isShapeActive)
+        XCTAssertEqual(storeA.activeTool, .shape(kind: .roundedRectangle, colorRGBA: .red, width: 3.4))
+
+        let storeB = StudyInkToolStore(userDefaults: defaults)
+        XCTAssertEqual(storeB.shapeKind, .roundedRectangle)
+        XCTAssertEqual(storeB.shapeColor, .red)
+        XCTAssertEqual(storeB.shapeWidth, 3.4, accuracy: 0.01)
+
+        storeB.selectPenSlot(2) // default blue pen
+        storeB.syncShapeStyleWithActivePen()
+        XCTAssertTrue(storeB.isShapeActive)
+        XCTAssertEqual(storeB.shapeColor, storeB.penPresets[2].color)
+
+        // 3. Canvas draft shape placement, move/resize handles, live style update, auto-commit, and undo/redo.
+        let canvas = StudyInkCanvasView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        canvas.activeTool = .shape(kind: .rectangle, colorRGBA: .blue, width: 2.5)
+        canvas.placeDraftShapeForTesting(
+            kind: .rectangle,
+            from: CGPoint(x: 40, y: 40),
+            to: CGPoint(x: 140, y: 110),
+            color: .blue,
+            width: 2.5
+        )
+        XCTAssertTrue(canvas.hasActiveDraftShape)
+        XCTAssertTrue(canvas.canUndo)
+        let initialBounds = canvas.activeDraftShapeBounds
+        XCTAssertNotNil(initialBounds)
+
+        canvas.moveDraftShapeForTesting(dx: 20, dy: 15)
+        if let initialBounds, let movedBounds = canvas.activeDraftShapeBounds {
+            XCTAssertEqual(movedBounds.minX, initialBounds.minX + 20, accuracy: 2.0)
+            XCTAssertEqual(movedBounds.minY, initialBounds.minY + 15, accuracy: 2.0)
+        }
+
+        canvas.resizeDraftShapeForTesting(toEnd: CGPoint(x: 220, y: 180))
+        if let resizedBounds = canvas.activeDraftShapeBounds {
+            XCTAssertGreaterThan(resizedBounds.width, 140)
+            XCTAssertGreaterThan(resizedBounds.height, 110)
+        }
+
+        // Updating shape style while active updates draft live; switching to pen auto-commits.
+        canvas.activeTool = .shape(kind: .coordinateAxes, colorRGBA: .red, width: 3.0)
+        XCTAssertTrue(canvas.hasActiveDraftShape)
+        canvas.activeTool = .pen(brush: .fountain, colorRGBA: .black, width: 2.2)
+        XCTAssertFalse(canvas.hasActiveDraftShape, "Switching away from Shape tool must auto-commit the draft shape")
+        XCTAssertEqual(canvas.document.strokes.count, 4, "Coordinate axes commits 4 crisp vector strokes")
+        XCTAssertTrue(canvas.document.strokes.allSatisfy { $0.color == .red })
+
+        // Undo removes the committed shape in one step; Redo restores it cleanly.
+        XCTAssertTrue(canvas.performUndo())
+        XCTAssertTrue(canvas.document.isEmpty)
+        XCTAssertTrue(canvas.performRedo())
+        XCTAssertEqual(canvas.document.strokes.count, 4)
+
+        // Undoing an uncommitted draft cancels it cleanly without altering committed strokes.
+        canvas.activeTool = .shape(kind: .ellipse, colorRGBA: .blue, width: 2.0)
+        canvas.placeDraftShapeForTesting(
+            kind: .ellipse,
+            from: CGPoint(x: 10, y: 10),
+            to: CGPoint(x: 90, y: 90),
+            color: .blue,
+            width: 2.0
+        )
+        XCTAssertTrue(canvas.hasActiveDraftShape)
+        XCTAssertTrue(canvas.performUndo())
+        XCTAssertFalse(canvas.hasActiveDraftShape)
+        XCTAssertEqual(canvas.document.strokes.count, 4)
+
+        // 4. Placed shapes survive SINK v2 serialization and pure-vector PDF export cleanly.
+        let encoded = StudyInkCodec.encode(canvas.document)
+        XCTAssertEqual(StudyInkCodec.decodeStrict(encoded), canvas.document)
+
+        let pageRect = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let pdfData = UIGraphicsPDFRenderer(bounds: pageRect).pdfData { ctx in
+            ctx.beginPage()
+            UIColor.white.setFill()
+            ctx.fill(pageRect)
+        }
+        let srcURL = FileManager.default.temporaryDirectory.appendingPathComponent("studyos-shape-src-\(UUID().uuidString.prefix(8)).pdf")
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("studyos-shape-out-\(UUID().uuidString.prefix(8)).pdf")
+        try? pdfData.write(to: srcURL, options: .atomic)
+        defer {
+            try? FileManager.default.removeItem(at: srcURL)
+            try? FileManager.default.removeItem(at: outURL)
+        }
+
+        let exported = StudyVectorPDFExporter.exportAnnotatedPDF(
+            sourcePDFURL: srcURL,
+            outputURL: outURL,
+            pageIndices: [0],
+            inkProvider: { _ in canvas.document }
+        )
+        XCTAssertNotNil(exported)
+        if let exported, let pdfDoc = PDFDocument(url: exported) {
+            XCTAssertEqual(pdfDoc.pageCount, 1)
+        } else {
+            XCTFail("Vector PDF export containing standalone shapes must produce a readable PDF")
+        }
+    }
 }

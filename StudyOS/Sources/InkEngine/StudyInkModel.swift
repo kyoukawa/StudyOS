@@ -164,8 +164,50 @@ struct StudyColorRGBA: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+enum StudyVectorShapeKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case line = "line"
+    case arrow = "arrow"
+    case rectangle = "rectangle"
+    case roundedRectangle = "roundedRectangle"
+    case ellipse = "ellipse"
+    case triangle = "triangle"
+    case coordinateAxes = "coordinateAxes"
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .line: return "直线"
+        case .arrow: return "箭头"
+        case .rectangle: return "矩形"
+        case .roundedRectangle: return "圆角矩形"
+        case .ellipse: return "椭圆"
+        case .triangle: return "三角形"
+        case .coordinateAxes: return "坐标系"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .line: return "line.diagonal"
+        case .arrow: return "arrow.up.right"
+        case .rectangle: return "rectangle"
+        case .roundedRectangle: return "app"
+        case .ellipse: return "circle"
+        case .triangle: return "triangle"
+        case .coordinateAxes: return "chart.xyaxis.line"
+        }
+    }
+
+    /// True for endpoint-defined directional shapes (line, arrow); false for bounding-box shapes.
+    var isEndpointDefined: Bool {
+        self == .line || self == .arrow
+    }
+}
+
 enum StudyActiveTool: Equatable, Sendable {
     case pen(brush: StudyBrushKind, colorRGBA: StudyColorRGBA, width: CGFloat)
+    case shape(kind: StudyVectorShapeKind, colorRGBA: StudyColorRGBA, width: CGFloat)
     case eraser(mode: StudyEraserMode, radius: CGFloat)
     case lasso
 }

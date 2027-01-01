@@ -607,7 +607,7 @@ struct ReaderChromeOverlay: View {
 
     private var activePenColor: Color {
         switch toolStore.activeTool {
-        case .pen(_, let colorRGBA, _):
+        case .pen(_, let colorRGBA, _), .shape(_, let colorRGBA, _):
             return Color(uiColor: colorRGBA.uiColor)
         case .eraser, .lasso:
             if let slot = toolStore.activeSlotIndex,
@@ -729,6 +729,8 @@ struct ReaderChromeOverlay: View {
                             if isEraserSelected {
                                 toolStore.selectPenSlot(0)
                             } else if case .lasso = toolStore.activeTool {
+                                toolStore.selectPenSlot(0)
+                            } else if case .shape = toolStore.activeTool {
                                 toolStore.selectPenSlot(0)
                             } else {
                                 toolStore.selectPenSlot(toolStore.activeSlotIndex ?? 0)
