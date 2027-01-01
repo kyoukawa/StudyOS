@@ -38,6 +38,10 @@ class ReadingPreferences(private val context: Context) {
         val DRIVE_USER_EMAIL = stringPreferencesKey("drive_user_email")
         val DRIVE_PKCE_VERIFIER = stringPreferencesKey("drive_pkce_verifier")
         val DRIVE_PKCE_STATE = stringPreferencesKey("drive_pkce_state")
+        val QUEUE_BASE_URL = stringPreferencesKey("queue_base_url")
+        val QUEUE_ACCESS_TOKEN = stringPreferencesKey("queue_access_token")
+        val QUEUE_CACHED_HEAD = stringPreferencesKey("queue_cached_head_json")
+        val QUEUE_OUTBOX = stringPreferencesKey("queue_outbox_json")
     }
 
     private fun pageKey(logicalKey: String) = intPreferencesKey("page_${logicalKey.hashCode()}")
@@ -81,6 +85,46 @@ class ReadingPreferences(private val context: Context) {
 
     val driveUserEmail: Flow<String> = context.studyDataStore.data.map { prefs ->
         prefs[Keys.DRIVE_USER_EMAIL].orEmpty()
+    }
+
+    val queueBaseUrl: Flow<String> = context.studyDataStore.data.map { prefs ->
+        prefs[Keys.QUEUE_BASE_URL]?.takeIf { it.isNotBlank() }
+            ?: DriveSyncConfig.DEFAULT_QUEUE_BASE_URL
+    }
+
+    val queueAccessToken: Flow<String> = context.studyDataStore.data.map { prefs ->
+        prefs[Keys.QUEUE_ACCESS_TOKEN].orEmpty()
+    }
+
+    suspend fun setQueueBaseUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        context.studyDataStore.edit {
+            it[Keys.QUEUE_BASE_URL] = cleaned.ifEmpty { DriveSyncConfig.DEFAULT_QUEUE_BASE_URL }
+        }
+    }
+
+    suspend fun setQueueAccessToken(token: String) {
+        context.studyDataStore.edit {
+            val trimmed = token.trim()
+            if (trimmed.isEmpty()) it.remove(Keys.QUEUE_ACCESS_TOKEN)
+            else it[Keys.QUEUE_ACCESS_TOKEN] = trimmed
+        }
+    }
+
+    suspend fun readQueueCachedHeadJson(): String {
+        return context.studyDataStore.data.first()[Keys.QUEUE_CACHED_HEAD] ?: ""
+    }
+
+    suspend fun writeQueueCachedHeadJson(json: String) {
+        context.studyDataStore.edit { it[Keys.QUEUE_CACHED_HEAD] = json }
+    }
+
+    suspend fun readQueueOutboxJson(): String {
+        return context.studyDataStore.data.first()[Keys.QUEUE_OUTBOX] ?: "[]"
+    }
+
+    suspend fun writeQueueOutboxJson(json: String) {
+        context.studyDataStore.edit { it[Keys.QUEUE_OUTBOX] = json }
     }
 
     suspend fun setPaperTheme(theme: ReaderPaperTheme) {

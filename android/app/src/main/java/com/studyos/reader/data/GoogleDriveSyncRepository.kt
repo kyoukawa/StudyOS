@@ -18,8 +18,19 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+
+data class DriveUploadResult(
+    val success: Boolean,
+    val fileId: String = "",
+    val drivePath: String = "",
+    val webViewLink: String = "",
+    val message: String = ""
+)
 
 data class DriveSyncResult(
     val success: Boolean,
@@ -360,6 +371,211 @@ class GoogleDriveSyncRepository(
         } catch (_: Exception) {
             tempFile.delete()
             DownloadStatus.RETRYABLE_FAILURE
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * 将手机拍摄的 JPEG 原件上传到 Google Drive 资料库对应学科目录，并返回 Drive File ID 与相对路径。
+     */
+    suspend fun uploadQueuePhoto(
+        photoFile: File,
+        subject: String,
+        title: String
+    ): DriveUploadResult = withContext(Dispatchers.IO) {
+        if (!photoFile.exists() || photoFile.length() <= 0L) {
+            return@withContext DriveUploadResult(success = false, message = "本地照片文件无效或为空。")
+        }
+
+        var token = authManager.getValidAccessToken().orEmpty().trim()
+        if (token.isEmpty()) {
+            return@withContext DriveUploadResult(
+                success = false,
+                message = "尚未登录 Google Drive，请先在设置页登录。"
+            )
+        }
+
+        val rootFolderId = preferences.driveRootFolderId.first().trim()
+            .ifEmpty { DriveSyncConfig.DEFAULT_ROOT_FOLDER_ID }
+        if (rootFolderId == DriveSyncConfig.DEFAULT_ROOT_FOLDER_ID) {
+            return@withContext DriveUploadResult(
+                success = false,
+                message = "请先在设置 → 高级设置中填写 Google Drive 根目录 Folder ID。"
+            )
+        }
+
+        val folderName = subjectToDriveFolder(subject)
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val safeTitle = sanitizeFileStem(title.ifBlank { "${subject}拍照" })
+        val remoteFileName = "${timestamp}_${safeTitle}.jpg"
+
+        suspend fun attempt(currentToken: String): DriveUploadResult {
+            val targetFolderId = findOrCreateSubfolder(rootFolderId, folderName, currentToken)
+                ?: return DriveUploadResult(success = false, message = "无法在 Drive 中定位或创建目录「$folderName」。")
+            val uploaded = uploadMultipartJpeg(
+                file = photoFile,
+                fileName = remoteFileName,
+                parentFolderId = targetFolderId,
+                accessToken = currentToken
+            )
+            val id = uploaded.optString("id")
+            if (id.isBlank()) {
+                return DriveUploadResult(success = false, message = "Drive 上传返回缺少文件 ID。")
+            }
+            val webLink = uploaded.optString("webViewLink")
+                .ifBlank { "https://drive.google.com/file/d/$id/view" }
+            return DriveUploadResult(
+                success = true,
+                fileId = id,
+                drivePath = "$folderName/$remoteFileName",
+                webViewLink = webLink,
+                message = "已上传至 $folderName/$remoteFileName"
+            )
+        }
+
+        return@withContext try {
+            try {
+                attempt(token)
+            } catch (e: HttpStatusException) {
+                if (e.code == 401) {
+                    val refreshed = authManager.forceRefreshAccessToken().orEmpty().trim()
+                    if (refreshed.isEmpty()) throw e
+                    token = refreshed
+                    attempt(token)
+                } else {
+                    throw e
+                }
+            }
+        } catch (e: HttpStatusException) {
+            val hint = when (e.code) {
+                401 -> "Google 授权已过期（401），请重新登录。"
+                403 -> "缺少 Drive 写入权限（403），请在设置中重新授权登录。"
+                404 -> "未找到资料库根目录 ID（404）。"
+                else -> "Drive 上传失败（HTTP ${e.code}）。"
+            }
+            DriveUploadResult(success = false, message = hint)
+        } catch (e: Exception) {
+            DriveUploadResult(success = false, message = "Drive 上传失败：${e.message ?: "网络异常"}")
+        }
+    }
+
+    private fun subjectToDriveFolder(subject: String): String {
+        return when {
+            subject.contains("语文") -> "01_语文"
+            subject.contains("数学") -> "02_数学"
+            subject.contains("英语") -> "03_英语"
+            subject.contains("物理") -> "04_物理"
+            subject.contains("化学") -> "05_化学"
+            subject.contains("地理") -> "06_地理"
+            else -> DriveSyncConfig.QUEUE_INBOX_FOLDER
+        }
+    }
+
+    private fun sanitizeFileStem(raw: String): String {
+        val cleaned = raw.trim()
+            .replace(Regex("""[\\/:*?"<>|\r\n\t]+"""), "_")
+            .replace(Regex("""\s+"""), "_")
+            .trim('_')
+        return cleaned.take(40).ifBlank { "photo" }
+    }
+
+    private fun findOrCreateSubfolder(
+        parentFolderId: String,
+        folderName: String,
+        accessToken: String
+    ): String? {
+        val escapedName = folderName.replace("'", "\\'")
+        val query = "trashed = false and mimeType = '$FOLDER_MIME' and name = '$escapedName' and '$parentFolderId' in parents"
+        val existing = listFilesByQuery(query, accessToken)
+        if (existing.isNotEmpty()) return existing.first().id
+
+        val meta = JSONObject().apply {
+            put("name", folderName)
+            put("mimeType", FOLDER_MIME)
+            put("parents", org.json.JSONArray().put(parentFolderId))
+        }
+        val created = httpPostJson(
+            urlString = "${DriveSyncConfig.FILES_API_BASE}?fields=id,name",
+            jsonBody = meta.toString(),
+            accessToken = accessToken
+        )
+        return created.optString("id").takeIf { it.isNotBlank() }
+    }
+
+    private fun uploadMultipartJpeg(
+        file: File,
+        fileName: String,
+        parentFolderId: String,
+        accessToken: String
+    ): JSONObject {
+        val boundary = "studyos-${UUID.randomUUID()}"
+        val metaJson = JSONObject().apply {
+            put("name", fileName)
+            put("mimeType", "image/jpeg")
+            put("parents", org.json.JSONArray().put(parentFolderId))
+        }.toString()
+
+        val headBytes = buildString {
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(metaJson)
+            append("\r\n--$boundary\r\n")
+            append("Content-Type: image/jpeg\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        val tailBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+        val totalLength = headBytes.size.toLong() + file.length() + tailBytes.size.toLong()
+
+        val endpoint = "${DriveSyncConfig.UPLOAD_API_BASE}?uploadType=multipart&fields=id,name,webViewLink"
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
+                setRequestProperty("Accept", "application/json")
+                setFixedLengthStreamingMode(totalLength)
+            }
+            conn.outputStream.use { out ->
+                out.write(headBytes)
+                file.inputStream().use { input -> input.copyTo(out) }
+                out.write(tailBytes)
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw HttpStatusException(code)
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return JSONObject(text)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun httpPostJson(urlString: String, jsonBody: String, accessToken: String): JSONObject {
+        var conn: HttpURLConnection? = null
+        try {
+            val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setFixedLengthStreamingMode(bytes.size)
+            }
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw HttpStatusException(code)
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return JSONObject(text)
         } finally {
             conn?.disconnect()
         }

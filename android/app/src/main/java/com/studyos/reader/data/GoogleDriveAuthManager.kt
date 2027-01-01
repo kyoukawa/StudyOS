@@ -64,7 +64,7 @@ class GoogleDriveAuthManager(
         onResult: (OAuthResult, accessToken: String?) -> Unit
     ) {
         val request = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope(DriveSyncConfig.READ_ONLY_SCOPE)))
+            .setRequestedScopes(DriveSyncConfig.SYNC_SCOPES.map { Scope(it) })
             .build()
 
         Identity.getAuthorizationClient(activity)
@@ -166,7 +166,7 @@ class GoogleDriveAuthManager(
             .appendQueryParameter("client_id", trimmedClientId)
             .appendQueryParameter("redirect_uri", REDIRECT_URI)
             .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("scope", DriveSyncConfig.READ_ONLY_SCOPE)
+            .appendQueryParameter("scope", DriveSyncConfig.SYNC_SCOPES.joinToString(" "))
             .appendQueryParameter("code_challenge", challenge)
             .appendQueryParameter("code_challenge_method", "S256")
             .appendQueryParameter("access_type", "offline")

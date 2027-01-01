@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.studyos.reader.data.GoogleDriveAuthManager
 import com.studyos.reader.model.DriveSyncConfig
@@ -47,14 +48,19 @@ fun SyncSettingsSheet(
     lastSyncAtMillis: Long,
     isSyncing: Boolean,
     syncStatusText: String?,
+    queueBaseUrl: String,
+    queueTokenConfigured: Boolean,
     onGoogleSignIn: (fallbackClientId: String) -> Unit,
     onSaveAdvancedConfig: (folderId: String, clientId: String) -> Unit,
+    onSaveQueueConfig: (baseUrl: String, token: String) -> Unit,
     onSignOut: () -> Unit,
     onTriggerSync: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var folderIdDraft by remember(rootFolderId) { mutableStateOf(rootFolderId) }
     var clientIdDraft by remember(oauthClientId) { mutableStateOf(oauthClientId) }
+    var queueUrlDraft by remember(queueBaseUrl) { mutableStateOf(queueBaseUrl) }
+    var queueTokenDraft by remember { mutableStateOf("") }
     var showAdvanced by remember { mutableStateOf(!hasPlayServices) }
 
     val formattedLastSync = remember(lastSyncAtMillis) {
@@ -78,7 +84,7 @@ fun SyncSettingsSheet(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
                 Text(text = "Google Drive", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    text = "与 iOS StudyOS 共用「${DriveSyncConfig.ROOT_FOLDER_NAME}」，只读缓存 PDF，不含手写。",
+                    text = "与 iOS StudyOS 共用「${DriveSyncConfig.ROOT_FOLDER_NAME}」：同步 PDF 并上传拍照原件。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -192,6 +198,47 @@ fun SyncSettingsSheet(
                                 Text("保存设置")
                             }
                         }
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(text = "学习队列（VPS）", style = MaterialTheme.typography.titleMedium)
+                    OutlinedTextField(
+                        value = queueUrlDraft,
+                        onValueChange = { queueUrlDraft = it },
+                        label = { Text("队列地址 Base URL") },
+                        placeholder = { Text(DriveSyncConfig.DEFAULT_QUEUE_BASE_URL) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = queueTokenDraft,
+                        onValueChange = { queueTokenDraft = it },
+                        label = { Text(if (queueTokenConfigured) "Access Token（已保存，留空保留）" else "Access Token（可选）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onSaveQueueConfig(queueUrlDraft, queueTokenDraft)
+                            queueTokenDraft = ""
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("保存队列设置")
                     }
                 }
             }

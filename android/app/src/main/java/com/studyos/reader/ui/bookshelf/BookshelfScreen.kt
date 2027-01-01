@@ -27,9 +27,12 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -57,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.studyos.reader.data.QueueItem
 import com.studyos.reader.model.DocumentSource
 import com.studyos.reader.model.StudyDocument
 import com.studyos.reader.model.SubjectTag
@@ -76,6 +80,11 @@ fun BookshelfScreen(
     sortOrder: BookshelfSort,
     isSyncing: Boolean,
     syncStatusText: String?,
+    queueHead: QueueItem?,
+    queuePendingCount: Int,
+    queueLoading: Boolean,
+    queueError: String?,
+    queueOutboxCount: Int,
     snackbarHostState: SnackbarHostState,
     onSelectSubject: (SubjectTag) -> Unit,
     onSearchChange: (String) -> Unit,
@@ -83,7 +92,12 @@ fun BookshelfScreen(
     onOpenDocument: (StudyDocument) -> Unit,
     onImportLocalPdf: () -> Unit,
     onOpenSyncSheet: () -> Unit,
-    onDeleteDocument: (StudyDocument) -> Unit
+    onDeleteDocument: (StudyDocument) -> Unit,
+    onQuickCameraCapture: () -> Unit,
+    onOpenQueueCapture: () -> Unit,
+    onRefreshQueue: () -> Unit,
+    onMarkQueueDone: () -> Unit,
+    onRetryQueueOutbox: () -> Unit
 ) {
     var pendingDelete by remember { mutableStateOf<StudyDocument?>(null) }
 
@@ -113,6 +127,16 @@ fun BookshelfScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         containerColor = MaterialTheme.colorScheme.background,
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = onQuickCameraCapture,
+                icon = { Icon(Icons.Outlined.PhotoCamera, contentDescription = null) },
+                text = { Text("拍照入队") },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = CircleShape
+            )
+        },
         topBar = {
             TopAppBar(
                 title = {
@@ -162,6 +186,18 @@ fun BookshelfScreen(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                 )
             }
+
+            QueueHeadBannerCard(
+                headItem = queueHead,
+                pendingCount = queuePendingCount,
+                isLoading = queueLoading,
+                errorText = queueError,
+                outboxCount = queueOutboxCount,
+                onRefresh = onRefreshQueue,
+                onMarkDone = onMarkQueueDone,
+                onOpenCapture = onOpenQueueCapture,
+                onRetryOutbox = onRetryQueueOutbox
+            )
 
             OutlinedTextField(
                 value = searchQuery,
@@ -403,6 +439,148 @@ private fun EmptyBookshelfState(
                         OutlinedButton(onClick = onOpenSyncSheet, shape = CircleShape) { Text("配置云端同步") }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueHeadBannerCard(
+    headItem: QueueItem?,
+    pendingCount: Int,
+    isLoading: Boolean,
+    errorText: String?,
+    outboxCount: Int,
+    onRefresh: () -> Unit,
+    onMarkDone: () -> Unit,
+    onOpenCapture: () -> Unit,
+    onRetryOutbox: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(top = 6.dp, bottom = 4.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (headItem != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = "#1 队列",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Text(
+                            text = "${headItem.subject} · ${headItem.kind}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "余 $pendingCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Text(
+                    text = headItem.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onMarkDone,
+                        shape = CircleShape
+                    ) {
+                        Text("已完成", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(onClick = onOpenCapture) {
+                        Text("+ 手动入队", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    IconButton(onClick = onRefresh) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription = "刷新学习队列",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isLoading) "正在同步学习队列…" else "学习队列已清空 · 点右下角拍照入队",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onRefresh) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription = "刷新学习队列",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            if (outboxCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "有 $outboxCount 项待上传/补发",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    TextButton(onClick = onRetryOutbox) {
+                        Text("立即重试", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            } else if (!errorText.isNullOrBlank()) {
+                Text(
+                    text = errorText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

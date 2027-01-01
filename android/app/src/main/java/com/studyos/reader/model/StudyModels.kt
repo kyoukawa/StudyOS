@@ -44,8 +44,11 @@ object DriveSyncConfig {
     const val ROOT_FOLDER_NAME = "StudyOS_Library"
     const val DEFAULT_ROOT_FOLDER_ID = "YOUR_GOOGLE_DRIVE_ROOT_FOLDER_ID"
     const val UPLOAD_FOLDER_NAME = "00_StudyOS笔迹回传"
+    const val QUEUE_INBOX_FOLDER = "00_队列拍照"
     const val READING_COLLECTION_FOLDER = "08_阅读收藏"
     const val READ_ONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+    const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+    val SYNC_SCOPES: List<String> = listOf(READ_ONLY_SCOPE, DRIVE_FILE_SCOPE)
 
     /**
      * 占位符：请回到电脑后在 Google Cloud Console 创建 Android OAuth 2.0 Client ID 并填入。
@@ -65,6 +68,8 @@ object DriveSyncConfig {
 
     const val MAX_RECURSION_DEPTH = 6
     const val FILES_API_BASE = "https://www.googleapis.com/drive/v3/files"
+    const val UPLOAD_API_BASE = "https://www.googleapis.com/upload/drive/v3/files"
+    const val DEFAULT_QUEUE_BASE_URL = "https://45.32.90.170.sslip.io/queue"
 }
 
 /**

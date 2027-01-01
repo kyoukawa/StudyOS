@@ -5,9 +5,17 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.studyos.reader.StudyOSReaderApp
+import com.studyos.reader.data.QueueCreatePayload
+import com.studyos.reader.data.QueueItem
+import com.studyos.reader.data.QueueOutboxEntry
 import com.studyos.reader.model.StudyDocument
 import com.studyos.reader.model.SubjectTag
 import com.studyos.reader.ui.bookshelf.BookshelfSort
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -27,7 +35,16 @@ data class ReaderUiState(
     val activeDocument: StudyDocument? = null,
     val showSyncSheet: Boolean = false,
     val isSyncing: Boolean = false,
-    val syncStatusText: String? = null
+    val syncStatusText: String? = null,
+    val queueHead: QueueItem? = null,
+    val queuePendingCount: Int = 0,
+    val queueLoading: Boolean = false,
+    val queueError: String? = null,
+    val queueOutboxCount: Int = 0,
+    val showCaptureSheet: Boolean = false,
+    val draftPhotoUri: Uri? = null,
+    val draftSharedText: String = "",
+    val isSubmittingQueue: Boolean = false
 )
 
 class ReaderViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,6 +60,278 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         reloadLibrary()
+        loadInitialQueueState()
+    }
+
+    private fun loadInitialQueueState() {
+        viewModelScope.launch {
+            val cached = app.queueClient.loadCachedHead()
+            val outbox = app.queueClient.readOutbox()
+            _uiState.update {
+                it.copy(
+                    queueHead = cached?.item,
+                    queuePendingCount = cached?.pendingCount ?: 0,
+                    queueOutboxCount = outbox.size
+                )
+            }
+            refreshQueueHead()
+        }
+    }
+
+    fun refreshQueueHead() {
+        if (_uiState.value.queueLoading) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(queueLoading = true, queueError = null) }
+            val resp = app.queueClient.fetchHead()
+            val outbox = app.queueClient.readOutbox()
+            if (resp.ok) {
+                _uiState.update {
+                    it.copy(
+                        queueHead = resp.item,
+                        queuePendingCount = resp.pendingCount,
+                        queueLoading = false,
+                        queueError = null,
+                        queueOutboxCount = outbox.size
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        queueLoading = false,
+                        queueError = resp.errorMessage,
+                        queueOutboxCount = outbox.size
+                    )
+                }
+            }
+        }
+    }
+
+    fun openCaptureSheet(photoUri: Uri? = null, sharedText: String = "") {
+        _uiState.update {
+            it.copy(
+                showCaptureSheet = true,
+                draftPhotoUri = photoUri ?: it.draftPhotoUri,
+                draftSharedText = if (sharedText.isNotBlank()) sharedText else it.draftSharedText
+            )
+        }
+    }
+
+    fun setDraftPhotoUri(uri: Uri?) {
+        _uiState.update { it.copy(draftPhotoUri = uri) }
+    }
+
+    fun closeCaptureSheet() {
+        _uiState.update {
+            it.copy(
+                showCaptureSheet = false,
+                draftPhotoUri = null,
+                draftSharedText = "",
+                isSubmittingQueue = false
+            )
+        }
+    }
+
+    fun submitQueueEntry(
+        rawTitle: String,
+        subject: String,
+        kind: String,
+        note: String,
+        sourceUrl: String
+    ) {
+        if (_uiState.value.isSubmittingQueue) return
+        val photoUri = _uiState.value.draftPhotoUri
+        val fallbackTitle = if (photoUri != null) {
+            val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date())
+            "$stamp ${subject}拍照"
+        } else {
+            ""
+        }
+        val title = rawTitle.trim().ifEmpty { fallbackTitle }
+        if (title.isEmpty()) {
+            _toastMessages.tryEmit("请填写标题或先拍摄照片。")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSubmittingQueue = true) }
+
+            var localPhotoPath: String? = null
+            var drivePath = ""
+            var driveFileId = ""
+            var finalUrl = sourceUrl.trim()
+
+            if (photoUri != null) {
+                val outboxFile = File(app.queueClient.outboxDirectory(), "cap_${UUID.randomUUID()}.jpg")
+                val okCompress = app.queueClient.compressImageToJpeg(photoUri, outboxFile)
+                if (!okCompress) {
+                    _uiState.update { it.copy(isSubmittingQueue = false) }
+                    _toastMessages.emit("图片读取或压缩失败，请重试。")
+                    return@launch
+                }
+                localPhotoPath = outboxFile.absolutePath
+
+                val upload = app.driveSyncRepository.uploadQueuePhoto(
+                    photoFile = outboxFile,
+                    subject = subject,
+                    title = title
+                )
+                if (!upload.success) {
+                    val outbox = app.queueClient.readOutbox() + QueueOutboxEntry(
+                        title = title,
+                        subject = subject,
+                        kind = kind,
+                        note = note.trim(),
+                        sourceUrl = finalUrl,
+                        localPhotoPath = localPhotoPath
+                    )
+                    app.queueClient.writeOutbox(outbox)
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingQueue = false,
+                            showCaptureSheet = false,
+                            draftPhotoUri = null,
+                            draftSharedText = "",
+                            queueOutboxCount = outbox.size
+                        )
+                    }
+                    _toastMessages.emit("照片已本地暂存待传：${upload.message}")
+                    return@launch
+                }
+                drivePath = upload.drivePath
+                driveFileId = upload.fileId
+                if (finalUrl.isEmpty()) finalUrl = upload.webViewLink
+            }
+
+            val result = app.queueClient.enqueueItem(
+                QueueCreatePayload(
+                    title = title,
+                    subject = subject,
+                    kind = kind,
+                    note = note.trim(),
+                    sourceUrl = finalUrl,
+                    drivePath = drivePath,
+                    driveFileId = driveFileId,
+                    studyMode = "blank_page"
+                )
+            )
+
+            if (result.ok) {
+                if (localPhotoPath != null) File(localPhotoPath).delete()
+                _uiState.update {
+                    it.copy(
+                        isSubmittingQueue = false,
+                        showCaptureSheet = false,
+                        draftPhotoUri = null,
+                        draftSharedText = "",
+                        queueHead = it.queueHead ?: result.item,
+                        queuePendingCount = result.pendingCount
+                    )
+                }
+                refreshQueueHead()
+                _toastMessages.emit(
+                    if (drivePath.isNotEmpty()) "已上传 Drive 并入队：$title" else "已加入学习队列：$title"
+                )
+            } else {
+                val outbox = app.queueClient.readOutbox() + QueueOutboxEntry(
+                    title = title,
+                    subject = subject,
+                    kind = kind,
+                    note = note.trim(),
+                    sourceUrl = finalUrl,
+                    localPhotoPath = if (driveFileId.isNotEmpty()) null else localPhotoPath,
+                    drivePath = drivePath,
+                    driveFileId = driveFileId
+                )
+                app.queueClient.writeOutbox(outbox)
+                if (driveFileId.isNotEmpty() && localPhotoPath != null) File(localPhotoPath).delete()
+                _uiState.update {
+                    it.copy(
+                        isSubmittingQueue = false,
+                        showCaptureSheet = false,
+                        draftPhotoUri = null,
+                        draftSharedText = "",
+                        queueOutboxCount = outbox.size
+                    )
+                }
+                _toastMessages.emit("已暂存待补发：${result.errorMessage ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun retryQueueOutbox() {
+        viewModelScope.launch {
+            val entries = app.queueClient.readOutbox()
+            if (entries.isEmpty()) return@launch
+            val remaining = mutableListOf<QueueOutboxEntry>()
+            var successCount = 0
+            for (entry in entries) {
+                var drivePath = entry.drivePath
+                var driveFileId = entry.driveFileId
+                var finalUrl = entry.sourceUrl
+                val localFile = entry.localPhotoPath?.let { File(it) }
+                if (driveFileId.isEmpty() && localFile != null && localFile.exists()) {
+                    val upload = app.driveSyncRepository.uploadQueuePhoto(localFile, entry.subject, entry.title)
+                    if (!upload.success) {
+                        remaining += entry
+                        continue
+                    }
+                    drivePath = upload.drivePath
+                    driveFileId = upload.fileId
+                    if (finalUrl.isEmpty()) finalUrl = upload.webViewLink
+                }
+                val res = app.queueClient.enqueueItem(
+                    QueueCreatePayload(
+                        title = entry.title,
+                        subject = entry.subject,
+                        kind = entry.kind,
+                        note = entry.note,
+                        sourceUrl = finalUrl,
+                        drivePath = drivePath,
+                        driveFileId = driveFileId,
+                        studyMode = "blank_page"
+                    )
+                )
+                if (res.ok) {
+                    localFile?.delete()
+                    successCount++
+                } else {
+                    remaining += entry.copy(drivePath = drivePath, driveFileId = driveFileId, sourceUrl = finalUrl)
+                }
+            }
+            app.queueClient.writeOutbox(remaining)
+            _uiState.update { it.copy(queueOutboxCount = remaining.size) }
+            if (successCount > 0) refreshQueueHead()
+            _toastMessages.emit("补发完成：成功 $successCount，剩余 ${remaining.size}")
+        }
+    }
+
+    fun markQueueHeadDone() {
+        val current = _uiState.value.queueHead ?: return
+        viewModelScope.launch {
+            val res = app.queueClient.markDone(current.id)
+            if (res.ok) {
+                _uiState.update {
+                    it.copy(
+                        queueHead = res.nextItem,
+                        queuePendingCount = res.pendingCount
+                    )
+                }
+                _toastMessages.emit(
+                    if (res.nextItem != null) "已完成，下一项：${res.nextItem.title}" else "已完成，队列已清空"
+                )
+            } else {
+                _toastMessages.emit(res.errorMessage ?: "操作失败")
+            }
+        }
+    }
+
+    fun saveQueueConfig(baseUrl: String, token: String) {
+        viewModelScope.launch {
+            app.preferences.setQueueBaseUrl(baseUrl)
+            app.preferences.setQueueAccessToken(token)
+            _toastMessages.emit("已保存队列设置")
+            refreshQueueHead()
+        }
     }
 
     fun reloadLibrary() {
