@@ -3431,4 +3431,152 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertTrue(extractWired)
         XCTAssertTrue(askWired)
     }
+
+    func testTopBarSyncStatusPolicyStableSlotAndStateTransitions() {
+        XCTAssertGreaterThan(TopBarSyncStatusPolicy.slotWidth, 0)
+
+        // 1. Precedence: active syncing overrides error/pending/updated
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: true,
+                isKBSyncing: false,
+                driveError: "net",
+                kbError: nil,
+                activeDocumentRelativePath: "a.pdf",
+                uploadingDocumentPaths: [],
+                pendingPaths: ["a.pdf"],
+                hasPendingUploads: true,
+                hasLastSyncTimestamp: true
+            ),
+            .syncing
+        )
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: true,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: nil,
+                uploadingDocumentPaths: [],
+                pendingPaths: [],
+                hasPendingUploads: false,
+                hasLastSyncTimestamp: false
+            ),
+            .syncing
+        )
+
+        // 2. Errors override pending/updated
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: "drive failed",
+                kbError: nil,
+                activeDocumentRelativePath: "a.pdf",
+                uploadingDocumentPaths: ["a.pdf"],
+                pendingPaths: ["a.pdf"],
+                hasPendingUploads: true,
+                hasLastSyncTimestamp: true
+            ),
+            .error
+        )
+
+        // 3. Unicode canonical matching for active document uploading / pending
+        let nfdPath = "物理/e\u{0301}.pdf"
+        let nfcPath = nfdPath.precomposedStringWithCanonicalMapping
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: nfdPath,
+                uploadingDocumentPaths: [nfcPath],
+                pendingPaths: [nfcPath],
+                hasPendingUploads: true,
+                hasLastSyncTimestamp: true
+            ),
+            .syncing
+        )
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: nfdPath,
+                uploadingDocumentPaths: [],
+                pendingPaths: [nfcPath],
+                hasPendingUploads: false,
+                hasLastSyncTimestamp: true
+            ),
+            .pending
+        )
+
+        // 4. Global pending, updated, and idle
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: "other.pdf",
+                uploadingDocumentPaths: [],
+                pendingPaths: [],
+                hasPendingUploads: true,
+                hasLastSyncTimestamp: true
+            ),
+            .pending
+        )
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: "other.pdf",
+                uploadingDocumentPaths: [],
+                pendingPaths: [],
+                hasPendingUploads: false,
+                hasLastSyncTimestamp: true
+            ),
+            .updated
+        )
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.dotState(
+                isDriveSyncing: false,
+                isKBSyncing: false,
+                driveError: nil,
+                kbError: nil,
+                activeDocumentRelativePath: nil,
+                uploadingDocumentPaths: [],
+                pendingPaths: [],
+                hasPendingUploads: false,
+                hasLastSyncTimestamp: false
+            ),
+            .idle
+        )
+
+        // 5. Visibility (slot stays mounted; opacity toggles for these states)
+        XCTAssertTrue(TopBarSyncStatusPolicy.isVisible(for: .syncing))
+        XCTAssertTrue(TopBarSyncStatusPolicy.isVisible(for: .pending))
+        XCTAssertTrue(TopBarSyncStatusPolicy.isVisible(for: .error))
+        XCTAssertFalse(TopBarSyncStatusPolicy.isVisible(for: .idle))
+        XCTAssertFalse(TopBarSyncStatusPolicy.isVisible(for: .updated))
+
+        // 6. Descriptions
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.description(for: .error, driveError: "D-ERR", kbError: "K-ERR"),
+            "D-ERR"
+        )
+        XCTAssertEqual(
+            TopBarSyncStatusPolicy.description(for: .error, driveError: nil, kbError: "K-ERR"),
+            "K-ERR"
+        )
+        for state in [StudyStatusDot.State.idle, .syncing, .pending, .updated, .error] {
+            XCTAssertFalse(
+                TopBarSyncStatusPolicy.description(for: state, driveError: nil, kbError: nil).isEmpty
+            )
+        }
+    }
 }

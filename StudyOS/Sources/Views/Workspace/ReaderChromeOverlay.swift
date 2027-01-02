@@ -1,12 +1,167 @@
 import SwiftUI
 import UIKit
 
-struct UnifiedReaderTopBar: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @EnvironmentObject private var workspaceStore: WorkspaceStore
+enum TopBarSyncStatusPolicy {
+    static let slotWidth: CGFloat = 28
+
+    static func dotState(
+        isDriveSyncing: Bool,
+        isKBSyncing: Bool,
+        driveError: String?,
+        kbError: String?,
+        activeDocumentRelativePath: String?,
+        uploadingDocumentPaths: Set<String>,
+        pendingPaths: Set<String>,
+        hasPendingUploads: Bool,
+        hasLastSyncTimestamp: Bool
+    ) -> StudyStatusDot.State {
+        if isDriveSyncing || isKBSyncing { return .syncing }
+        if driveError != nil || kbError != nil { return .error }
+        if let relativePath = activeDocumentRelativePath {
+            let normPath = relativePath.precomposedStringWithCanonicalMapping
+            let normUploading = uploadingDocumentPaths.map { $0.precomposedStringWithCanonicalMapping }
+            if normUploading.contains(normPath) { return .syncing }
+            if pendingPaths.contains(where: { $0.precomposedStringWithCanonicalMapping == normPath }) { return .pending }
+        }
+        if hasPendingUploads { return .pending }
+        if hasLastSyncTimestamp { return .updated }
+        return .idle
+    }
+
+    static func isVisible(for state: StudyStatusDot.State) -> Bool {
+        switch state {
+        case .syncing, .pending, .error:
+            return true
+        case .idle, .updated:
+            return false
+        }
+    }
+
+    static func description(
+        for state: StudyStatusDot.State,
+        driveError: String?,
+        kbError: String?
+    ) -> String {
+        switch state {
+        case .syncing: return "正在后台同步…"
+        case .pending: return "有笔迹待补传，点此立即同步"
+        case .error: return driveError ?? kbError ?? "同步出错，点此重试"
+        case .updated: return "已与云端保持最新"
+        case .idle: return "本地资料库已就绪"
+        }
+    }
+}
+
+private struct TopBarSyncStatusButton: View {
     @EnvironmentObject private var kbSyncService: KBSyncService
     @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject private var offlineQueue = OfflineUploadQueue.shared
+
+    let activeDocumentRelativePath: String?
+    let hasWorkspaceSyncTimestamp: Bool
+    let onManualSync: () -> Void
+    let onShowToast: (String) -> Void
+
+    private var syncDotState: StudyStatusDot.State {
+        TopBarSyncStatusPolicy.dotState(
+            isDriveSyncing: googleDriveSync.isSyncing,
+            isKBSyncing: kbSyncService.isSyncing,
+            driveError: googleDriveSync.errorMessage,
+            kbError: kbSyncService.errorMessage,
+            activeDocumentRelativePath: activeDocumentRelativePath,
+            uploadingDocumentPaths: googleDriveSync.uploadingDocumentPaths,
+            pendingPaths: Set(offlineQueue.entriesByPath.keys),
+            hasPendingUploads: !offlineQueue.isEmpty,
+            hasLastSyncTimestamp: googleDriveSync.lastSyncAt != nil || hasWorkspaceSyncTimestamp
+        )
+    }
+
+    private var isVisible: Bool {
+        TopBarSyncStatusPolicy.isVisible(for: syncDotState)
+    }
+
+    private var syncStatusDescription: String {
+        TopBarSyncStatusPolicy.description(
+            for: syncDotState,
+            driveError: googleDriveSync.errorMessage,
+            kbError: kbSyncService.errorMessage
+        )
+    }
+
+    var body: some View {
+        Button {
+            guard isVisible else { return }
+            if syncDotState == .error || syncDotState == .pending {
+                onManualSync()
+            } else {
+                onShowToast(syncStatusDescription)
+            }
+        } label: {
+            StudyStatusDot(state: syncDotState, size: 7)
+                .frame(width: TopBarSyncStatusPolicy.slotWidth, height: StudyDesign.minTapTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(width: TopBarSyncStatusPolicy.slotWidth, height: StudyDesign.minTapTarget)
+        .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .accessibilityHidden(!isVisible)
+        .accessibilityLabel("同步状态：\(syncStatusDescription)")
+        .help(isVisible ? syncStatusDescription : "")
+    }
+}
+
+private struct ReaderSyncHUDOverlay: View {
+    @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    let isChromeHidden: Bool
+
+    private var shouldShowSyncHUD: Bool {
+        googleDriveSync.isManualSyncActive
+            && (googleDriveSync.isSyncing
+                || googleDriveSync.statusMessage != nil
+                || googleDriveSync.errorMessage != nil)
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if shouldShowSyncHUD {
+                VStack {
+                    StudyOSSyncHUD(
+                        isSyncing: googleDriveSync.isSyncing,
+                        message: googleDriveSync.errorMessage ?? googleDriveSync.statusMessage ?? "正在同步…",
+                        isError: googleDriveSync.errorMessage != nil,
+                        onDismiss: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                googleDriveSync.statusMessage = nil
+                                googleDriveSync.errorMessage = nil
+                                googleDriveSync.isManualSyncActive = false
+                            }
+                        }
+                    )
+                    .padding(.top, isChromeHidden ? 62 : 10)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .onChange(of: googleDriveSync.isSyncing) { wasSyncing, isNow in
+            if wasSyncing && !isNow && googleDriveSync.isManualSyncActive && googleDriveSync.errorMessage == nil {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_200_000_000)
+                    guard !googleDriveSync.isSyncing, googleDriveSync.errorMessage == nil else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        googleDriveSync.statusMessage = nil
+                        googleDriveSync.isManualSyncActive = false
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct UnifiedReaderTopBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var workspaceStore: WorkspaceStore
     @ObservedObject private var liveActivity = StudyLiveActivityController.shared
     @ObservedObject private var eInkStore = StudyEInkReadingStore.shared
 
@@ -59,38 +214,6 @@ struct UnifiedReaderTopBar: View {
 
     private var activeTotalPages: Int {
         max(workbench.focusedPane.currentTotalPages, workspaceStore.activeContext.totalPages)
-    }
-
-    private var syncDotState: StudyStatusDot.State {
-        if googleDriveSync.isSyncing || kbSyncService.isSyncing { return .syncing }
-        if googleDriveSync.errorMessage != nil || kbSyncService.errorMessage != nil { return .error }
-        if let doc = activeDocument {
-            let normPath = doc.relativePath.precomposedStringWithCanonicalMapping
-            if googleDriveSync.uploadingDocumentPaths.contains(normPath) { return .syncing }
-            if offlineQueue.entriesByPath[normPath] != nil { return .pending }
-        }
-        if !offlineQueue.isEmpty { return .pending }
-        if googleDriveSync.lastSyncAt != nil || workspaceStore.lastSyncTimestamp != nil { return .updated }
-        return .idle
-    }
-
-    private var shouldShowSyncIndicator: Bool {
-        switch syncDotState {
-        case .syncing, .pending, .error:
-            return true
-        case .idle, .updated:
-            return false
-        }
-    }
-
-    private var syncStatusDescription: String {
-        switch syncDotState {
-        case .syncing: return "正在后台同步…"
-        case .pending: return "有笔迹待补传，点此立即同步"
-        case .error: return googleDriveSync.errorMessage ?? kbSyncService.errorMessage ?? "同步出错，点此重试"
-        case .updated: return "已与云端保持最新"
-        case .idle: return "本地资料库已就绪"
-        }
     }
 
     private var focusedSideShortTag: String? {
@@ -229,22 +352,12 @@ struct UnifiedReaderTopBar: View {
                     focusLivePill(startedAt: started, targetEndAt: liveActivity.targetEndAt)
                 }
 
-                if shouldShowSyncIndicator {
-                    Button {
-                        if syncDotState == .error || syncDotState == .pending {
-                            onManualSync()
-                        } else {
-                            onShowToast(syncStatusDescription)
-                        }
-                    } label: {
-                        StudyStatusDot(state: syncDotState, size: 7)
-                            .frame(minWidth: 32, minHeight: StudyDesign.minTapTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("同步状态：\(syncStatusDescription)")
-                    .help(syncStatusDescription)
-                }
+                TopBarSyncStatusButton(
+                    activeDocumentRelativePath: doc.relativePath,
+                    hasWorkspaceSyncTimestamp: workspaceStore.lastSyncTimestamp != nil,
+                    onManualSync: onManualSync,
+                    onShowToast: onShowToast
+                )
             } else {
                 Text("StudyOS")
                     .font(.subheadline.weight(.semibold))
@@ -643,7 +756,6 @@ struct ReaderChromeOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var workspaceStore: WorkspaceStore
-    @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
     @ObservedObject var pdfController: PDFReaderController
     @ObservedObject var toolStore: StudyInkToolStore
 
@@ -674,13 +786,6 @@ struct ReaderChromeOverlay: View {
     private var isEraserSelected: Bool {
         if case .eraser = toolStore.activeTool { return true }
         return false
-    }
-
-    private var shouldShowSyncHUD: Bool {
-        googleDriveSync.isManualSyncActive
-            && (googleDriveSync.isSyncing
-                || googleDriveSync.statusMessage != nil
-                || googleDriveSync.errorMessage != nil)
     }
 
     private var shouldShowPhoneBottomInkBar: Bool {
@@ -717,25 +822,7 @@ struct ReaderChromeOverlay: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if shouldShowSyncHUD {
-                VStack {
-                    StudyOSSyncHUD(
-                        isSyncing: googleDriveSync.isSyncing,
-                        message: googleDriveSync.errorMessage ?? googleDriveSync.statusMessage ?? "正在同步…",
-                        isError: googleDriveSync.errorMessage != nil,
-                        onDismiss: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                googleDriveSync.statusMessage = nil
-                                googleDriveSync.errorMessage = nil
-                                googleDriveSync.isManualSyncActive = false
-                            }
-                        }
-                    )
-                    .padding(.top, isChromeHidden ? 62 : 10)
-                    Spacer()
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
+            ReaderSyncHUDOverlay(isChromeHidden: isChromeHidden)
 
             if let toastMessage {
                 Text(toastMessage)

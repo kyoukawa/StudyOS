@@ -502,11 +502,14 @@ struct StudyStatusDot: View {
     }
 
     private func updatePulseAnimation() {
-        guard state == .syncing && !reduceMotion else {
+        var nonAnimated = Transaction()
+        nonAnimated.disablesAnimations = true
+        withTransaction(nonAnimated) {
             isPulsing = false
+        }
+        guard state == .syncing && !reduceMotion else {
             return
         }
-        isPulsing = false
         withAnimation(.easeOut(duration: 1.05).repeatForever(autoreverses: false)) {
             isPulsing = true
         }

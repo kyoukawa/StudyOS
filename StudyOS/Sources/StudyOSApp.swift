@@ -38,15 +38,20 @@ enum StudyOSSceneActivity {
 
 private struct StudyOSSceneRootView: View {
     let pencilOnlyDefault: Bool
-    @ObservedObject var kbSyncService: KBSyncService
-    @ObservedObject var googleDriveAuth: GoogleDriveAuthService
-    @ObservedObject var googleDriveSync: GoogleDriveSyncService
-    @ObservedObject var queueService: StudyQueueService
+    let kbSyncService: KBSyncService
+    let googleDriveAuth: GoogleDriveAuthService
+    let googleDriveSync: GoogleDriveSyncService
+    let queueService: StudyQueueService
 
     @StateObject private var workspaceStore = WorkspaceStore()
 
     var body: some View {
-        MainSplitView(pencilOnlyDefault: pencilOnlyDefault)
+        MainSplitView(
+            pencilOnlyDefault: pencilOnlyDefault,
+            kbSyncService: kbSyncService,
+            googleDriveAuth: googleDriveAuth,
+            googleDriveSync: googleDriveSync
+        )
             .environmentObject(workspaceStore)
             .environmentObject(kbSyncService)
             .environmentObject(googleDriveAuth)

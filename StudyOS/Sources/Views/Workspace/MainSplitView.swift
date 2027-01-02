@@ -6,9 +6,9 @@ struct MainSplitView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var workspaceStore: WorkspaceStore
-    @EnvironmentObject private var kbSyncService: KBSyncService
-    @EnvironmentObject private var googleDriveAuth: GoogleDriveAuthService
-    @EnvironmentObject private var googleDriveSync: GoogleDriveSyncService
+    private let kbSyncService: KBSyncService
+    private let googleDriveAuth: GoogleDriveAuthService
+    private let googleDriveSync: GoogleDriveSyncService
     @EnvironmentObject private var queueService: StudyQueueService
     @ObservedObject private var toolStore = StudyInkToolStore.shared
     @ObservedObject private var liveActivity = StudyLiveActivityController.shared
@@ -57,8 +57,16 @@ struct MainSplitView: View {
     @State private var didApplyDebugScenario: Bool = false
 #endif
 
-    init(pencilOnlyDefault: Bool) {
+    init(
+        pencilOnlyDefault: Bool,
+        kbSyncService: KBSyncService,
+        googleDriveAuth: GoogleDriveAuthService,
+        googleDriveSync: GoogleDriveSyncService
+    ) {
         _pencilOnly = State(initialValue: pencilOnlyDefault)
+        self.kbSyncService = kbSyncService
+        self.googleDriveAuth = googleDriveAuth
+        self.googleDriveSync = googleDriveSync
     }
 
     private var focusedPane: DocumentPaneState {
@@ -134,18 +142,6 @@ struct MainSplitView: View {
                     googleDriveSync.startNetworkMonitor(authService: googleDriveAuth, workspaceStore: workspaceStore)
                 } else {
                     googleDriveSync.stopNetworkMonitor()
-                }
-            }
-            .onChange(of: googleDriveSync.isSyncing) { wasSyncing, isNow in
-                if wasSyncing && !isNow && googleDriveSync.isManualSyncActive && googleDriveSync.errorMessage == nil {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 2_200_000_000)
-                        guard !googleDriveSync.isSyncing, googleDriveSync.errorMessage == nil else { return }
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            googleDriveSync.statusMessage = nil
-                            googleDriveSync.isManualSyncActive = false
-                        }
-                    }
                 }
             }
     }
