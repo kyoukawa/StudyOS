@@ -3219,14 +3219,15 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(memHits.first?.memoryKind, .mistake)
 
         // 4. Document deletion & rebuild equivalence
+        XCTAssertTrue(service.removeDocument(documentKey: "04_物理/力学"))
+        XCTAssertTrue(service.search(LocalSearchQuery(query: "力学", referenceDate: now)).isEmpty)
+
         let beforeRebuild = service.search(LocalSearchQuery(
             query: "单调性",
             activeDocumentKey: "02_数学/导数",
             activeSubject: "数学",
             referenceDate: now
         ))
-        XCTAssertTrue(service.removeDocument(documentKey: "04_物理/力学"))
-        XCTAssertTrue(service.search(LocalSearchQuery(query: "力学", referenceDate: now)).isEmpty)
 
         service.resetAndCloseForRebuild()
         let rebuiltService = LocalSearchIndexService(databaseURL: dbURL)
@@ -3238,6 +3239,16 @@ final class StudyOSFunctionalTests: XCTestCase {
                 subject: "数学",
                 title: "导数讲义",
                 text: "函数导数单调性与极值定理 F=ma",
+                contentFingerprint: "fp1",
+                updatedAt: now.timeIntervalSince1970 - 60
+            ),
+            LocalSearchRebuildPage(
+                documentKey: "02_数学/导数",
+                pageIndex: 2,
+                source: .ink,
+                subject: "数学",
+                title: "导数讲义",
+                text: "牛顿第二定律例题与导数变化率",
                 contentFingerprint: "fp1",
                 updatedAt: now.timeIntervalSince1970 - 60
             )
@@ -3270,7 +3281,7 @@ final class StudyOSFunctionalTests: XCTestCase {
                 origin: .user
             )
         ]
-        XCTAssertEqual(rebuiltService.rebuild(pages: rebuiltPages, memories: rebuiltMems), 3)
+        XCTAssertEqual(rebuiltService.rebuild(pages: rebuiltPages, memories: rebuiltMems), 4)
         let afterRebuild = rebuiltService.search(LocalSearchQuery(
             query: "单调性",
             activeDocumentKey: "02_数学/导数",
@@ -3279,6 +3290,10 @@ final class StudyOSFunctionalTests: XCTestCase {
         ))
         XCTAssertEqual(beforeRebuild.map(\.id), afterRebuild.map(\.id))
         XCTAssertEqual(beforeRebuild.map(\.snippet), afterRebuild.map(\.snippet))
+        XCTAssertEqual(beforeRebuild.map(\.score).count, afterRebuild.map(\.score).count)
+        for (lhs, rhs) in zip(beforeRebuild, afterRebuild) {
+            XCTAssertEqual(lhs.score, rhs.score, accuracy: 1e-9)
+        }
 
         // 5. Corruption recovery
         rebuiltService.resetAndCloseForRebuild()
