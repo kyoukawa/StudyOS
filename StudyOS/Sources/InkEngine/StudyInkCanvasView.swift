@@ -80,6 +80,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     var onDocumentChanged: ((StudyInkDocument, CGRect?) -> Void)?
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
+    var onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)?
     var onSelectionActiveChanged: ((Bool) -> Void)?
     var onInteractionBegan: (() -> Void)?
     var onPencilStrokeBegan: (() -> Void)?
@@ -193,6 +194,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
     private let lassoMenuView = UIView()
     private let lassoMenuDivider = UIView()
     private var lassoActionButtons: [UIButton] = []
+    private var lassoAskButton: UIButton?
     private var lassoDeleteButton: UIButton?
     private var lassoSwatchDots: [UIView] = []
     private let scalePanRecognizer = UIPanGestureRecognizer()
@@ -430,6 +432,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         for btn in lassoActionButtons {
             btn.tintColor = UIColor.label
         }
+        lassoAskButton?.tintColor = UIColor.tintColor
         lassoDeleteButton?.tintColor = UIColor.systemRed
     }
 
@@ -445,13 +448,13 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         stack.axis = .horizontal
         stack.alignment = .center
         stack.distribution = .equalSpacing
-        stack.spacing = 4
+        stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
         lassoMenuView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: lassoMenuView.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: lassoMenuView.trailingAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: lassoMenuView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: lassoMenuView.trailingAnchor, constant: -8),
             stack.topAnchor.constraint(equalTo: lassoMenuView.topAnchor),
             stack.bottomAnchor.constraint(equalTo: lassoMenuView.bottomAnchor)
         ])
@@ -461,7 +464,7 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             let btn = UIButton(type: .system)
             btn.tag = index
             btn.accessibilityLabel = "改色"
-            btn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            btn.widthAnchor.constraint(equalToConstant: 28).isActive = true
             btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
             let dot = UIView()
@@ -501,6 +504,12 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
             label: "提取到草稿",
             action: #selector(didTapExtractSelection)
         )
+        let askBtn = makeMenuIconButton(
+            systemName: "questionmark.bubble",
+            tint: UIColor.tintColor,
+            label: "追问",
+            action: #selector(didTapAskSelection)
+        )
         let deleteBtn = makeMenuIconButton(
             systemName: "trash",
             tint: UIColor.systemRed,
@@ -509,10 +518,12 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         )
 
         lassoActionButtons = [duplicateBtn, extractBtn]
+        lassoAskButton = askBtn
         lassoDeleteButton = deleteBtn
 
         stack.addArrangedSubview(duplicateBtn)
         stack.addArrangedSubview(extractBtn)
+        stack.addArrangedSubview(askBtn)
         stack.addArrangedSubview(deleteBtn)
 
         addSubview(lassoMenuView)
@@ -2113,10 +2124,10 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         scaleHandleView.center = CGPoint(x: selectionBounds.maxX, y: selectionBounds.maxY)
 
         let menuSize = lassoMenuView.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        let menuWidth = max(252, menuSize.width)
+        let safeBounds = bounds.insetBy(dx: 8, dy: 8)
+        let menuWidth = min(max(256, menuSize.width), max(140, safeBounds.width))
         let menuHeight = Self.lassoMenuHeight
 
-        let safeBounds = bounds.insetBy(dx: 8, dy: 8)
         let preferredX = selectionBounds.midX - menuWidth * 0.5
         let clampedX = min(max(safeBounds.minX, preferredX), max(safeBounds.minX, safeBounds.maxX - menuWidth))
 
@@ -2303,6 +2314,19 @@ final class StudyInkCanvasView: UIView, UIGestureRecognizerDelegate {
         let cropBounds = selectionBounds.insetBy(dx: -8, dy: -8)
         if let image = StudyInkRenderer.renderImage(tempDoc, bounds: cropBounds, scale: 2.0, opaqueWhite: false) {
             onExtractSelectionSnapshot?(image)
+        }
+    }
+
+    @objc private func didTapAskSelection() {
+        guard !selectedIndices.isEmpty, !selectionBounds.isNull else { return }
+        if let result = SelectionCropGeometry.renderCroppedInkSelection(
+            inkDocument: _document,
+            canvasSize: bounds.size,
+            selectionRect: selectionBounds,
+            padding: 18.0,
+            scale: 2.0
+        ) {
+            onAskSelectionSnapshot?(result.image, result.normalizedRect)
         }
     }
 

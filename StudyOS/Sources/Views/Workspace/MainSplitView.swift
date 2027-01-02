@@ -41,6 +41,10 @@ struct MainSplitView: View {
     @State private var fileImportTargetPaneID: WorkspacePaneID? = nil
     @State private var showClearConfirm: Bool = false
     @State private var showInteractiveCardSheet: Bool = false
+    @State private var prefilledCardMarkup: String? = nil
+    @State private var activeAskPayload: SelectionAskPayload? = nil
+    @State private var isFeynmanRecallActive: Bool = false
+    @State private var isFeynmanKeepSnippetsOnly: Bool = false
     @State private var pairedTeXContent: String = ""
     @State private var pairedTeXOutline: [TeXOutlineItem] = []
 
@@ -164,14 +168,24 @@ struct MainSplitView: View {
     }
 
     private var sheetPresentationsLayer: some View {
-        importerPresentationsLayer
+        askSheetLayer
             .sheet(isPresented: $showSettings) { SettingsView() }
-            .sheet(isPresented: $showInteractiveCardSheet) {
-                InteractiveCardSheet(
-                    documentTitle: activeDocument?.name ?? "StudyOS",
-                    documentKey: activeDocument?.logicalKey,
-                    pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
-                )
+            .sheet(isPresented: $showInteractiveCardSheet, onDismiss: { prefilledCardMarkup = nil }) {
+                if let markup = prefilledCardMarkup {
+                    InteractiveCardSheet(
+                        initialMarkup: markup,
+                        defaultTitle: activeDocument?.name ?? "StudyOS",
+                        sourceDocument: activeDocument?.name,
+                        documentKey: activeDocument?.logicalKey,
+                        pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
+                    )
+                } else {
+                    InteractiveCardSheet(
+                        documentTitle: activeDocument?.name ?? "StudyOS",
+                        documentKey: activeDocument?.logicalKey,
+                        pageIndex: activeDocument?.kind == .pdf ? focusedPane.currentPageIndex : nil
+                    )
+                }
             }
             .sheet(isPresented: $showNavigatorSheet) {
                 let navPane = workbench.pane(for: navigatorPaneID)
@@ -200,6 +214,21 @@ struct MainSplitView: View {
                         syncPlatformSnapshots()
                     },
                     onCancel: { editingBookmark = nil }
+                )
+            }
+    }
+
+    private var askSheetLayer: some View {
+        importerPresentationsLayer
+            .sheet(item: $activeAskPayload) { payload in
+                SelectionAskSheet(
+                    payload: payload,
+                    onOpenInteractiveCard: { markup in
+                        prefilledCardMarkup = markup
+                        activeAskPayload = nil
+                        showInteractiveCardSheet = true
+                    },
+                    onShowToast: showToast
                 )
             }
     }
@@ -627,11 +656,39 @@ struct MainSplitView: View {
             onExtractSnippet: { image, doc, pageIdx in
                 handleExtractedSnippet(image, for: doc, pageIndex: pageIdx, sourcePaneID: paneID)
             },
+            onAskSelection: { image, normalizedRect, doc, pageIdx in
+                handleSelectionAsk(image, normalizedRect: normalizedRect, for: doc, pageIndex: pageIdx, includeOCR: true)
+            },
             onPageScrolled: {
                 syncPlatformSnapshots()
                 persistSceneSnapshot()
             }
         )
+        .overlay {
+            if isFeynmanRecallActive,
+               workbench.auxiliaryMode == .scratchpad,
+               workbench.auxiliaryHostPaneID == paneID,
+               let hostDoc = pane.selectedDocument {
+                FeynmanRecallMaskOverlay(
+                    documentKey: hostDoc.logicalKey,
+                    documentTitle: hostDoc.name,
+                    pageIndex: pane.currentPageIndex,
+                    keepSnippetsOnly: $isFeynmanKeepSnippetsOnly,
+                    onRevealOriginal: {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            isFeynmanRecallActive = false
+                        }
+                    },
+                    onJumpToPage: { targetPage in
+                        withAnimation(.snappy(duration: 0.2)) {
+                            isFeynmanRecallActive = false
+                        }
+                        pane.jumpToPage(targetPage)
+                    }
+                )
+                .transition(.opacity)
+            }
+        }
         .id(pane.instanceID)
     }
 
@@ -639,6 +696,10 @@ struct MainSplitView: View {
     private func auxiliaryPane(for hostPane: DocumentPaneState, isPhoneFullWidth: Bool) -> some View {
         if let hostDoc = hostPane.selectedDocument ?? workspaceStore.selectedDocument {
             let canReturnToOtherDoc = isPhoneFullWidth || workbench.pane(for: hostPane.paneID.opposite).selectedDocument != nil
+            let cachedRefSnippet = StudyOCRIndexService.shared.cachedPageText(
+                documentKey: hostDoc.logicalKey,
+                pageIndex: hostPane.currentPageIndex
+            ) ?? workspaceStore.activeContext.effectiveSnippet
             DualPaneScratchpadView(
                 documentKey: hostDoc.logicalKey,
                 currentPDFPageIndex: hostPane.currentPageIndex,
@@ -647,12 +708,14 @@ struct MainSplitView: View {
                 controller: hostPane.pdfController,
                 onClose: {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                        isFeynmanRecallActive = false
                         workbench.toggleAuxiliaryMode(.none)
                     }
                 },
                 showsHeader: !isChromeHidden,
                 onReturnToDocument: canReturnToOtherDoc ? {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        isFeynmanRecallActive = false
                         workbench.toggleAuxiliaryMode(.none)
                     }
                 } : nil,
@@ -663,7 +726,25 @@ struct MainSplitView: View {
                         sceneSplitRatio = SplitRatioAllocator.invert(sceneSplitRatio)
                     }
                     persistSceneSnapshot()
-                } : nil
+                } : nil,
+                documentTitle: hostDoc.name,
+                referenceSnippetText: cachedRefSnippet,
+                isFeynmanRecallActive: $isFeynmanRecallActive,
+                isFeynmanKeepSnippetsOnly: $isFeynmanKeepSnippetsOnly,
+                onJumpToOriginalPage: { targetPage in
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isFeynmanRecallActive = false
+                    }
+                    hostPane.jumpToPage(targetPage)
+                },
+                onAskSelectionSnapshot: { image, normalizedRect in
+                    handleSelectionAsk(image, normalizedRect: normalizedRect, for: hostDoc, pageIndex: hostPane.currentPageIndex, includeOCR: false)
+                },
+                onOpenInteractiveCard: { markup in
+                    prefilledCardMarkup = markup
+                    showInteractiveCardSheet = true
+                },
+                onShowToast: showToast
             )
             .background(StudyDesign.elevatedSurface(colorScheme))
         } else {
@@ -854,6 +935,7 @@ struct MainSplitView: View {
         DrawingStore.shared.flushMetadataImmediately()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
             isSidebarPresented = false
+            isFeynmanRecallActive = false
             workbench.resetAllPanes()
             workspaceStore.selectedDocument = nil
         }
@@ -1117,6 +1199,35 @@ struct MainSplitView: View {
         } else {
             showToast("摘录保存失败，请重试")
         }
+    }
+
+    private func handleSelectionAsk(
+        _ image: UIImage,
+        normalizedRect: CGRect,
+        for doc: DocumentNode,
+        pageIndex: Int,
+        includeOCR: Bool
+    ) {
+        let safePage = max(0, pageIndex)
+        let ocrSnippet = includeOCR
+            ? StudyOCRIndexService.shared.textSnippet(
+                documentKey: doc.logicalKey,
+                pageIndex: safePage,
+                intersecting: normalizedRect
+            )
+            : nil
+        let context = SelectionAskContext(
+            documentKey: doc.logicalKey,
+            pageIndex: safePage,
+            normalizedRect: normalizedRect,
+            ocrSnippet: ocrSnippet,
+            question: ""
+        )
+        activeAskPayload = SelectionAskPayload(
+            image: image,
+            context: context,
+            documentTitle: doc.name
+        )
     }
 
     private func handleOnAppear() {
@@ -1530,6 +1641,7 @@ private struct WorkspaceDocumentPaneView: View {
     let onClosePane: (() -> Void)?
     let onPDFUpdated: (Int) -> Void
     let onExtractSnippet: (UIImage, DocumentNode, Int) -> Void
+    var onAskSelection: ((UIImage, CGRect, DocumentNode, Int) -> Void)? = nil
     let onPageScrolled: () -> Void
 
     private var shouldShowTabStrip: Bool {
@@ -1592,6 +1704,9 @@ private struct WorkspaceDocumentPaneView: View {
                     toolStore: toolStore,
                     onExtractSelectionToScratchpad: { image in
                         onExtractSnippet(image, doc, pane.currentPageIndex)
+                    },
+                    onAskSelectionSnapshot: { image, normalizedRect, pageIdx in
+                        onAskSelection?(image, normalizedRect, doc, pageIdx)
                     },
                     requestedPageIndex: pane.requestedPageIndex,
                     isFocusedPane: isFocused,

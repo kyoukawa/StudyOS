@@ -14,10 +14,16 @@ enum GeminiBridge {
         let cropBounds = page.bounds(for: .cropBox)
         guard cropBounds.width > 1, cropBounds.height > 1 else { return nil }
 
-        let longestEdge = max(cropBounds.width, cropBounds.height)
+        let rot = ((page.rotation % 360) + 360) % 360
+        let isSwapped = (rot == 90 || rot == 270)
+        let displaySize = isSwapped
+            ? CGSize(width: cropBounds.height, height: cropBounds.width)
+            : cropBounds.size
+        let longestEdge = max(displaySize.width, displaySize.height)
+        guard longestEdge > 1 else { return nil }
         let targetScale = min(2.0, maxDimension / longestEdge)
-        let pixelWidth = max(1, Int((cropBounds.width * targetScale).rounded()))
-        let pixelHeight = max(1, Int((cropBounds.height * targetScale).rounded()))
+        let pixelWidth = max(1, Int((displaySize.width * targetScale).rounded()))
+        let pixelHeight = max(1, Int((displaySize.height * targetScale).rounded()))
         let targetSize = CGSize(width: pixelWidth, height: pixelHeight)
 
         return autoreleasepool {
@@ -35,7 +41,11 @@ enum GeminiBridge {
                 cg.saveGState()
                 cg.translateBy(x: 0, y: targetSize.height)
                 cg.scaleBy(x: targetScale, y: -targetScale)
-                cg.translateBy(x: -cropBounds.origin.x, y: -cropBounds.origin.y)
+                if rot == 0 {
+                    cg.translateBy(x: -cropBounds.origin.x, y: -cropBounds.origin.y)
+                } else {
+                    cg.concatenate(page.transform(for: .cropBox))
+                }
                 page.draw(with: .cropBox, to: cg)
                 cg.restoreGState()
 
@@ -81,6 +91,37 @@ enum GeminiBridge {
         } else {
             UIPasteboard.general.image = image
         }
+    }
+
+    static func copyImageAndTextToPasteboard(image: UIImage, text: String) {
+        if let pngData = image.pngData() {
+            let item: [String: Any] = [
+                "public.png": pngData,
+                "public.utf8-plain-text": text
+            ]
+            UIPasteboard.general.setItems([item])
+        } else {
+            copyImageToPasteboard(image)
+            copyTextToPasteboard(text)
+        }
+    }
+
+    static func buildSelectionAskPrompt(context: SelectionAskContext, documentTitle: String) -> String {
+        FeynmanPromptBuilder.buildSelectionAskPrompt(context: context, documentTitle: documentTitle)
+    }
+
+    static func buildFeynmanCheckPrompt(
+        documentTitle: String,
+        pageIndex: Int,
+        explanation: String,
+        referenceSnippet: String? = nil
+    ) -> String {
+        FeynmanPromptBuilder.buildFeynmanCheckPrompt(
+            documentTitle: documentTitle,
+            pageIndex: pageIndex,
+            explanation: explanation,
+            referenceSnippet: referenceSnippet
+        )
     }
 
     static let iuiSystemPrompt: String = """

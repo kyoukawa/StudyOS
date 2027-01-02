@@ -254,6 +254,7 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
     var onDocumentChanged: ((Bool) -> Void)? = nil
     var onUndoStateChanged: ((Bool, Bool) -> Void)? = nil
     var onExtractSelectionSnapshot: ((UIImage) -> Void)? = nil
+    var onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(saveDocument: saveDocument, onDocumentChanged: onDocumentChanged, onUndoStateChanged: onUndoStateChanged)
@@ -303,7 +304,11 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         canvas.onExtractSelectionSnapshot = { [weak coordinator = context.coordinator] image in
             coordinator?.onExtractSelectionSnapshot?(image)
         }
+        canvas.onAskSelectionSnapshot = { [weak coordinator = context.coordinator] image, normalizedRect in
+            coordinator?.onAskSelectionSnapshot?(image, normalizedRect)
+        }
         context.coordinator.onExtractSelectionSnapshot = onExtractSelectionSnapshot
+        context.coordinator.onAskSelectionSnapshot = onAskSelectionSnapshot
 
         context.coordinator.isLoading = true
         let initial = loadDocument()
@@ -326,6 +331,7 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         context.coordinator.onDocumentChanged = onDocumentChanged
         context.coordinator.onUndoStateChanged = onUndoStateChanged
         context.coordinator.onExtractSelectionSnapshot = onExtractSelectionSnapshot
+        context.coordinator.onAskSelectionSnapshot = onAskSelectionSnapshot
         context.coordinator.bindToolStore(toolStore)
 
         if context.coordinator.currentKey != loadKey || context.coordinator.lastReloadToken != reloadToken {
@@ -370,6 +376,7 @@ struct SidecarDotGridCanvas: UIViewRepresentable {
         var onDocumentChanged: ((Bool) -> Void)?
         var onUndoStateChanged: ((Bool, Bool) -> Void)?
         var onExtractSelectionSnapshot: ((UIImage) -> Void)?
+        var onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)?
 
         private var pendingSaveWorkItem: DispatchWorkItem?
         private var hasPendingSave = false
@@ -482,8 +489,17 @@ struct DualPaneScratchpadView: View {
     var showsHeader: Bool = true
     var onReturnToDocument: (() -> Void)? = nil
     var onSwapPanes: (() -> Void)? = nil
+    var documentTitle: String = ""
+    var referenceSnippetText: String = ""
+    var isFeynmanRecallActive: Binding<Bool>? = nil
+    var isFeynmanKeepSnippetsOnly: Binding<Bool>? = nil
+    var onJumpToOriginalPage: ((Int) -> Void)? = nil
+    var onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)? = nil
+    var onOpenInteractiveCard: ((String) -> Void)? = nil
+    var onShowToast: ((String) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var feynmanStore = FeynmanReviewStore.shared
     @State private var scope: ScratchpadScope = .notebook
     @State private var paperTemplate: ScratchPaperTemplate = .dot
     @State private var scratchPageIndex: Int = 0
@@ -493,6 +509,11 @@ struct DualPaneScratchpadView: View {
     @State private var showClearConfirm: Bool = false
     @State private var snippets: [SnippetPreviewItem] = []
     @State private var enlargedSnippet: SnippetPreviewItem?
+    @State private var localFeynmanActive: Bool = false
+    @State private var feynmanExplanation: String = ""
+    @State private var weakMarkKind: FeynmanWeakPointMark.Kind = .missed
+    @State private var weakMarkNote: String = ""
+    @State private var isRecognizingScratchInk: Bool = false
 
     init(
         documentKey: String,
@@ -503,7 +524,15 @@ struct DualPaneScratchpadView: View {
         onClose: (() -> Void)? = nil,
         showsHeader: Bool = true,
         onReturnToDocument: (() -> Void)? = nil,
-        onSwapPanes: (() -> Void)? = nil
+        onSwapPanes: (() -> Void)? = nil,
+        documentTitle: String = "",
+        referenceSnippetText: String = "",
+        isFeynmanRecallActive: Binding<Bool>? = nil,
+        isFeynmanKeepSnippetsOnly: Binding<Bool>? = nil,
+        onJumpToOriginalPage: ((Int) -> Void)? = nil,
+        onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)? = nil,
+        onOpenInteractiveCard: ((String) -> Void)? = nil,
+        onShowToast: ((String) -> Void)? = nil
     ) {
         self.documentKey = documentKey
         self.currentPDFPageIndex = currentPDFPageIndex
@@ -514,6 +543,34 @@ struct DualPaneScratchpadView: View {
         self.showsHeader = showsHeader
         self.onReturnToDocument = onReturnToDocument
         self.onSwapPanes = onSwapPanes
+        self.documentTitle = documentTitle
+        self.referenceSnippetText = referenceSnippetText
+        self.isFeynmanRecallActive = isFeynmanRecallActive
+        self.isFeynmanKeepSnippetsOnly = isFeynmanKeepSnippetsOnly
+        self.onJumpToOriginalPage = onJumpToOriginalPage
+        self.onAskSelectionSnapshot = onAskSelectionSnapshot
+        self.onOpenInteractiveCard = onOpenInteractiveCard
+        self.onShowToast = onShowToast
+    }
+
+    private var effectiveFeynmanActive: Bool {
+        isFeynmanRecallActive?.wrappedValue ?? localFeynmanActive
+    }
+
+    private func setFeynmanActive(_ newValue: Bool) {
+        if let binding = isFeynmanRecallActive {
+            binding.wrappedValue = newValue
+        } else {
+            localFeynmanActive = newValue
+        }
+    }
+
+    private var effectiveDocumentTitle: String {
+        documentTitle.isEmpty ? (documentKey as NSString).lastPathComponent : documentTitle
+    }
+
+    private var documentWeakMarks: [FeynmanWeakPointMark] {
+        feynmanStore.marks(for: documentKey)
     }
 
     private var currentLoadKey: String {
@@ -537,6 +594,14 @@ struct DualPaneScratchpadView: View {
                 snippetReferenceStrip
             }
 
+            if !documentWeakMarks.isEmpty && !effectiveFeynmanActive {
+                weakPointMarksStrip
+            }
+
+            if effectiveFeynmanActive {
+                feynmanCheckPanel
+            }
+
             ZStack(alignment: .bottom) {
                 ZStack {
                     PaperTemplateBackground(template: paperTemplate)
@@ -554,7 +619,8 @@ struct DualPaneScratchpadView: View {
                         onUndoStateChanged: { canUndo, canRedo in
                             toolStore.canUndo = canUndo
                             toolStore.canRedo = canRedo
-                        }
+                        },
+                        onAskSelectionSnapshot: onAskSelectionSnapshot
                     )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -632,8 +698,280 @@ struct DualPaneScratchpadView: View {
         }
     }
 
+    private var feynmanCheckPanel: some View {
+        let accent = StudyDesign.accent(colorScheme)
+        let assembledPrompt = FeynmanPromptBuilder.buildFeynmanCheckPrompt(
+            documentTitle: effectiveDocumentTitle,
+            pageIndex: currentPDFPageIndex,
+            explanation: feynmanExplanation,
+            referenceSnippet: referenceSnippetText.isEmpty ? nil : referenceSnippetText
+        )
+
+        return VStack(alignment: .leading, spacing: StudyDesign.spacingS) {
+            HStack(spacing: 6) {
+                Label("换你来讲 · P.\(currentPDFPageIndex + 1)", systemImage: "text.bubble.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+
+                Spacer()
+
+                if let keepBinding = isFeynmanKeepSnippetsOnly {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            keepBinding.wrappedValue.toggle()
+                        }
+                    } label: {
+                        Text(keepBinding.wrappedValue ? "保留切片" : "全遮罩")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(keepBinding.wrappedValue ? .white : .secondary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 26)
+                            .background(
+                                keepBinding.wrappedValue ? accent : StudyDesign.mutedFill(colorScheme),
+                                in: Capsule(style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    recognizeCurrentScratchpadInk()
+                } label: {
+                    if isRecognizingScratchInk {
+                        ProgressView().controlSize(.mini).frame(width: 22, height: 26)
+                    } else {
+                        Label("识手写", systemImage: "text.viewfinder")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 26)
+                            .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isRecognizingScratchInk)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        setFeynmanActive(false)
+                    }
+                } label: {
+                    Text("对照原件")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 26)
+                        .background(accent.opacity(0.12), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("用自己的话讲一遍要点，或手写后点「识手写」…", text: $feynmanExplanation, axis: .vertical)
+                .font(.caption)
+                .lineLimit(2...4)
+                .padding(8)
+                .background(
+                    StudyDesign.paperSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudyDesign.controlRadius, style: .continuous)
+                        .strokeBorder(StudyDesign.hairline(colorScheme), lineWidth: StudyDesign.hairlineWidth)
+                )
+
+            HStack(spacing: 6) {
+                Button {
+                    GeminiBridge.copyTextToPasteboard(assembledPrompt)
+                    onShowToast?("已复制费曼自检提示词（对/错/漏）")
+                } label: {
+                    Label("生成自检提示词", systemImage: "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .background(accent, in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    GeminiBridge.presentShareSheet(items: [assembledPrompt])
+                } label: {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 30)
+                        .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if let onOpenInteractiveCard {
+                    Button {
+                        if let clip = GeminiBridge.readTextFromPasteboard(), !clip.isEmpty {
+                            onOpenInteractiveCard(GeminiBridge.sanitizeIUIMarkup(clip))
+                        } else {
+                            let iuiPrompt = FeynmanPromptBuilder.buildFeynmanCheckIUIPrompt(
+                                documentTitle: effectiveDocumentTitle,
+                                pageIndex: currentPDFPageIndex,
+                                explanation: feynmanExplanation,
+                                referenceSnippet: referenceSnippetText.isEmpty ? nil : referenceSnippetText
+                            )
+                            GeminiBridge.copyTextToPasteboard(iuiPrompt)
+                            onShowToast?("剪贴板为空，已复制 IUI 自检卡 Prompt")
+                        }
+                    } label: {
+                        Label("粘贴 IUI 卡片", systemImage: "rectangle.stack.badge.plus")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 30)
+                            .background(accent.opacity(0.12), in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Picker("标记类型", selection: $weakMarkKind) {
+                    ForEach(FeynmanWeakPointMark.Kind.allCases) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 78)
+
+                TextField("记下薄弱点（错/漏）…", text: $weakMarkNote)
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 28)
+                    .background(
+                        StudyDesign.paperSurface(colorScheme),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+
+                Button {
+                    _ = feynmanStore.addMark(
+                        documentKey: documentKey,
+                        pageIndex: currentPDFPageIndex,
+                        kind: weakMarkKind,
+                        summary: weakMarkNote,
+                        subject: SubjectTag.infer(from: documentKey).shortName
+                    )
+                    weakMarkNote = ""
+                    onShowToast?("已标记 P.\(currentPDFPageIndex + 1) 待回看")
+                } label: {
+                    Text("标记 P.\(currentPDFPageIndex + 1)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(weakMarkKind == .wrong ? StudyDesign.danger : StudyDesign.warning)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 28)
+                        .background(
+                            (weakMarkKind == .wrong ? StudyDesign.danger : StudyDesign.warning).opacity(0.12),
+                            in: Capsule(style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !documentWeakMarks.isEmpty {
+                weakPointMarksStripContent
+            }
+        }
+        .padding(.horizontal, StudyDesign.spacingM)
+        .padding(.vertical, StudyDesign.spacingS)
+        .background(StudyDesign.elevatedSurface(colorScheme))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(StudyDesign.hairline(colorScheme))
+                .frame(height: StudyDesign.hairlineWidth)
+        }
+    }
+
+    private var weakPointMarksStrip: some View {
+        weakPointMarksStripContent
+            .padding(.horizontal, StudyDesign.spacingM)
+            .padding(.vertical, 6)
+            .background(StudyDesign.elevatedSurface(colorScheme).opacity(0.90))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(StudyDesign.hairline(colorScheme))
+                    .frame(height: StudyDesign.hairlineWidth)
+            }
+    }
+
+    private var weakPointMarksStripContent: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text("待回看")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(documentWeakMarks) { mark in
+                    HStack(spacing: 4) {
+                        Button {
+                            setFeynmanActive(false)
+                            onJumpToOriginalPage?(mark.pageIndex)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(mark.kind.rawValue)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(mark.kind == .wrong ? StudyDesign.danger : StudyDesign.warning)
+                                Text("P.\(mark.pageIndex + 1) \(mark.summary)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            feynmanStore.removeMark(id: mark.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .padding(3)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除待回看标记")
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 24)
+                    .background(StudyDesign.mutedFill(colorScheme), in: Capsule(style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func recognizeCurrentScratchpadInk() {
+        guard let doc = canvasRef?.document, !doc.strokes.isEmpty else {
+            onShowToast?("当前白纸暂无手写笔迹")
+            return
+        }
+        isRecognizingScratchInk = true
+        let snapshot = doc
+        Task.detached(priority: .userInitiated) {
+            let text = StudyOCRIndexService.shared.recognizeHandwritingText(from: snapshot)
+            await MainActor.run {
+                isRecognizingScratchInk = false
+                if text.isEmpty {
+                    onShowToast?("未能识别出清晰文字")
+                } else {
+                    if feynmanExplanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        feynmanExplanation = text
+                    } else {
+                        feynmanExplanation += "\n" + text
+                    }
+                    onShowToast?("已识别白纸手写要点")
+                }
+            }
+        }
+    }
+
     private var headerBar: some View {
-        GeometryReader { geo in
+        let accent = StudyDesign.accent(colorScheme)
+        let isFeynmanOn = effectiveFeynmanActive
+
+        return GeometryReader { geo in
             let isNarrow = geo.size.width < 430
             let isUltraNarrow = geo.size.width < 340
 
@@ -649,8 +987,47 @@ struct DualPaneScratchpadView: View {
                     },
                     compact: true
                 )
-                .frame(maxWidth: isNarrow ? 150 : 210)
+                .frame(maxWidth: isNarrow ? 136 : 196)
                 .layoutPriority(1)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        setFeynmanActive(!isFeynmanOn)
+                    }
+                } label: {
+                    if isNarrow {
+                        Image(systemName: isFeynmanOn ? "text.bubble.fill" : "text.bubble")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isFeynmanOn ? .white : accent)
+                            .frame(width: 28, height: 26)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isFeynmanOn ? accent : accent.opacity(0.12))
+                            )
+                            .frame(minHeight: StudyDesign.minTapTarget)
+                            .contentShape(Rectangle())
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: isFeynmanOn ? "text.bubble.fill" : "text.bubble")
+                                .font(.caption2.weight(.semibold))
+                            Text("我来讲一遍")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isFeynmanOn ? .white : accent)
+                        .padding(.horizontal, StudyDesign.spacingS)
+                        .frame(height: 26)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isFeynmanOn ? accent : accent.opacity(0.12))
+                        )
+                        .fixedSize()
+                        .frame(minHeight: StudyDesign.minTapTarget)
+                        .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("我来讲一遍")
 
                 Spacer(minLength: StudyDesign.spacingXS)
 

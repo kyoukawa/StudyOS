@@ -401,6 +401,7 @@ final class StudyOSPageOverlayView: UIView {
     var onDocumentChanged: ((StudyInkDocument, CGRect?) -> Void)?
     var onUndoStateChanged: ((Bool, Bool) -> Void)?
     var onExtractSelectionSnapshot: ((UIImage) -> Void)?
+    var onAskSelectionSnapshot: ((UIImage, CGRect) -> Void)?
     var onInteractionBegan: (() -> Void)?
     var onPencilStrokeBegan: (() -> Void)?
     var onPencilStrokeEnded: (() -> Void)?
@@ -469,6 +470,9 @@ final class StudyOSPageOverlayView: UIView {
         }
         liveCanvas.onExtractSelectionSnapshot = { [weak self] image in
             self?.onExtractSelectionSnapshot?(image)
+        }
+        liveCanvas.onAskSelectionSnapshot = { [weak self] image, normalizedRect in
+            self?.onAskSelectionSnapshot?(image, normalizedRect)
         }
         liveCanvas.onInteractionBegan = { [weak self] in
             self?.onInteractionBegan?()

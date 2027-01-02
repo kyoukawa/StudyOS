@@ -3110,4 +3110,310 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertNil(storeC.customIconSymbol(for: pdfNode))
         XCTAssertEqual(storeC.itemIconSymbol(for: pdfNode), DocumentKind.pdf.iconName)
     }
+
+    // MARK: - v2.5 Issue #7: Local SQLite FTS5 Search & Memory Index
+
+    func testIssue7LocalSQLiteFTSSearchRankingRebuildAndCorruptionRecovery() throws {
+        let fm = FileManager.default
+        let dbURL = fm.temporaryDirectory.appendingPathComponent("test_fts_\(UUID().uuidString).sqlite")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? fm.removeItem(atPath: dbURL.path + suffix)
+            }
+        }
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let service = LocalSearchIndexService(databaseURL: dbURL)
+
+        // 1. Idempotent upsert & Chinese/mixed matching
+        XCTAssertTrue(service.upsertPage(
+            documentKey: "02_数学/导数",
+            pageIndex: 0,
+            source: .pdf,
+            subject: "数学",
+            title: "导数讲义",
+            text: "旧版导数定义",
+            updatedAt: now.timeIntervalSince1970 - 120
+        ))
+        XCTAssertTrue(service.upsertPage(
+            documentKey: "02_数学/导数",
+            pageIndex: 0,
+            source: .pdf,
+            subject: "数学",
+            title: "导数讲义",
+            text: "函数导数单调性与极值定理 F=ma",
+            updatedAt: now.timeIntervalSince1970 - 60
+        ))
+        XCTAssertTrue(service.search(LocalSearchQuery(query: "旧版", referenceDate: now)).isEmpty)
+        let cnHits = service.search(LocalSearchQuery(query: "单调性", referenceDate: now))
+        XCTAssertEqual(cnHits.count, 1)
+        XCTAssertEqual(cnHits.first?.documentKey, "02_数学/导数")
+        XCTAssertEqual(cnHits.first?.asOCRSearchHit?.source, .pdf)
+
+        // 2. Active document / subject scope priority
+        XCTAssertTrue(service.upsertPage(
+            documentKey: "04_物理/力学",
+            pageIndex: 1,
+            source: .ocr,
+            subject: "物理",
+            title: "力学",
+            text: "牛顿第二定律应用与导数变化率",
+            updatedAt: now.timeIntervalSince1970 - 60
+        ))
+        XCTAssertTrue(service.upsertPage(
+            documentKey: "02_数学/导数",
+            pageIndex: 2,
+            source: .ink,
+            subject: "数学",
+            title: "导数讲义",
+            text: "牛顿第二定律例题与导数变化率",
+            updatedAt: now.timeIntervalSince1970 - 60
+        ))
+        let scoped = service.search(LocalSearchQuery(
+            query: "牛顿第二定律",
+            activeDocumentKey: "02_数学/导数",
+            activeSubject: "数学",
+            includeMemories: false,
+            referenceDate: now
+        ))
+        XCTAssertEqual(scoped.count, 2)
+        XCTAssertEqual(scoped.first?.documentKey, "02_数学/导数")
+
+        // 3. Recency + importance deterministic ranking for memories
+        let oldMem = service.remember(
+            content: "导数单调性符号判断容易粗心",
+            subject: "数学",
+            documentKey: "02_数学/导数",
+            pageIndex: 2,
+            scope: .doc,
+            kind: .note,
+            importance: 1,
+            origin: .user,
+            createdAt: now.timeIntervalSince1970 - 60 * 86400,
+            lastAccessedAt: now.timeIntervalSince1970 - 60 * 86400
+        )
+        let recentMem = service.remember(
+            content: "导数单调性求导前忘记检查定义域断点",
+            subject: "数学",
+            documentKey: "02_数学/导数",
+            pageIndex: 2,
+            scope: .doc,
+            kind: .mistake,
+            importance: 5,
+            origin: .user,
+            createdAt: now.timeIntervalSince1970 - 1800,
+            lastAccessedAt: now.timeIntervalSince1970 - 1800
+        )
+        XCTAssertNotNil(oldMem)
+        XCTAssertNotNil(recentMem)
+
+        let memHits = service.search(LocalSearchQuery(
+            query: "单调性",
+            activeDocumentKey: "02_数学/导数",
+            activeSubject: "数学",
+            includeDocuments: false,
+            referenceDate: now
+        ))
+        XCTAssertEqual(memHits.count, 2)
+        XCTAssertEqual(memHits.first?.importance, 5)
+        XCTAssertEqual(memHits.first?.memoryKind, .mistake)
+
+        // 4. Document deletion & rebuild equivalence
+        let beforeRebuild = service.search(LocalSearchQuery(
+            query: "单调性",
+            activeDocumentKey: "02_数学/导数",
+            activeSubject: "数学",
+            referenceDate: now
+        ))
+        XCTAssertTrue(service.removeDocument(documentKey: "04_物理/力学"))
+        XCTAssertTrue(service.search(LocalSearchQuery(query: "力学", referenceDate: now)).isEmpty)
+
+        service.resetAndCloseForRebuild()
+        let rebuiltService = LocalSearchIndexService(databaseURL: dbURL)
+        let rebuiltPages: [LocalSearchRebuildPage] = [
+            LocalSearchRebuildPage(
+                documentKey: "02_数学/导数",
+                pageIndex: 0,
+                source: .pdf,
+                subject: "数学",
+                title: "导数讲义",
+                text: "函数导数单调性与极值定理 F=ma",
+                contentFingerprint: "fp1",
+                updatedAt: now.timeIntervalSince1970 - 60
+            )
+        ]
+        let rebuiltMems: [LocalMemoryRecord] = [
+            LocalMemoryRecord(
+                id: 1,
+                subject: "数学",
+                documentKey: "02_数学/导数",
+                pageIndex: 2,
+                scope: .doc,
+                kind: .note,
+                content: "导数单调性符号判断容易粗心",
+                importance: 1,
+                createdAt: now.timeIntervalSince1970 - 60 * 86400,
+                lastAccessedAt: now.timeIntervalSince1970 - 60 * 86400,
+                origin: .user
+            ),
+            LocalMemoryRecord(
+                id: 2,
+                subject: "数学",
+                documentKey: "02_数学/导数",
+                pageIndex: 2,
+                scope: .doc,
+                kind: .mistake,
+                content: "导数单调性求导前忘记检查定义域断点",
+                importance: 5,
+                createdAt: now.timeIntervalSince1970 - 1800,
+                lastAccessedAt: now.timeIntervalSince1970 - 1800,
+                origin: .user
+            )
+        ]
+        XCTAssertEqual(rebuiltService.rebuild(pages: rebuiltPages, memories: rebuiltMems), 3)
+        let afterRebuild = rebuiltService.search(LocalSearchQuery(
+            query: "单调性",
+            activeDocumentKey: "02_数学/导数",
+            activeSubject: "数学",
+            referenceDate: now
+        ))
+        XCTAssertEqual(beforeRebuild.map(\.id), afterRebuild.map(\.id))
+        XCTAssertEqual(beforeRebuild.map(\.snippet), afterRebuild.map(\.snippet))
+
+        // 5. Corruption recovery
+        rebuiltService.resetAndCloseForRebuild()
+        try Data("corrupted-not-sqlite-header".utf8).write(to: dbURL, options: .atomic)
+        let recoveredService = LocalSearchIndexService(databaseURL: dbURL)
+        XCTAssertTrue(recoveredService.upsertPage(
+            documentKey: "05_化学/平衡",
+            pageIndex: 0,
+            source: .note,
+            subject: "化学",
+            title: "化学平衡",
+            text: "勒夏特列原理移动方向",
+            updatedAt: now.timeIntervalSince1970
+        ))
+        XCTAssertTrue(recoveredService.didRecoverFromCorruption)
+        XCTAssertEqual(recoveredService.search(LocalSearchQuery(query: "勒夏特列", referenceDate: now)).count, 1)
+    }
+
+    // MARK: - v2.5 Issue #6: In-Place Lasso Ask & Feynman Reverse Self-Check
+
+    func testIssue6SelectionAskCropGeometryContextAndFeynmanPrompts() throws {
+        // 1. Padding, min-edge, and boundary clamping
+        let canvas = CGSize(width: 400, height: 600)
+        let topLeftPadded = SelectionCropGeometry.paddedSelectionRect(
+            CGRect(x: 2, y: 3, width: 10, height: 2),
+            canvasSize: canvas,
+            padding: 18,
+            minEdge: 24
+        )
+        XCTAssertGreaterThanOrEqual(topLeftPadded.minX, 0)
+        XCTAssertGreaterThanOrEqual(topLeftPadded.minY, 0)
+        XCTAssertGreaterThanOrEqual(topLeftPadded.width, 24)
+        XCTAssertGreaterThanOrEqual(topLeftPadded.height, 24)
+
+        let overflowPadded = SelectionCropGeometry.paddedSelectionRect(
+            CGRect(x: 390, y: 590, width: 80, height: 80),
+            canvasSize: canvas,
+            padding: 18
+        )
+        XCTAssertLessThanOrEqual(overflowPadded.maxX, canvas.width)
+        XCTAssertLessThanOrEqual(overflowPadded.maxY, canvas.height)
+
+        let nullNorm = SelectionCropGeometry.normalizedRect(for: .null, canvasSize: canvas)
+        XCTAssertEqual(nullNorm, CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertEqual(SelectionCropGeometry.paddedSelectionRect(.null, canvasSize: .zero), .zero)
+
+        // 2. Rotated PDF page upright cropping
+        let sampleURL = makeTextPDF(pages: ["RotatedPageTest"], name: "RotatedPageTest_\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+        let pdfDoc = try XCTUnwrap(PDFDocument(url: sampleURL))
+        let page = try XCTUnwrap(pdfDoc.page(at: 0))
+        page.rotation = 90
+        let rotResult = SelectionCropGeometry.renderCroppedPDFSelection(
+            page: page,
+            inkDocument: StudyInkDocument(),
+            canvasSize: CGSize(width: 792, height: 612),
+            selectionRect: CGRect(x: 60, y: 40, width: 180, height: 120),
+            padding: 16
+        )
+        let cropped = try XCTUnwrap(rotResult)
+        XCTAssertGreaterThan(cropped.image.size.width, 1)
+        XCTAssertGreaterThan(cropped.image.size.height, 1)
+        XCTAssertGreaterThanOrEqual(cropped.normalizedRect.minX, 0)
+        XCTAssertLessThanOrEqual(cropped.normalizedRect.maxX, 1)
+        XCTAssertGreaterThanOrEqual(cropped.normalizedRect.minY, 0)
+        XCTAssertLessThanOrEqual(cropped.normalizedRect.maxY, 1)
+
+        // 3. SelectionAskContext Codable round-trip & prompt assembly (with & without OCR)
+        let ctxWithOCR = SelectionAskContext(
+            documentKey: "02_数学/导数",
+            pageIndex: 2,
+            normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.25),
+            ocrSnippet: "f'(x) > 0",
+            question: "这一步怎么推的？"
+        )
+        let encoded = try JSONEncoder().encode(ctxWithOCR)
+        let decoded = try JSONDecoder().decode(SelectionAskContext.self, from: encoded)
+        XCTAssertEqual(decoded, ctxWithOCR)
+
+        let promptWithOCR = GeminiBridge.buildSelectionAskPrompt(context: decoded, documentTitle: "导数讲义")
+        XCTAssertTrue(promptWithOCR.contains("导数讲义"))
+        XCTAssertTrue(promptWithOCR.contains("第 3 页"))
+        XCTAssertTrue(promptWithOCR.contains("这一步怎么推的？"))
+        XCTAssertTrue(promptWithOCR.contains("f'(x) > 0"))
+
+        let ctxNoOCR = SelectionAskContext(
+            documentKey: "02_数学/导数",
+            pageIndex: 0,
+            normalizedRect: CGRect(x: 0, y: 0, width: 0.4, height: 0.4),
+            ocrSnippet: nil,
+            question: ""
+        )
+        let promptNoOCR = GeminiBridge.buildSelectionAskPrompt(context: ctxNoOCR, documentTitle: "导数讲义")
+        XCTAssertFalse(promptNoOCR.contains("圈选区域识别文本"))
+
+        // 4. Feynman self-check prompt & persisted weak-point marks
+        let feynmanPrompt = GeminiBridge.buildFeynmanCheckPrompt(
+            documentTitle: "导数讲义",
+            pageIndex: 1,
+            explanation: "先求导再看零点",
+            referenceSnippet: nil
+        )
+        XCTAssertTrue(feynmanPrompt.contains("说对了什么"))
+        XCTAssertTrue(feynmanPrompt.contains("说错了什么"))
+        XCTAssertTrue(feynmanPrompt.contains("漏掉了什么"))
+        XCTAssertTrue(feynmanPrompt.contains("严禁长篇复述教材"))
+
+        let suiteName = "com.studyos.tests.feynman.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let storeA = FeynmanReviewStore(userDefaults: defaults)
+        let added = storeA.addMark(
+            documentKey: "02_数学/导数",
+            pageIndex: 1,
+            kind: .missed,
+            summary: "忘记定义域端点",
+            recordToSearchIndex: false
+        )
+        let storeB = FeynmanReviewStore(userDefaults: defaults)
+        XCTAssertEqual(storeB.marks(for: "02_数学/导数").count, 1)
+        XCTAssertEqual(storeB.marks(for: "02_数学/导数").first?.kind, .missed)
+        storeB.removeMark(id: added.id)
+        XCTAssertTrue(storeB.marks(for: "02_数学/导数").isEmpty)
+
+        // 5. Existing onExtractSelectionSnapshot callback remains intact alongside onAskSelectionSnapshot
+        let canvasView = StudyInkCanvasView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        var extractWired = false
+        var askWired = false
+        canvasView.onExtractSelectionSnapshot = { _ in extractWired = true }
+        canvasView.onAskSelectionSnapshot = { _, _ in askWired = true }
+        XCTAssertNotNil(canvasView.onExtractSelectionSnapshot)
+        XCTAssertNotNil(canvasView.onAskSelectionSnapshot)
+        canvasView.onExtractSelectionSnapshot?(UIImage())
+        canvasView.onAskSelectionSnapshot?(UIImage(), CGRect(x: 0, y: 0, width: 0.5, height: 0.5))
+        XCTAssertTrue(extractWired)
+        XCTAssertTrue(askWired)
+    }
 }

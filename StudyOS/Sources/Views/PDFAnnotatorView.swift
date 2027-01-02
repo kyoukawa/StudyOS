@@ -231,6 +231,7 @@ struct PDFAnnotatorView: View {
     let onPDFUpdated: (Int) -> Void
     var toolStore: StudyInkToolStore = .shared
     var onExtractSelectionToScratchpad: ((UIImage) -> Void)? = nil
+    var onAskSelectionSnapshot: ((UIImage, CGRect, Int) -> Void)? = nil
     var requestedPageIndex: Int? = nil
     var isFocusedPane: Bool = true
     var onPageLocationChanged: ((Int, Int, String) -> Void)? = nil
@@ -277,6 +278,7 @@ struct PDFAnnotatorView: View {
                 onPDFUpdated(realignedCount)
             },
             onExtractSelectionToScratchpad: onExtractSelectionToScratchpad,
+            onAskSelectionSnapshot: onAskSelectionSnapshot,
             onUserInteraction: onUserInteraction
         )
         .ignoresSafeArea(edges: [.bottom])
@@ -339,6 +341,7 @@ private struct PDFInkRepresentable: UIViewRepresentable {
     let onSelectionChanged: (String) -> Void
     let onPDFUpdated: (Int) -> Void
     let onExtractSelectionToScratchpad: ((UIImage) -> Void)?
+    var onAskSelectionSnapshot: ((UIImage, CGRect, Int) -> Void)? = nil
     let onUserInteraction: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -1390,6 +1393,24 @@ private struct PDFInkRepresentable: UIViewRepresentable {
             overlay.onExtractSelectionSnapshot = { [weak self] image in
                 self?.notifyUserInteraction()
                 self?.parent.onExtractSelectionToScratchpad?(image)
+            }
+            overlay.onAskSelectionSnapshot = { [weak self, weak overlay] fallbackImage, normalizedRect in
+                guard let self else { return }
+                self.notifyUserInteraction()
+                let finalImage: UIImage
+                if let overlay,
+                   let page = self.pdfView?.document?.page(at: pageIndex),
+                   let composite = SelectionCropGeometry.renderCroppedPDFSelection(
+                       page: page,
+                       inkDocument: overlay.currentDocument,
+                       canvasSize: overlay.bounds.size,
+                       normalizedRect: normalizedRect
+                   ) {
+                    finalImage = composite
+                } else {
+                    finalImage = fallbackImage
+                }
+                self.parent.onAskSelectionSnapshot?(finalImage, normalizedRect, pageIndex)
             }
         }
 
