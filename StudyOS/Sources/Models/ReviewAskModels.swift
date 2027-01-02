@@ -103,7 +103,7 @@ enum SelectionCropGeometry {
         guard imagePixelSize.width >= 1, imagePixelSize.height >= 1 else {
             return .zero
         }
-        let norm = normalizedRect(for: normalizedRect, canvasSize: CGSize(width: 1, height: 1))
+        let norm = Self.normalizedRect(for: normalizedRect, canvasSize: CGSize(width: 1, height: 1))
         let maxW = floor(imagePixelSize.width)
         let maxH = floor(imagePixelSize.height)
         let x = max(0, min(maxW - 1, floor(norm.minX * imagePixelSize.width)))
