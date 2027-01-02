@@ -699,7 +699,9 @@ final class WorkspaceStore: ObservableObject {
         persistFavoriteItemKeys()
     }
 
-    func folderColorPreset(for node: DocumentNode) -> LibraryFolderColorPreset {
+    // MARK: - Folder & Document Appearance Persistence (Color + SF Symbol)
+
+    func itemColorPreset(for node: DocumentNode) -> LibraryFolderColorPreset {
         if let raw = customFolderColors[node.logicalKey],
            let custom = LibraryFolderColorPreset(rawValue: raw) {
             return custom
@@ -707,37 +709,91 @@ final class WorkspaceStore: ObservableObject {
         return LibraryFolderColorPreset.defaultPreset(for: node.subject)
     }
 
-    func setFolderColor(_ preset: LibraryFolderColorPreset, for node: DocumentNode) {
-        customFolderColors[node.logicalKey] = preset.rawValue
+    func setItemColor(_ preset: LibraryFolderColorPreset?, for node: DocumentNode) {
+        if let preset {
+            customFolderColors[node.logicalKey] = preset.rawValue
+        } else {
+            customFolderColors.removeValue(forKey: node.logicalKey)
+        }
         persistCustomFolderColors()
     }
 
-    func folderIconSymbol(for node: DocumentNode) -> String {
-        if let raw = customFolderIcons[node.logicalKey], !raw.isEmpty {
-            return raw
-        }
-        return LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name)
+    func defaultIconSymbol(for node: DocumentNode) -> String {
+        node.isDirectory
+            ? LibraryFolderColorPreset.categoryGlyph(for: node.subject, folderName: node.name)
+            : node.kind.iconName
     }
 
-    func customFolderIconPreset(for node: DocumentNode) -> LibraryFolderIconPreset? {
+    func customIconSymbol(for node: DocumentNode) -> String? {
         guard let raw = customFolderIcons[node.logicalKey] else { return nil }
-        return LibraryFolderIconPreset(rawValue: raw)
-    }
-
-    func setFolderIcon(_ preset: LibraryFolderIconPreset?, for node: DocumentNode) {
-        if let preset {
-            customFolderIcons[node.logicalKey] = preset.rawValue
-        } else {
-            customFolderIcons.removeValue(forKey: node.logicalKey)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, LibraryIconCatalog.isSymbolAvailable(trimmed) else {
+            return nil
         }
-        persistCustomFolderIcons()
+        return trimmed
     }
 
-    func resetFolderAppearance(for node: DocumentNode) {
+    func itemIconSymbol(for node: DocumentNode) -> String {
+        LibraryIconCatalog.resolvedSymbol(
+            customFolderIcons[node.logicalKey],
+            fallback: defaultIconSymbol(for: node)
+        )
+    }
+
+    @discardableResult
+    func setItemIconSymbol(_ symbolName: String?, for node: DocumentNode) -> Bool {
+        guard let symbolName else {
+            customFolderIcons.removeValue(forKey: node.logicalKey)
+            persistCustomFolderIcons()
+            return true
+        }
+        let trimmed = symbolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            customFolderIcons.removeValue(forKey: node.logicalKey)
+            persistCustomFolderIcons()
+            return true
+        }
+        guard LibraryIconCatalog.isSymbolAvailable(trimmed) else {
+            return false
+        }
+        customFolderIcons[node.logicalKey] = trimmed
+        persistCustomFolderIcons()
+        return true
+    }
+
+    func hasCustomAppearance(for node: DocumentNode) -> Bool {
+        customFolderColors[node.logicalKey] != nil || customIconSymbol(for: node) != nil
+    }
+
+    func resetItemAppearance(for node: DocumentNode) {
         customFolderColors.removeValue(forKey: node.logicalKey)
         customFolderIcons.removeValue(forKey: node.logicalKey)
         persistCustomFolderColors()
         persistCustomFolderIcons()
+    }
+
+    func folderColorPreset(for node: DocumentNode) -> LibraryFolderColorPreset {
+        itemColorPreset(for: node)
+    }
+
+    func setFolderColor(_ preset: LibraryFolderColorPreset, for node: DocumentNode) {
+        setItemColor(preset, for: node)
+    }
+
+    func folderIconSymbol(for node: DocumentNode) -> String {
+        itemIconSymbol(for: node)
+    }
+
+    func customFolderIconPreset(for node: DocumentNode) -> LibraryFolderIconPreset? {
+        customIconSymbol(for: node).flatMap { LibraryFolderIconPreset(rawValue: $0) }
+    }
+
+    func setFolderIcon(_ preset: LibraryFolderIconPreset?, for node: DocumentNode) {
+        _ = setItemIconSymbol(preset?.rawValue, for: node)
+    }
+
+    func resetFolderAppearance(for node: DocumentNode) {
+        resetItemAppearance(for: node)
     }
 
     func setLibraryLayoutMode(_ mode: LibraryLayoutMode) {

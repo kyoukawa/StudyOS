@@ -2988,4 +2988,126 @@ final class StudyOSFunctionalTests: XCTestCase {
         XCTAssertEqual(service.offlineQueueCount, 0)
         MockQueueURLProtocol.handler = nil
     }
+
+    // MARK: - v2.5 Issue #5: Categorized SF Symbols Icon Catalog, Search, Persistence & Fallback
+
+    func testCategorizedLibraryIconCatalogSearchPersistenceAndFallback() {
+        // 1. Catalog integrity & live iPadOS SF Symbol availability
+        XCTAssertGreaterThanOrEqual(LibraryIconCatalog.allItems.count, 70)
+        let uniqueSymbols = Set(LibraryIconCatalog.allItems.map(\.systemImage))
+        XCTAssertEqual(uniqueSymbols.count, LibraryIconCatalog.allItems.count, "Catalog must not contain duplicate SF Symbols")
+
+        for category in LibraryIconCategory.allCases {
+            XCTAssertGreaterThanOrEqual(
+                LibraryIconCatalog.items(in: category).count,
+                8,
+                "Category \(category.rawValue) should contain at least 8 curated symbols"
+            )
+        }
+
+        for preset in LibraryFolderIconPreset.allCases {
+            XCTAssertNotNil(
+                LibraryIconCatalog.itemIndex[preset.rawValue],
+                "Legacy preset symbol \(preset.rawValue) must exist in LibraryIconCatalog"
+            )
+        }
+
+        var missingSymbols: [String] = []
+        for item in LibraryIconCatalog.allItems {
+            if UIImage(systemName: item.systemImage) == nil {
+                missingSymbols.append(item.systemImage)
+            }
+        }
+        XCTAssertTrue(missingSymbols.isEmpty, "Unavailable SF Symbols on this OS version: \(missingSymbols)")
+
+        // 2. Category browsing & bilingual keyword search
+        XCTAssertTrue(LibraryIconCatalog.search(query: "化学").contains { $0.systemImage == "flask.fill" })
+        XCTAssertTrue(LibraryIconCatalog.search(query: "math", category: .scienceMath).contains { $0.systemImage == "function" })
+        let exactHit = LibraryIconCatalog.search(query: "flask.fill")
+        XCTAssertEqual(exactHit.map(\.systemImage), ["flask.fill"])
+        XCTAssertTrue(LibraryIconCatalog.search(query: "数学", category: .timePlanning).isEmpty)
+        XCTAssertTrue(LibraryIconCatalog.search(query: "zzzz_no_match_999").isEmpty)
+
+        // 3. Folder & document custom icon + color persistence across launches
+        let suiteName = "com.studyos.tests.iconCatalog.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let baseURL = URL(fileURLWithPath: "/tmp/StudyOSTestLib", isDirectory: true)
+        let folderNode = DocumentNode(
+            id: "01_Math",
+            name: "01_Math",
+            url: baseURL.appendingPathComponent("01_Math", isDirectory: true),
+            relativePath: "01_Math",
+            logicalKey: "01_Math",
+            kind: .folder,
+            subject: .math,
+            fileSize: 0,
+            modifiedAt: Date(),
+            children: []
+        )
+        let pdfNode = DocumentNode(
+            id: "01_Math/Lecture_B.pdf",
+            name: "Lecture_B.pdf",
+            url: baseURL.appendingPathComponent("01_Math/Lecture_B.pdf"),
+            relativePath: "01_Math/Lecture_B.pdf",
+            logicalKey: "01_Math/Lecture_B",
+            kind: .pdf,
+            subject: .math,
+            fileSize: 1024,
+            modifiedAt: Date()
+        )
+        let mdNode = DocumentNode(
+            id: "01_Math/Notes.md",
+            name: "Notes.md",
+            url: baseURL.appendingPathComponent("01_Math/Notes.md"),
+            relativePath: "01_Math/Notes.md",
+            logicalKey: "01_Math/Notes",
+            kind: .markdown,
+            subject: .math,
+            fileSize: 512,
+            modifiedAt: Date()
+        )
+
+        let storeA = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
+        XCTAssertTrue(storeA.setItemIconSymbol("cpu.fill", for: folderNode))
+        storeA.setItemColor(.mutedIndigo, for: folderNode)
+        XCTAssertTrue(storeA.setItemIconSymbol("flame.fill", for: pdfNode))
+        storeA.setItemColor(.terracotta, for: pdfNode)
+        XCTAssertTrue(storeA.setItemIconSymbol("terminal.fill", for: mdNode))
+
+        let storeB = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
+        XCTAssertEqual(storeB.customIconSymbol(for: folderNode), "cpu.fill")
+        XCTAssertEqual(storeB.itemIconSymbol(for: folderNode), "cpu.fill")
+        XCTAssertEqual(storeB.itemColorPreset(for: folderNode), .mutedIndigo)
+        XCTAssertEqual(storeB.customIconSymbol(for: pdfNode), "flame.fill")
+        XCTAssertEqual(storeB.itemIconSymbol(for: pdfNode), "flame.fill")
+        XCTAssertEqual(storeB.itemColorPreset(for: pdfNode), .terracotta)
+        XCTAssertEqual(storeB.customIconSymbol(for: mdNode), "terminal.fill")
+        XCTAssertEqual(storeB.itemIconSymbol(for: mdNode), "terminal.fill")
+
+        storeB.resetItemAppearance(for: pdfNode)
+        XCTAssertNil(storeB.customIconSymbol(for: pdfNode))
+        XCTAssertEqual(storeB.itemIconSymbol(for: pdfNode), DocumentKind.pdf.iconName)
+        XCTAssertEqual(storeB.itemColorPreset(for: pdfNode), LibraryFolderColorPreset.defaultPreset(for: pdfNode.subject))
+
+        // 4. Graceful fallback for unknown/unsupported persisted SF Symbols
+        XCTAssertFalse(storeB.setItemIconSymbol("studyos.invalid.symbol.xyz", for: folderNode))
+        defaults.set(
+            [
+                "01_Math": "studyos.invalid.symbol.xyz",
+                "01_Math/Lecture_B": "nonexistent.future.sf.symbol"
+            ],
+            forKey: "studyos.folderIcons.v1"
+        )
+
+        let storeC = WorkspaceStore(userDefaults: defaults, restoreWorkspace: false)
+        XCTAssertNil(storeC.customIconSymbol(for: folderNode))
+        XCTAssertEqual(
+            storeC.itemIconSymbol(for: folderNode),
+            LibraryFolderColorPreset.categoryGlyph(for: folderNode.subject, folderName: folderNode.name)
+        )
+        XCTAssertNil(storeC.customIconSymbol(for: pdfNode))
+        XCTAssertEqual(storeC.itemIconSymbol(for: pdfNode), DocumentKind.pdf.iconName)
+    }
 }

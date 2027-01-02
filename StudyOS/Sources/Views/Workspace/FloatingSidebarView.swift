@@ -50,7 +50,7 @@ struct FloatingSidebarView: View {
     @State private var showViewSortPopover: Bool = false
     @State private var isSelecting: Bool = false
     @State private var selectedKeys: Set<String> = []
-    @State private var editingFolderNode: DocumentNode? = nil
+    @State private var editingAppearanceNode: DocumentNode? = nil
 
     private var isAnySyncing: Bool {
         googleDriveSync.isSyncing || kbSyncService.isSyncing
@@ -240,8 +240,8 @@ struct FloatingSidebarView: View {
         .studyOSGlassCard(cornerRadius: StudyDesign.panelRadius, prominent: true)
         .padding(.leading, StudyDesign.spacingM)
         .padding(.vertical, StudyDesign.spacingM)
-        .sheet(item: $editingFolderNode) { folder in
-            LibraryFolderAppearanceSheet(workspaceStore: workspaceStore, folder: folder)
+        .sheet(item: $editingAppearanceNode) { item in
+            LibraryItemAppearanceSheet(workspaceStore: workspaceStore, item: item)
         }
     }
 
@@ -522,8 +522,8 @@ struct FloatingSidebarView: View {
         if node.isDirectory {
             LibraryFolderTile(
                 node: node,
-                colorPreset: workspaceStore.folderColorPreset(for: node),
-                iconSymbol: workspaceStore.folderIconSymbol(for: node),
+                colorPreset: workspaceStore.itemColorPreset(for: node),
+                iconSymbol: workspaceStore.itemIconSymbol(for: node),
                 isFavorite: isFav,
                 isSelecting: isSelecting,
                 isSelected: isSelected,
@@ -544,13 +544,13 @@ struct FloatingSidebarView: View {
                     }
                 },
                 onChangeColor: { preset in
-                    workspaceStore.setFolderColor(preset, for: node)
+                    workspaceStore.setItemColor(preset, for: node)
                 },
                 onChangeIcon: { preset in
                     workspaceStore.setFolderIcon(preset, for: node)
                 },
                 onEditAppearance: {
-                    editingFolderNode = node
+                    editingAppearanceNode = node
                 }
             )
         } else {
@@ -577,6 +577,11 @@ struct FloatingSidebarView: View {
                     withAnimation(.snappy(duration: 0.18)) {
                         _ = workspaceStore.toggleFavorite(node)
                     }
+                },
+                accentColorPreset: workspaceStore.itemColorPreset(for: node),
+                customIconSymbol: workspaceStore.customIconSymbol(for: node),
+                onEditAppearance: {
+                    editingAppearanceNode = node
                 }
             )
         }
@@ -586,8 +591,8 @@ struct FloatingSidebarView: View {
         let isFocusedDoc = (focusedDocumentKey ?? workspaceStore.selectedDocument?.logicalKey) == node.logicalKey
         return LibraryListItemRow(
             node: node,
-            folderColor: workspaceStore.folderColorPreset(for: node),
-            folderIconSymbol: node.isDirectory ? workspaceStore.folderIconSymbol(for: node) : nil,
+            folderColor: workspaceStore.itemColorPreset(for: node),
+            folderIconSymbol: workspaceStore.itemIconSymbol(for: node),
             isFavorite: workspaceStore.isFavorite(node),
             isActiveDocument: isFocusedDoc,
             paneBadge: paneBadgeText(for: node.logicalKey),
@@ -614,7 +619,7 @@ struct FloatingSidebarView: View {
                     _ = workspaceStore.toggleFavorite(node)
                 }
             },
-            onEditAppearance: node.isDirectory ? { editingFolderNode = node } : nil
+            onEditAppearance: { editingAppearanceNode = node }
         )
     }
 
