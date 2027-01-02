@@ -129,6 +129,7 @@ final class StudyOCRIndexService: @unchecked Sendable {
         workerQueue.async {
             try? FileManager.default.removeItem(at: url)
         }
+        LocalSearchIndexService.shared.removeDocumentAsync(documentKey: documentKey)
     }
 
     private func resolvedRootDirectory() -> URL {
@@ -230,6 +231,117 @@ final class StudyOCRIndexService: @unchecked Sendable {
         }
     }
 
+    /// Returns reading-order OCR/PDF text intersecting `normalizedRect` (top-left `[0, 1]`), capped to 600 chars.
+    func textSnippet(
+        documentKey: String,
+        pageIndex: Int,
+        intersecting normalizedRect: CGRect
+    ) -> String? {
+        guard !documentKey.isEmpty,
+              let index = loadIndex(documentKey: documentKey),
+              let entry = index.pages[String(max(0, pageIndex))] else {
+            return nil
+        }
+
+        let target = normalizedRect.insetBy(dx: -0.015, dy: -0.015)
+        let matchingBoxes = (entry.pdfWords + entry.inkWords).filter { box in
+            box.normalizedRect.intersects(target)
+        }
+        guard !matchingBoxes.isEmpty else { return nil }
+
+        let ordered = matchingBoxes.sorted { lhs, rhs in
+            if abs(lhs.y - rhs.y) > 0.025 {
+                return lhs.y < rhs.y
+            }
+            return lhs.x < rhs.x
+        }
+        let joined = ordered
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !joined.isEmpty else { return nil }
+        return joined.count > 600 ? String(joined.prefix(600)) : joined
+    }
+
+    /// Synchronously recognizes text from an in-memory `StudyInkDocument` (for scratchpad/Feynman recall OCR).
+    func recognizeHandwritingText(from inkDocument: StudyInkDocument) -> String {
+        guard !inkDocument.strokes.isEmpty else { return "" }
+        var indexedDoc = inkDocument
+        let inkBounds = indexedDoc.combinedBounds
+        guard !inkBounds.isNull, !inkBounds.isEmpty, inkBounds.width > 1, inkBounds.height > 1 else {
+            return ""
+        }
+        let padded = inkBounds.insetBy(dx: -20.0, dy: -20.0)
+        guard padded.width > 1, padded.height > 1 else { return "" }
+        let longest = max(padded.width, padded.height)
+        let scale = min(2.0, Self.maxInkRenderDimension / longest)
+        let pixelW = Int((padded.width * scale).rounded())
+        let pixelH = Int((padded.height * scale).rounded())
+        guard pixelW > 0, pixelH > 0, pixelW * pixelH <= Self.maxRenderedPixels else {
+            return ""
+        }
+
+        indexedDoc.rebuildIndex()
+        guard let image = StudyInkRenderer.renderImage(indexedDoc, bounds: padded, scale: scale, opaqueWhite: true),
+              let cgImage = image.cgImage else {
+            return ""
+        }
+        return recognizeText(cgImage: cgImage).text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Collects rebuild entries from all `ocr_index.json` files under `rootURL` (for FTS index reconstruction).
+    func collectRebuildPages(from rootURL: URL? = nil) -> [LocalSearchRebuildPage] {
+        let baseURL = rootURL ?? resolvedRootDirectory()
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: baseURL, includingPropertiesForKeys: nil) else {
+            return []
+        }
+
+        var pages: [LocalSearchRebuildPage] = []
+        for case let fileURL as URL in enumerator where fileURL.lastPathComponent == "ocr_index.json" {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let docIndex = try? decoder.decode(DocumentIndex.self, from: data) else {
+                continue
+            }
+            let subject = SubjectTag.infer(from: docIndex.documentKey).shortName
+            let title = StableKeyBuilder.normalizeTitle((docIndex.documentKey as NSString).lastPathComponent)
+            for entry in docIndex.pages.values {
+                let pdfText = entry.pdfText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !pdfText.isEmpty {
+                    let src: LocalIndexSource = entry.source == "pdf" ? .pdf : .ocr
+                    pages.append(
+                        LocalSearchRebuildPage(
+                            documentKey: docIndex.documentKey,
+                            pageIndex: entry.pageIndex,
+                            source: src,
+                            subject: subject,
+                            title: title,
+                            text: pdfText,
+                            contentFingerprint: docIndex.contentFingerprint,
+                            updatedAt: entry.updatedAt
+                        )
+                    )
+                }
+                let inkText = entry.inkText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inkText.isEmpty {
+                    pages.append(
+                        LocalSearchRebuildPage(
+                            documentKey: docIndex.documentKey,
+                            pageIndex: entry.pageIndex,
+                            source: .ink,
+                            subject: subject,
+                            title: title,
+                            text: inkText,
+                            contentFingerprint: docIndex.contentFingerprint,
+                            updatedAt: entry.updatedAt
+                        )
+                    )
+                }
+            }
+        }
+        return pages
+    }
+
     // MARK: - Handwriting Indexing (4.0s Debounced)
 
     func scheduleHandwritingIndex(
@@ -325,6 +437,16 @@ final class StudyOCRIndexService: @unchecked Sendable {
         entry.updatedAt = now
         docIndex.pages[pageKey] = entry
         saveIndex(docIndex)
+        LocalSearchIndexService.shared.upsertPageAsync(
+            documentKey: documentKey,
+            pageIndex: pageIndex,
+            source: .ink,
+            subject: SubjectTag.infer(from: documentKey).shortName,
+            title: StableKeyBuilder.normalizeTitle((documentKey as NSString).lastPathComponent),
+            text: recognized.text,
+            contentFingerprint: contentFingerprint,
+            updatedAt: now
+        )
     }
 
     // MARK: - PDF / Hybrid Page Indexing
@@ -503,6 +625,17 @@ final class StudyOCRIndexService: @unchecked Sendable {
             )
             self.saveIndex(docIndex)
             extractedText = text
+
+            LocalSearchIndexService.shared.upsertPageAsync(
+                documentKey: documentKey,
+                pageIndex: pageIndex,
+                source: sourceTag == "pdf" ? .pdf : .ocr,
+                subject: subject ?? SubjectTag.infer(from: documentKey).shortName,
+                title: documentTitle ?? StableKeyBuilder.normalizeTitle((documentKey as NSString).lastPathComponent),
+                text: text,
+                contentFingerprint: contentFingerprint,
+                updatedAt: now
+            )
 
             if let documentTitle, !documentTitle.isEmpty {
                 let combined = [text, existingInkText]

@@ -39,6 +39,7 @@ targets:
         type: folder
     dependencies:
       - target: StudyOSWidgets
+      - sdk: libsqlite3.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.studyos.app

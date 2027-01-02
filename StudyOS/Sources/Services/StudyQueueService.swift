@@ -622,6 +622,21 @@ final class StudyQueueService: ObservableObject {
         authRequired = response.authRequired
         persistCachedHead()
         publishWidgetSnapshot()
+        if persistsState, let item = response.item {
+            let noteText = [item.title, item.note]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            LocalSearchIndexService.shared.upsertPageAsync(
+                documentKey: "queue/item_\(item.id)",
+                pageIndex: 0,
+                source: .note,
+                subject: item.subject,
+                title: item.title,
+                text: noteText,
+                contentFingerprint: item.createdAt
+            )
+        }
     }
 
     private func publishWidgetSnapshot() {
